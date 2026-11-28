@@ -1,0 +1,22 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Local state and secrets
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+**/credentials.json
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

@@ -3,7 +3,7 @@
 **Status:** Draft 0.1  
 **Date:** 2026-11-28  
 **Repository:** `~/Dev/paper`  
-**License:** MIT OR Apache-2.0 (proposed)  
+**License:** Apache-2.0\
 **Tagline:** *Veter is the wind. Paper is the sheet.*
 
 ---
@@ -54,7 +54,7 @@ Paper is designed for a single technical user who runs many parallel agent sessi
 | Providers | `paper-providers` |
 | Tools | `paper-tools` |
 | Session store | `paper-session` |
-| License | MIT OR Apache-2.0 (proposed) |
+| License | Apache-2.0 |
 | Architecture | Daemon-first; CLI attaches |
 | Permissions | None in v1; trusted workspace |
 | MCP | Not supported |
@@ -889,16 +889,15 @@ Credentials:
 
 ## 21. Open questions
 
-1. **License:** MIT OR Apache-2.0 dual license, or MIT only?
-2. **Repo split:** keep `paper-ui` in this repo initially, or give it its own repo from day one?
-3. **SIWC eligibility:** confirm the public repo qualifies; if not, fall back to API key or OpenAI's interest form.
-4. **Claims:** advisory only, or optional hard locks?
-5. **Default routing:** Flash for everything except explicit hard tasks, or a per-session model picker?
-6. **TUI fallback:** how much of the sheet should degrade in a non-VGE terminal?
-7. **Windows:** WSL only, or native later?
-8. **Anthropic provider:** add later for Claude models?
-9. **Packaging:** `cargo install`, AUR, static musl builds?
-10. **Session naming:** auto-name from the first prompt, or user-defined?
+1. **Repo split:** keep `paper-ui` in this repo initially, or give it its own repo from day one?
+2. **SIWC eligibility:** confirm the public repo qualifies; if not, fall back to API key or OpenAI's interest form.
+3. **Claims:** advisory only, or optional hard locks?
+4. **Default routing:** Flash for everything except explicit hard tasks, or a per-session model picker?
+5. **TUI fallback:** how much of the sheet should degrade in a non-VGE terminal?
+6. **Windows:** WSL only, or native later?
+7. **Anthropic provider:** add later for Claude models?
+8. **Packaging:** `cargo install`, AUR, static musl builds?
+9. **Session naming:** auto-name from the first prompt, or user-defined?
 
 ---
 
@@ -980,7 +979,7 @@ Paper does **not** use Codex's ChatGPT backend. This is only for using Codex int
 | Date | Decision |
 |---|---|
 | 2026-11-28 | Product name: **Paper**. |
-| 2026-11-28 | Open source from day one. |
+| 2026-11-28 | Open source from day one under Apache-2.0. |
 | 2026-11-28 | UI independent of `vge-ui`/`vmd`; copy/adapt code, depend only on `vge-protocol`. |
 | 2026-11-28 | No permission prompts; trusted workspace. |
 | 2026-11-28 | No MCP. |

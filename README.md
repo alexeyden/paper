@@ -4,7 +4,19 @@
 
 Paper is an open-source, local-first AI agent harness for [Veter](../veter). It is a Claude-like CLI that renders its conversation as a paper-like sheet through VGE, backed by a long-lived session daemon. It supports GPT and DeepSeek models, background sessions, durable scheduling, and first-class inter-session messaging with subagents.
 
-**Status:** design phase. The full specification lives in [`docs/spec.md`](docs/spec.md).
+**Status:** M0 headless Linux workflow implemented. See the [specification](docs/spec.md) and [long-term implementation plan](docs/implementation-plan.md).
+
+## Run a headless turn on Linux
+
+Build with `cargo build --locked --workspace`. Set `DEEPSEEK_API_KEY` in the daemon's environment and start `target/debug/paperd` in the foreground. From the repository or disposable directory you want Paper to work in, invoke the built CLI by absolute path.
+
+```sh
+/path/to/paper/target/debug/paper -p 'Read note.txt, replace draft with ready, verify it with a shell command, then report the result.'
+```
+
+Assistant text streams to stdout. Ctrl-C cancels the active turn. Closing the client without cancellation lets the daemon finish the turn. Transcripts are written to `${XDG_STATE_HOME:-$HOME/.local/state}/paper/sessions/<id>/events.jsonl`.
+
+Run `cargo test --locked --workspace` for the credential-free suite. The end-to-end fixture uses a loopback DeepSeek-compatible HTTP server with the `deepseek-flash` model alias. A live DeepSeek smoke test requires an API key and is pending.
 
 ## Planned shape
 
@@ -26,4 +38,4 @@ Paper is an open-source, local-first AI agent harness for [Veter](../veter). It 
 
 ## License
 
-MIT OR Apache-2.0 (proposed). See the specification for open questions.
+Licensed under the [Apache License, Version 2.0](LICENSE).

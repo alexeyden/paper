@@ -1,0 +1,13 @@
+{"v":1,"session_id":"ses_a","seq":1,"at":"2026-11-28T10:00:01Z","type":"session.created","data":{"cwd":"/tmp/repo","model":"deepseek-flash"}}
+{"v":1,"session_id":"ses_a","seq":2,"at":"2026-11-28T10:00:01Z","type":"session.status","data":{"status":"idle"}}
+{"v":1,"session_id":"ses_a","seq":3,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"user.prompt","data":{"text":"Check note.txt"}}
+{"v":1,"session_id":"ses_a","seq":4,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"turn.started","data":{}}
+{"v":1,"session_id":"ses_a","seq":5,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"text.delta","data":{"text":"Checking the file."}}
+{"v":1,"session_id":"ses_a","seq":6,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"tool.started","data":{"call_id":"call_a","name":"fs.read","arguments":{"path":"note.txt"}}}
+{"v":1,"session_id":"ses_a","seq":7,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"tool.completed","data":{"call_id":"call_a","name":"fs.read","result":{"ok":true,"data":{"lines":[{"line":1,"text":"draft"}],"truncated":false},"error":null}}}
+{"v":1,"session_id":"ses_a","seq":8,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"usage","data":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}
+{"v":1,"session_id":"ses_a","seq":9,"at":"2026-11-28T10:00:01Z","turn_id":"turn_a","type":"turn.completed","data":{"outcome":"success","interrupted":false}}
+{"v":1,"session_id":"ses_a","seq":10,"at":"2026-11-28T10:00:01Z","turn_id":"turn_b","type":"user.prompt","data":{"text":"Check it again"}}
+{"v":1,"session_id":"ses_a","seq":11,"at":"2026-11-28T10:00:01Z","turn_id":"turn_b","type":"turn.started","data":{}}
+{"v":1,"session_id":"ses_a","seq":12,"at":"2026-11-28T10:00:01Z","turn_id":"turn_b","type":"text.delta","data":{"text":"Starting"}}
+{"v":1,"session_id":"ses_a","seq":13,"at":"2026-11-28T10:00:01Z","turn_id":"turn_b","type":"turn.failed","data":{"outcome":"cancelled","interrupted":true,"message":"Turn interrupted"}}

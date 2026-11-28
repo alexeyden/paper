@@ -1,0 +1,8 @@
+[package]
+name = "paper-blocks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+paper-core.workspace = true
+paper-ui.workspace = true

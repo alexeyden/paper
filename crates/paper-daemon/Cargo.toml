@@ -1,0 +1,25 @@
+[package]
+name = "paper-daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "paperd"
+path = "src/main.rs"
+
+[dependencies]
+paper-core.workspace = true
+paper-session.workspace = true
+paper-providers.workspace = true
+paper-tools.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true

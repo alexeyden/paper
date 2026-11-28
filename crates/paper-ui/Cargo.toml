@@ -1,0 +1,6 @@
+[package]
+name = "paper-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -6,7 +6,7 @@ use paper_core::{
     rpc::{self, RpcError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION},
 };
 use serde_json::{json, Value};
-use std::{collections::VecDeque, env, io, path::Path};
+use std::{collections::VecDeque, env, future::Future, io, path::Path, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::{
@@ -14,57 +14,39 @@ use tokio::{
         UnixStream,
     },
     signal::unix::{signal, SignalKind},
+    time::timeout,
 };
 
 pub async fn run(prompt: String) -> Result<u8> {
-    let paths = Paths::resolve()?;
-    let mut client = Client::connect(&paths.socket).await?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let hello = client
-        .call(
-            "initialize",
-            json!({
-                "clientInfo":{"name":"paper-cli","version":env!("CARGO_PKG_VERSION")},
-                "protocolVersion":PROTOCOL_VERSION
-            }),
-        )
-        .await?;
-    ensure!(
-        hello["protocolVersion"] == PROTOCOL_VERSION && hello["serverInfo"]["name"] == "paperd",
-        "Incompatible paperd handshake"
-    );
-    client
-        .send(rpc::notification("initialized", json!({})))
-        .await?;
-    let cwd = env::current_dir()?;
-    let cwd = cwd
-        .to_str()
-        .context("Working directory must be valid UTF-8")?;
-    let created = client.call("session.create", json!({"cwd":cwd})).await?;
-    let session: SessionId = serde_json::from_value(created["session_id"].clone())?;
-    let attached = client
-        .call("session.attach", json!({"session_id":session}))
-        .await?;
-    let mut seq = attached["watermark"]
-        .as_u64()
-        .context("Missing snapshot watermark")?;
-    let accepted = client
-        .call(
-            "session.prompt",
-            json!({"session_id":session,"text":prompt}),
-        )
-        .await?;
-    let turn: TurnId = serde_json::from_value(accepted["turn_id"].clone())?;
+    let (mut client, session, mut seq) = tokio::select! {
+        biased;
+        _ = interrupt.recv() => return Ok(interrupted()),
+        prepared = Client::prepare() => prepared?,
+    };
+    let prompt_id = tokio::select! {
+        biased;
+        _ = interrupt.recv() => return Ok(interrupted()),
+        sent = client.start_call("session.prompt", json!({"session_id":session,"text":prompt})) => sent?,
+    };
+    let turn = tokio::select! {
+        biased;
+        _ = interrupt.recv() => {
+            // The complete prompt frame was sent. Obtain the daemon's turn ID
+            // even if the acknowledgement was still in flight at SIGINT.
+            return Ok(interrupt_after(async {
+                let turn = client.accepted_turn(prompt_id).await?;
+                client.cancel(&session, &turn).await
+            }).await);
+        }
+        accepted = client.accepted_turn(prompt_id) => accepted?,
+    };
     let mut stdout = tokio::io::stdout();
     loop {
         let message = tokio::select! {
             biased;
             _ = interrupt.recv() => {
-                match client.call("session.cancel", json!({"session_id":session,"turn_id":turn})).await {
-                    Ok(_) => eprintln!("paper: Turn interrupted"),
-                    Err(error) => eprintln!("paper: Could not send cancellation: {error:#}"),
-                }
-                return Ok(130);
+                return Ok(interrupt_after(client.cancel(&session, &turn)).await);
             }
             frame = client.notification() => frame?,
         };
@@ -108,6 +90,25 @@ pub async fn run(prompt: String) -> Result<u8> {
     }
 }
 
+fn interrupted() -> u8 {
+    eprintln!("paper: Turn interrupted");
+    130
+}
+
+async fn interrupt_after(cancellation: impl Future<Output = Result<()>>) -> u8 {
+    match timeout(Duration::from_secs(3), cancellation).await {
+        Ok(Ok(())) => interrupted(),
+        Ok(Err(error)) => {
+            eprintln!("paper: Could not confirm cancellation: {error:#}");
+            130
+        }
+        Err(_) => {
+            eprintln!("paper: Timed out confirming cancellation");
+            130
+        }
+    }
+}
+
 fn rpc_failure<T>(value: &Value) -> Result<T> {
     let error: RpcError = serde_json::from_value(value.clone())?;
     bail!("{}", error.message)
@@ -122,6 +123,54 @@ struct Client {
 }
 
 impl Client {
+    async fn prepare() -> Result<(Self, SessionId, u64)> {
+        let paths = Paths::resolve()?;
+        let mut client = Self::connect(&paths.socket).await?;
+        let hello = client
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo":{"name":"paper-cli","version":env!("CARGO_PKG_VERSION")},
+                    "protocolVersion":PROTOCOL_VERSION
+                }),
+            )
+            .await?;
+        ensure!(
+            hello["protocolVersion"] == PROTOCOL_VERSION && hello["serverInfo"]["name"] == "paperd",
+            "Incompatible paperd handshake"
+        );
+        client
+            .send(rpc::notification("initialized", json!({})))
+            .await?;
+        let cwd = env::current_dir()?;
+        let cwd = cwd
+            .to_str()
+            .context("Working directory must be valid UTF-8")?;
+        let created = client.call("session.create", json!({"cwd":cwd})).await?;
+        let session: SessionId = serde_json::from_value(created["session_id"].clone())?;
+        let attached = client
+            .call("session.attach", json!({"session_id":session}))
+            .await?;
+        let seq = attached["watermark"]
+            .as_u64()
+            .context("Missing snapshot watermark")?;
+        Ok((client, session, seq))
+    }
+
+    async fn accepted_turn(&mut self, id: u64) -> Result<TurnId> {
+        let accepted = self.response(id).await?;
+        Ok(serde_json::from_value(accepted["turn_id"].clone())?)
+    }
+
+    async fn cancel(&mut self, session: &SessionId, turn: &TurnId) -> Result<()> {
+        self.call(
+            "session.cancel",
+            json!({"session_id":session,"turn_id":turn}),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn connect(path: &Path) -> Result<Self> {
         let socket = match UnixStream::connect(path).await {
             Ok(socket) => socket,
@@ -176,10 +225,19 @@ impl Client {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.start_call(method, params).await?;
+        self.response(id).await
+    }
+
+    async fn start_call(&mut self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
+        Ok(id)
+    }
+
+    async fn response(&mut self, id: u64) -> Result<Value> {
         loop {
             let frame = self.read().await?;
             if frame["method"].is_string() {

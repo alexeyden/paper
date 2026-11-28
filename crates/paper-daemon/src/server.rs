@@ -98,6 +98,18 @@ impl Server {
             "bound path is not a Unix socket"
         );
         fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+        // Shells inherit only PATH from the daemon. The configured API key
+        // can itself come from PATH, so exclude any value containing a secret.
+        let shell_path = std::env::var_os("PATH").filter(|path| {
+            !secrets
+                .iter()
+                .filter(|secret| !secret.is_empty())
+                .any(|secret| {
+                    path.as_encoded_bytes()
+                        .windows(secret.len())
+                        .any(|part| part == secret.as_bytes())
+                })
+        });
         Ok(Self {
             listener,
             socket: guard,
@@ -108,6 +120,7 @@ impl Server {
                 settings: Settings {
                     provider,
                     max_steps,
+                    shell_path,
                     redactor: Arc::new(Redactor::new(secrets)),
                 },
                 shutdown: CancellationToken::new(),

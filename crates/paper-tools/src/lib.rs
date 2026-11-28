@@ -4,7 +4,7 @@ mod shell;
 use paper_core::tool::{ToolCall, ToolDefinition, ToolResult};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 use tokio_util::sync::CancellationToken;
 
 pub fn definitions() -> Vec<ToolDefinition> {
@@ -44,7 +44,12 @@ fn cancelled() -> ToolResult {
     ToolResult::failure("cancelled", "Tool was cancelled", None)
 }
 
-pub async fn dispatch(call: &ToolCall, cwd: &Path, cancel: &CancellationToken) -> ToolResult {
+pub async fn dispatch(
+    call: &ToolCall,
+    cwd: &Path,
+    cancel: &CancellationToken,
+    shell_path: Option<&OsStr>,
+) -> ToolResult {
     if cancel.is_cancelled() {
         return cancelled();
     }
@@ -54,7 +59,7 @@ pub async fn dispatch(call: &ToolCall, cwd: &Path, cancel: &CancellationToken) -
     };
     match call.name.as_str() {
         "shell.run" => match arguments(args) {
-            Ok(args) => shell::run(cwd, args, cancel).await,
+            Ok(args) => shell::run(cwd, args, cancel, shell_path).await,
             Err(result) => result,
         },
         "fs.read" | "fs.write" | "fs.edit" => {

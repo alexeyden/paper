@@ -2,7 +2,7 @@ use crate::{cancelled, invalid};
 use paper_core::tool::ToolResult;
 use serde::Deserialize;
 use serde_json::json;
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{ffi::OsStr, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -19,7 +19,12 @@ pub(super) struct Args {
     timeout: Option<u64>,
 }
 
-pub(super) async fn run(cwd: &Path, args: Args, cancel: &CancellationToken) -> ToolResult {
+pub(super) async fn run(
+    cwd: &Path,
+    args: Args,
+    cancel: &CancellationToken,
+    shell_path: Option<&OsStr>,
+) -> ToolResult {
     let seconds = args.timeout.unwrap_or(120);
     if args.command.trim().is_empty() || args.command.contains('\0') || seconds == 0 {
         return invalid("command must be nonempty and timeout must be positive");
@@ -43,7 +48,12 @@ pub(super) async fn run(cwd: &Path, args: Args, cancel: &CancellationToken) -> T
         .process_group(0)
         .kill_on_drop(true);
     command
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "PATH",
+            shell_path
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| OsStr::new("/usr/local/bin:/usr/bin:/bin")),
+        )
         .env("LANG", "C.UTF-8");
     let mut child = match command.spawn() {
         Ok(child) => child,

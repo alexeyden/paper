@@ -6,7 +6,7 @@ use paper_core::{
 };
 use paper_providers::{CompletionRequest, Message, Provider, ProviderEvent, StopReason};
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::{ffi::OsString, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +18,7 @@ pub(crate) struct Worker {
     pub cwd: PathBuf,
     pub model: String,
     pub max_steps: usize,
+    pub shell_path: Option<OsString>,
     pub provider: Arc<dyn Provider>,
     pub redactor: Arc<Redactor>,
     pub cancel: CancellationToken,
@@ -167,7 +168,13 @@ impl Worker {
                     arguments,
                 })
                 .await?;
-                let mut result = paper_tools::dispatch(&call, &self.cwd, &self.cancel).await;
+                let mut result = paper_tools::dispatch(
+                    &call,
+                    &self.cwd,
+                    &self.cancel,
+                    self.shell_path.as_deref(),
+                )
+                .await;
                 if let Some(data) = &mut result.data {
                     self.redactor.value(data);
                 }

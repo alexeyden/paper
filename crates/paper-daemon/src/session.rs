@@ -8,6 +8,7 @@ use paper_providers::{Message, Provider};
 use paper_session::Journal;
 use serde_json::{json, Value};
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -53,6 +54,7 @@ pub(crate) enum Command {
 pub(crate) struct Settings {
     pub provider: Arc<dyn Provider>,
     pub max_steps: usize,
+    pub shell_path: Option<OsString>,
     pub redactor: Arc<Redactor>,
 }
 
@@ -290,6 +292,7 @@ impl Session {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             max_steps: self.settings.max_steps,
+            shell_path: self.settings.shell_path.clone(),
             provider: self.settings.provider.clone(),
             redactor: self.settings.redactor.clone(),
             cancel,

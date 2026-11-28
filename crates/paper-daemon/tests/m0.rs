@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     process::{Child, Command},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -119,7 +119,13 @@ impl Env {
         fs::write(self.config.join("paper/config.toml"), format!(
             "[providers.deepseek]\nbase_url = {base_url:?}\napi_key_env = 'M0_FIXTURE_KEY'\nidle_timeout_secs = 1\n",
         )).unwrap();
-        let daemon = self.command(DAEMON).spawn().unwrap();
+        let path = std::env::join_paths([
+            self._root.path().join("bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap();
+        let daemon = self.command(DAEMON).env("PATH", path).spawn().unwrap();
         self.handshake().await;
         daemon
     }
@@ -454,12 +460,17 @@ async fn real_binaries_read_recover_edit_check_and_stream() {
         Response::Stream(tool(
             "check",
             "shell_run",
-            json!({"command":"test -z \"$M0_FIXTURE_KEY\" && cat note.txt"}),
+            json!({"command":"test -z \"${M0_FIXTURE_KEY+x}\" && paper-m0-check-note"}),
         )),
         Response::Stream(final_response),
     ])
     .await;
     let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let executable = bin.join("paper-m0-check-note");
+    fs::write(&executable, "#!/bin/sh\ncat note.txt\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let daemon = env.daemon(&url).await;
     let second = output(env.command(DAEMON).spawn().unwrap()).await;
     assert!(!second.status.success());
@@ -762,4 +773,92 @@ async fn attach_while_busy_and_ignore_cancellation_for_a_previous_turn() {
     })
     .await
     .unwrap();
+}
+
+async fn cli_peer(env: &Env) -> (Child, BufReader<UnixStream>) {
+    let socket = env.socket();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(socket).unwrap();
+    let cli = env.cli("Test startup");
+    let (socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    (cli, BufReader::new(socket))
+}
+
+async fn expect_cli_request(peer: &mut BufReader<UnixStream>, method: &str) -> Value {
+    let mut pending = Vec::new();
+    let frame = timeout(
+        DEADLINE,
+        rpc::read_frame(peer, &mut pending, rpc::MAX_REQUEST_BYTES),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let request: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(request["method"], method);
+    request
+}
+
+async fn reply_to_cli(peer: &mut BufReader<UnixStream>, request: &Value, result: Value) {
+    let response = rpc::response(request["id"].clone(), Ok(result));
+    peer.get_mut()
+        .write_all(format!("{response}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ctrl_c_exits_promptly_while_handshake_is_stalled() {
+    let env = Env::new();
+    let (cli, mut peer) = cli_peer(&env).await;
+    expect_cli_request(&mut peer, "initialize").await;
+    // Keep the connection open without sending an initialize response.
+    signal(&cli, libc::SIGINT);
+    let result = timeout(Duration::from_secs(2), cli.wait_with_output())
+        .await
+        .expect("CLI did not exit while the handshake was stalled")
+        .unwrap();
+    assert_eq!(result.status.code(), Some(130), "{result:?}");
+    drop(peer);
+}
+
+#[tokio::test]
+async fn ctrl_c_cancels_a_prompt_with_acknowledgement_in_flight() {
+    let env = Env::new();
+    let (cli, mut peer) = cli_peer(&env).await;
+    let initialize = expect_cli_request(&mut peer, "initialize").await;
+    reply_to_cli(
+        &mut peer,
+        &initialize,
+        json!({
+            "protocolVersion":rpc::PROTOCOL_VERSION, "serverInfo":{"name":"paperd"}
+        }),
+    )
+    .await;
+    expect_cli_request(&mut peer, "initialized").await;
+    let create = expect_cli_request(&mut peer, "session.create").await;
+    reply_to_cli(&mut peer, &create, json!({"session_id":"ses_waiting"})).await;
+    let attach = expect_cli_request(&mut peer, "session.attach").await;
+    reply_to_cli(&mut peer, &attach, json!({"watermark":0})).await;
+    let prompt = expect_cli_request(&mut peer, "session.prompt").await;
+    let accepted = rpc::response(prompt["id"].clone(), Ok(json!({"turn_id":"turn_accepted"})));
+    let frame = format!("{accepted}\n");
+    peer.get_mut()
+        .write_all(&frame.as_bytes()[..10])
+        .await
+        .unwrap();
+    signal(&cli, libc::SIGINT);
+    sleep(Duration::from_millis(50)).await;
+    peer.get_mut()
+        .write_all(&frame.as_bytes()[10..])
+        .await
+        .unwrap();
+    let cancel = expect_cli_request(&mut peer, "session.cancel").await;
+    assert_eq!(
+        cancel["params"],
+        json!({"session_id":"ses_waiting","turn_id":"turn_accepted"})
+    );
+    reply_to_cli(&mut peer, &cancel, json!({"cancelled":true})).await;
+    let result = output(cli).await;
+    assert_eq!(result.status.code(), Some(130), "{result:?}");
 }

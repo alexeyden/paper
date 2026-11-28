@@ -20,6 +20,7 @@ async fn call(dir: &Path, name: &str, args: Value, cancel: &CancellationToken) -
         },
         dir,
         cancel,
+        None,
     )
     .await
 }

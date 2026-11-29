@@ -1,0 +1,313 @@
+use crate::{
+    layout::{Geometry, Layout},
+    sheet::{Block, BlockId, Content},
+    theme::Theme,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+
+const ESTIMATE: f64 = 2.5;
+const OVERSCAN: f64 = 5.0;
+
+/// The appendable Fenwick tree stores corrections to an equal-height
+/// baseline. Prefix sums and visible block lookup remain logarithmic.
+#[derive(Default)]
+struct Heights {
+    values: Vec<f64>,
+    tree: Vec<f64>,
+}
+
+impl Heights {
+    fn prefix(&self, mut end: usize) -> f64 {
+        let mut sum = end as f64 * ESTIMATE;
+        end = end.min(self.values.len());
+        while end > 0 {
+            sum += self.tree[end - 1];
+            end &= end - 1;
+        }
+        sum
+    }
+
+    fn append(&mut self) {
+        let n = self.values.len() + 1;
+        let start = n & (n - 1);
+        let span = self.prefix(n - 1) - self.prefix(start) - (n - start - 1) as f64 * ESTIMATE;
+        self.tree.push(span);
+        self.values.push(ESTIMATE);
+    }
+
+    fn set(&mut self, index: usize, height: f64) {
+        let delta = height - std::mem::replace(&mut self.values[index], height);
+        let mut position = index + 1;
+        while position <= self.tree.len() {
+            self.tree[position - 1] += delta;
+            position += position & position.wrapping_neg();
+        }
+    }
+
+    fn at(&self, offset: f64) -> usize {
+        if self.tree.is_empty() {
+            return 0;
+        }
+        let mut index = 0;
+        let mut sum = 0.0;
+        let mut bit = 1 << self.tree.len().ilog2();
+        while bit > 0 {
+            let next = index + bit;
+            if next <= self.tree.len() {
+                let height = self.tree[next - 1] + bit as f64 * ESTIMATE;
+                if sum + height <= offset {
+                    index = next;
+                    sum += height;
+                }
+            }
+            bit >>= 1;
+        }
+        index.min(self.tree.len() - 1)
+    }
+}
+
+struct Anchor {
+    id: BlockId,
+    index: usize,
+    inside: f64,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Counts {
+    pub measured: usize,
+    pub markdown: usize,
+}
+
+struct Cached {
+    revision: u64,
+    layout: Layout,
+}
+
+pub struct Viewport {
+    scroll: f64,
+    page: f64,
+    follow: bool,
+    geometry: Option<Geometry>,
+    heights: Heights,
+    anchor: Option<Anchor>,
+    layouts: HashMap<usize, Cached>,
+    choices: HashMap<BlockId, bool>,
+    pub counts: Counts,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            scroll: 0.0,
+            page: 0.0,
+            follow: true,
+            geometry: None,
+            heights: Heights::default(),
+            anchor: None,
+            layouts: HashMap::new(),
+            choices: HashMap::new(),
+            counts: Counts::default(),
+        }
+    }
+}
+
+impl Viewport {
+    pub fn total(&self) -> f64 {
+        self.heights.prefix(self.heights.values.len())
+    }
+    pub fn page(&self) -> f64 {
+        self.page
+    }
+    pub fn scroll(&self) -> f64 {
+        self.scroll
+    }
+    pub fn top(&self) -> usize {
+        self.heights.at(self.scroll)
+    }
+    pub fn block_at_row(&self, row: f64) -> Option<usize> {
+        let offset = self.scroll + row;
+        ((0.0..self.page).contains(&row) && offset < self.total()).then(|| self.heights.at(offset))
+    }
+
+    pub fn y(&self, index: usize) -> f32 {
+        (self.heights.prefix(index) - self.scroll) as f32
+    }
+
+    fn max_scroll(&self) -> f64 {
+        (self.total() - self.page).max(0.0)
+    }
+
+    pub fn scroll_to(&mut self, target: f64, blocks: &[Block]) {
+        self.scroll = target.clamp(0.0, self.max_scroll());
+        self.follow = target > 0.0 && target >= self.max_scroll() - 0.01;
+        self.remember(blocks);
+    }
+
+    fn remember(&mut self, blocks: &[Block]) {
+        let index = self.top();
+        self.anchor = blocks.get(index).map(|block| Anchor {
+            id: block.id.clone(),
+            index,
+            inside: self.scroll - self.heights.prefix(index),
+        });
+    }
+
+    fn restore(&mut self, blocks: &[Block]) {
+        if self.follow {
+            self.scroll = self.max_scroll();
+        } else if let Some(anchor) = &self.anchor {
+            if blocks
+                .get(anchor.index)
+                .is_some_and(|block| block.id == anchor.id)
+            {
+                let inside = anchor
+                    .inside
+                    .min((self.heights.values[anchor.index] - 0.01).max(0.0));
+                self.scroll = (self.heights.prefix(anchor.index) + inside).min(self.max_scroll());
+            }
+        }
+    }
+
+    pub fn open(&self, block: &Block) -> bool {
+        self.choices.get(&block.id).copied().unwrap_or(matches!(
+            block.content,
+            Content::Disclosure { open: true, .. }
+        ))
+    }
+
+    pub fn toggle(&mut self, index: usize, blocks: &[Block]) -> bool {
+        let Some(block) = blocks.get(index) else {
+            return false;
+        };
+        if !matches!(block.content, Content::Disclosure { .. }) {
+            return false;
+        }
+        self.set_open(index, blocks, !self.open(block));
+        true
+    }
+
+    pub fn set_open(&mut self, index: usize, blocks: &[Block], open: bool) {
+        let Some(block) = blocks.get(index) else {
+            return;
+        };
+        self.choices.insert(block.id.clone(), open);
+        while self.heights.values.len() <= index {
+            self.heights.append();
+        }
+        self.heights.set(index, if open { ESTIMATE } else { 2.0 });
+        self.invalidate(index);
+        self.restore(blocks);
+    }
+
+    pub fn invalidate(&mut self, index: usize) {
+        self.layouts.remove(&index);
+    }
+
+    pub fn layout(&self, index: usize) -> Option<&Layout> {
+        self.layouts.get(&index).map(|cached| &cached.layout)
+    }
+
+    pub fn measure(
+        &mut self,
+        blocks: &[Block],
+        page: f64,
+        geometry: Geometry,
+        theme: Theme,
+        changed: impl IntoIterator<Item = usize>,
+        image: impl Fn(&str) -> Option<[u32; 2]>,
+    ) -> Range<usize> {
+        if self.geometry != Some(geometry) {
+            self.geometry = Some(geometry);
+            self.layouts.clear();
+        }
+        self.page = page;
+        while self.heights.values.len() < blocks.len() {
+            self.heights.append();
+        }
+        for index in changed.into_iter().collect::<HashSet<_>>() {
+            self.invalidate(index);
+            if matches!(blocks[index].content, Content::Disclosure { .. })
+                && !self.open(&blocks[index])
+            {
+                self.heights.set(index, 2.0);
+            }
+        }
+        if blocks.is_empty() {
+            return 0..0;
+        }
+        self.restore(blocks);
+        let mut start = self.heights.at((self.scroll - OVERSCAN).max(0.0));
+        let mut end;
+        // Start at the reading edge. Measuring the tail first prevents
+        // a tall new reply from causing work above a following reader.
+        if self.follow {
+            start = blocks.len() - 1;
+            end = blocks.len();
+            self.build(start, &blocks[start], geometry, theme, &image);
+        } else {
+            let anchor = self.top();
+            start = start.min(anchor);
+            end = (anchor + 1).max(start + 1);
+            for (index, block) in blocks.iter().enumerate().take(end).skip(start) {
+                self.build(index, block, geometry, theme, &image);
+            }
+        }
+        loop {
+            self.restore(blocks);
+            let needed_start = self.heights.at((self.scroll - OVERSCAN).max(0.0));
+            let needed_end = self.heights.at(self.scroll + self.page + OVERSCAN) + 1;
+            if needed_start >= start && needed_end <= end {
+                break;
+            }
+            // A single correction can move the needed range. Measure
+            // the adjacent block and re-evaluate before extending again.
+            if needed_start < start {
+                start -= 1;
+                self.build(start, &blocks[start], geometry, theme, &image);
+            }
+            if needed_end > end {
+                self.build(end, &blocks[end], geometry, theme, &image);
+                end += 1;
+            }
+        }
+        self.layouts.retain(|&index, _| {
+            index >= start.saturating_sub(16) && index < end.saturating_add(16)
+        });
+        self.remember(blocks);
+        self.heights.at(self.scroll)..(self.heights.at(self.scroll + self.page) + 1)
+    }
+
+    fn build(
+        &mut self,
+        index: usize,
+        block: &Block,
+        geometry: Geometry,
+        theme: Theme,
+        image: &impl Fn(&str) -> Option<[u32; 2]>,
+    ) {
+        if self.layouts.get(&index).is_some_and(|entry| {
+            entry.revision == block.revision
+                && entry
+                    .layout
+                    .image_sizes
+                    .iter()
+                    .all(|(path, known)| image(path) == *known)
+        }) {
+            return;
+        }
+        self.counts.measured += 1;
+        self.counts.markdown += usize::from(matches!(block.content, Content::Markdown(_)));
+        let layout = Layout::build(block, self.open(block), geometry, theme, image);
+        self.heights.set(index, f64::from(layout.height));
+        self.layouts.insert(
+            index,
+            Cached {
+                revision: block.revision,
+                layout,
+            },
+        );
+    }
+}

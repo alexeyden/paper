@@ -1,6 +1,7 @@
 use crate::{
     ids::{SessionId, ToolCallId, TurnId},
-    tool::ToolResult,
+    session::Provenance,
+    tool::{ToolCall, ToolResult},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ pub enum Outcome {
     Cancelled,
     StepLimit,
     ProviderFailure,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +67,25 @@ pub struct Usage {
 pub enum Event {
     #[serde(rename = "session.created")]
     SessionCreated { cwd: String, model: String },
+    #[serde(rename = "session.metadata")]
+    SessionMetadata { name: String, provider: String },
+    #[serde(rename = "session.archive")]
+    SessionArchive { archived: bool },
+    #[serde(rename = "session.forked")]
+    SessionForked(Provenance),
+    #[serde(rename = "prompt.accepted")]
+    PromptAccepted { submission_id: String, text: String },
+    #[serde(rename = "round.committed")]
+    RoundCommitted { version: u32, tools: Vec<RoundTool> },
+    #[serde(rename = "context.calibrated")]
+    ContextCalibrated { tokens_per_byte: f64 },
+    #[serde(rename = "context.compacted")]
+    ContextCompacted {
+        version: u32,
+        model: String,
+        through_seq: u64,
+        summary: String,
+    },
     #[serde(rename = "session.status")]
     SessionStatus { status: Status },
     #[serde(rename = "user.prompt")]
@@ -93,4 +114,10 @@ pub enum Event {
     TurnCompleted(Terminal),
     #[serde(rename = "turn.failed")]
     TurnFailed(Terminal),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundTool {
+    pub start_seq: u64,
+    pub call: ToolCall,
 }

@@ -11,7 +11,7 @@ use paper_core::{
 use std::pin::Pin;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub enum Message {
     User(String),
     Assistant {

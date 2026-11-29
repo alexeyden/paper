@@ -1,20 +1,28 @@
 use crate::{
     redact::Redactor,
-    session::{Command, Reply, Session, Settings, Subscriber},
+    session::{
+        storage_error, Command, Reply, Session, SessionEntry, SessionRegistry, Settings, Subscriber,
+    },
+    storage::Stored,
 };
 use anyhow::{ensure, Context, Result};
 use paper_core::{
+    config::ContextLimits,
     ids::{SessionId, TurnId},
     rpc::{self, Request, RpcError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION},
 };
 use paper_providers::Provider;
+use paper_session::Catalog;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
-    fs::{self, DirBuilder, Permissions},
+    collections::{HashMap, HashSet},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -22,7 +30,7 @@ use std::{
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -48,8 +56,11 @@ impl Drop for Socket {
 }
 
 struct State {
-    sessions: Mutex<HashMap<SessionId, mpsc::Sender<Command>>>,
+    sessions: Arc<SessionRegistry>,
     state_dir: PathBuf,
+    catalog: Arc<Mutex<Catalog>>,
+    damaged: HashMap<SessionId, String>,
+    stop: CancellationToken,
     model: String,
     settings: Settings,
     shutdown: CancellationToken,
@@ -65,7 +76,51 @@ impl Server {
         max_steps: usize,
         secrets: Vec<String>,
     ) -> Result<Self> {
+        Self::bind_with_context(
+            socket,
+            state_dir,
+            model,
+            provider,
+            max_steps,
+            secrets,
+            ContextLimits::default(),
+        )
+    }
+
+    pub fn bind_with_context(
+        socket: &Path,
+        state_dir: PathBuf,
+        model: String,
+        provider: Arc<dyn Provider>,
+        max_steps: usize,
+        secrets: Vec<String>,
+        context: ContextLimits,
+    ) -> Result<Self> {
         ensure!(max_steps > 0, "max_steps must be positive");
+        context.validate()?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&state_dir)?;
+        if let Some(parent) = state_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            File::open(parent)?.sync_all()?;
+        }
+        let ownership = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(state_dir.join("paperd.lock"))?;
+        // SAFETY: ownership is an open file and remains held for the server lifetime.
+        if unsafe { libc::flock(ownership.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error()).context(
+                "paperd address already in use: another daemon owns this state directory",
+            );
+        }
         let parent = socket
             .parent()
             .context("socket requires an owner-only parent directory")?;
@@ -81,13 +136,25 @@ impl Server {
             "socket directory must be owned by the daemon user with owner-only permissions: {}",
             parent.display()
         );
-        let listener = UnixListener::bind(socket).map_err(|e| {
-            if e.kind() == io::ErrorKind::AddrInUse {
-                anyhow::anyhow!("paperd socket address already in use: {}", socket.display())
-            } else {
-                anyhow::Error::new(e).context(format!("bind {}", socket.display()))
+        if let Ok(meta) = fs::symlink_metadata(socket) {
+            ensure!(
+                meta.file_type().is_socket() && meta.uid() == uid,
+                "Socket path is already in use"
+            );
+            match std::os::unix::net::UnixStream::connect(socket) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    let current = fs::symlink_metadata(socket)?;
+                    ensure!(
+                        (current.dev(), current.ino()) == (meta.dev(), meta.ino()),
+                        "Socket owner changed"
+                    );
+                    fs::remove_file(socket)?;
+                }
+                _ => anyhow::bail!("paperd socket address already in use: {}", socket.display()),
             }
-        })?;
+        }
+        let listener =
+            UnixListener::bind(socket).with_context(|| format!("bind {}", socket.display()))?;
         let meta = fs::symlink_metadata(socket)?;
         let guard = Socket {
             path: socket.to_owned(),
@@ -110,16 +177,23 @@ impl Server {
                         .any(|part| part == secret.as_bytes())
                 })
         });
+        let mut catalog = Catalog::open(&state_dir)?;
+        let damaged = discover(&state_dir, &mut catalog)?;
         Ok(Self {
             listener,
             socket: guard,
             state: Arc::new(State {
-                sessions: Mutex::default(),
+                sessions: Arc::default(),
                 state_dir,
+                catalog: Arc::new(Mutex::new(catalog)),
+                damaged,
+                stop: CancellationToken::new(),
                 model,
                 settings: Settings {
                     provider,
+                    state_lock: Arc::new(ownership),
                     max_steps,
+                    context,
                     shell_path,
                     redactor: Arc::new(Redactor::new(secrets)),
                 },
@@ -135,11 +209,19 @@ impl Server {
             let stream = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break Ok(()),
+                _ = self.state.stop.cancelled() => break Ok(()),
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) => stream,
                     Err(error) => break Err(error.into()),
                 },
             };
+            // SAFETY: geteuid is a side-effect-free process credential query.
+            if !stream
+                .peer_cred()
+                .is_ok_and(|credential| credential.uid() == unsafe { libc::geteuid() })
+            {
+                continue;
+            }
             next_id += 1;
             let state = self.state.clone();
             self.state.tasks.spawn(connection(stream, state, next_id));
@@ -149,8 +231,59 @@ impl Server {
         self.state.tasks.close();
         self.state.tasks.wait().await;
         drop(self.socket);
+        // Release ownership before returning, even if a concurrent fork still
+        // holds a copy of the close-on-exec descriptor.
+        // SAFETY: the descriptor is open and all tracked writers have stopped.
+        let unlocked =
+            unsafe { libc::flock(self.state.settings.state_lock.as_raw_fd(), libc::LOCK_UN) };
+        if unlocked != 0 {
+            return result.and_then(|()| {
+                Err(io::Error::last_os_error()).context("Release paperd state lock")
+            });
+        }
         result
     }
+}
+
+fn discover(root: &Path, catalog: &mut Catalog) -> Result<HashMap<SessionId, String>> {
+    let mut stale: HashSet<_> = catalog.session_ids()?.into_iter().collect();
+    let sessions = root.join("sessions");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&sessions)?;
+    let mut damaged = HashMap::new();
+    for directory in fs::read_dir(sessions)? {
+        let directory = directory?;
+        if !directory.file_type()?.is_dir() {
+            continue;
+        }
+        let id = SessionId(directory.file_name().to_string_lossy().into_owned());
+        stale.remove(&id);
+        let result = (|| {
+            let index = match catalog.indexed(&id) {
+                Ok(index) => index,
+                Err(error) => {
+                    eprintln!("paperd: rebuilding catalog entry for {}: {error}", id.0);
+                    None
+                }
+            };
+            let mut stored = Stored::load(root, id.clone(), index)?;
+            stored.recover("The daemon stopped before recording a terminal outcome.")?;
+            stored.write_memory()?;
+            stored.index(catalog)
+        })();
+        if let Err(error) = result {
+            let message = format!("{}: {error}", id.0);
+            eprintln!("paperd: {message}");
+            catalog.remove_projection(&id)?;
+            damaged.insert(id, message);
+        }
+    }
+    for id in stale {
+        catalog.remove_projection(&id)?;
+    }
+    Ok(damaged)
 }
 
 #[derive(PartialEq, Eq)]
@@ -166,11 +299,17 @@ struct Connection {
     disconnected: CancellationToken,
     attached: HashMap<String, Attachment>,
     handshake: Handshake,
+    wake: Arc<Notify>,
+    generation: u64,
+    stop_after_reply: bool,
 }
 
 struct Attachment {
     sender: mpsc::Sender<Command>,
     watermark: u64,
+    cursor: u64,
+    generation: Option<u64>,
+    ready: bool,
 }
 
 async fn connection(stream: UnixStream, state: Arc<State>, id: u64) {
@@ -184,7 +323,11 @@ async fn connection(stream: UnixStream, state: Arc<State>, id: u64) {
         disconnected: CancellationToken::new(),
         attached: HashMap::new(),
         handshake: Handshake::New,
+        wake: Arc::new(Notify::new()),
+        generation: 0,
+        stop_after_reply: false,
     };
+    let wake = conn.wake.clone();
     loop {
         let message = tokio::select! {
             biased;
@@ -207,13 +350,21 @@ async fn connection(stream: UnixStream, state: Arc<State>, id: u64) {
                     }
                 }
             }
+            _ = wake.notified() => match conn.live_batch().await {
+                Some(message) => message,
+                None => continue,
+            },
             event = notifications.recv() => match event {
                 Some(message) if conn.is_after_snapshot(&message) => message,
                 Some(_) => continue,
                 None => break,
             },
         };
-        if write(&mut writer, &message).await.is_err() {
+        let sent = write(&mut writer, &message).await;
+        if conn.stop_after_reply {
+            state.stop.cancel();
+        }
+        if sent.is_err() {
             break;
         }
     }
@@ -240,8 +391,49 @@ impl Connection {
         params["session_id"]
             .as_str()
             .and_then(|id| self.attached.get(id))
-            .zip(params["seq"].as_u64())
-            .is_none_or(|(attachment, seq)| seq > attachment.watermark)
+            .is_some_and(|attachment| {
+                attachment.generation.is_none()
+                    && params["seq"]
+                        .as_u64()
+                        .is_none_or(|seq| seq > attachment.watermark)
+            })
+    }
+
+    async fn live_batch(&mut self) -> Option<Value> {
+        for (id, attachment) in &mut self.attached {
+            let Some(generation) = attachment.generation.filter(|_| attachment.ready) else {
+                continue;
+            };
+            let cursor = attachment.cursor;
+            match forward(&attachment.sender, |reply| Command::Page {
+                after: cursor,
+                through: None,
+                reply,
+            })
+            .await
+            {
+                Ok(page) if page["through"].as_u64().is_some_and(|seq| seq > cursor) => {
+                    attachment.cursor = page["through"].as_u64().expect("page cursor");
+                    self.wake.notify_one();
+                    return Some(rpc::notification(
+                        "session.events",
+                        json!({
+                            "session_id": id, "generation": generation,
+                            "from": cursor + 1, "through": attachment.cursor, "events": page["events"],
+                        }),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    attachment.ready = false;
+                    return Some(rpc::notification(
+                        "session.error",
+                        json!({"session_id": id, "error": error}),
+                    ));
+                }
+            }
+        }
+        None
     }
 
     async fn request(&mut self, state: &State, frame: &[u8]) -> Option<Value> {
@@ -291,7 +483,7 @@ impl Connection {
                 }
                 self.handshake = Handshake::AwaitingInitialized;
                 return Ok(
-                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION}),
+                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1]}),
                 );
             }
             "initialized" if self.handshake == Handshake::AwaitingInitialized && !has_id => {
@@ -307,60 +499,265 @@ impl Connection {
             _ => {}
         }
         match request.method.as_str() {
+            "daemon.status" => Ok(json!({"pid": std::process::id()})),
+            "daemon.stop" => {
+                self.stop_after_reply = true;
+                Ok(json!({"stopping": true}))
+            }
+            "session.list" => Ok(json!({
+                "sessions": state.catalog.lock().expect("catalog").list().map_err(storage_error)?,
+                "errors": state.damaged,
+            })),
+            "session.resolve" => {
+                let Lookup { session_id } = params(request.params)?;
+                Ok(json!(state.resolve(&session_id.0)?))
+            }
+            "session.resume" => {
+                let CreateOrResume {
+                    session_id,
+                    cwd,
+                    model,
+                    provider,
+                } = params(request.params)?;
+                let meta = state.resolve(&session_id.0)?;
+                if provider
+                    .as_deref()
+                    .is_some_and(|provider| provider != "deepseek")
+                {
+                    return Err(RpcError::new(
+                        -32008,
+                        "Unsupported provider; expected deepseek",
+                    ));
+                }
+                let cwd = cwd
+                    .map(fs::canonicalize)
+                    .transpose()
+                    .map_err(|error| RpcError::new(-32602, format!("Invalid cwd: {error}")))?;
+                if cwd.is_some_and(|cwd| cwd != Path::new(&meta.cwd))
+                    || model
+                        .is_some_and(|model| deepseek_model(&model) != deepseek_model(&meta.model))
+                    || provider.is_some_and(|provider| provider != meta.provider)
+                {
+                    return Err(RpcError::new(
+                        -32602,
+                        "Resume settings conflict with stored session",
+                    ));
+                }
+                forward(&state.session(&meta.id)?, Command::Resume).await
+            }
+            "session.close" => {
+                let Lookup { session_id } = params(request.params)?;
+                let meta = state.resolve(&session_id.0)?;
+                forward(&state.session(&meta.id)?, Command::Close).await
+            }
+            "session.fork" => {
+                let Fork {
+                    source_id,
+                    through_seq,
+                } = params(request.params)?;
+                let meta = state.resolve(&source_id.0)?;
+                forward(&state.session(&meta.id)?, |reply| Command::Fork {
+                    through: through_seq,
+                    state: state.state_dir.clone(),
+                    reply,
+                })
+                .await
+            }
+            "session.preference" => {
+                let Preference {
+                    session_id,
+                    block_id,
+                    collapsed,
+                } = params(request.params)?;
+                if !self.attached.contains_key(&session_id.0)
+                    || block_id.len() > 256
+                    || block_id.is_empty()
+                {
+                    return Err(RpcError::new(-32602, "Invalid view preference"));
+                }
+                state
+                    .catalog
+                    .lock()
+                    .expect("catalog")
+                    .preference(&session_id, &block_id, collapsed)
+                    .map_err(storage_error)?;
+                Ok(json!({"saved": true}))
+            }
             "session.create" => {
-                let Create { cwd, model } = params(request.params)?;
+                let Create {
+                    cwd,
+                    model,
+                    name,
+                    provider,
+                } = params(request.params)?;
+                if provider
+                    .as_deref()
+                    .is_some_and(|provider| provider != "deepseek")
+                {
+                    return Err(RpcError::new(
+                        -32008,
+                        "Unsupported provider; expected deepseek",
+                    ));
+                }
+                if name
+                    .as_ref()
+                    .is_some_and(|name| name.trim().is_empty() || name.len() > 256)
+                {
+                    return Err(RpcError::new(
+                        -32602,
+                        "Session name must contain 1 to 256 bytes",
+                    ));
+                }
                 if !cwd.is_absolute() || !cwd.is_dir() {
                     return Err(RpcError::new(
                         -32602,
                         "cwd must be an existing absolute directory",
                     ));
                 }
+                let cwd = fs::canonicalize(cwd)
+                    .map_err(|error| RpcError::new(-32602, format!("Invalid cwd: {error}")))?;
                 let model = model.unwrap_or_else(|| state.model.clone());
-                if model.trim().is_empty() {
-                    return Err(RpcError::new(-32602, "model must not be empty"));
+                if deepseek_model(&model).is_empty()
+                    || model.len() > 256
+                    || model
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())
+                {
+                    return Err(RpcError::new(-32602, "Invalid DeepSeek model name"));
                 }
                 let id = SessionId::fresh();
-                let session = Session::create(
+                Session::create(
                     id.clone(),
                     &state.state_dir,
-                    cwd,
-                    model,
+                    &cwd,
+                    &model,
+                    name,
                     state.settings.clone(),
+                    state.catalog.clone(),
                 )?;
-                let sender = session.spawn(&state.tasks, state.shutdown.clone());
-                state
-                    .sessions
-                    .lock()
-                    .expect("session registry")
-                    .insert(id.clone(), sender);
                 Ok(json!({"session_id":id}))
             }
             "session.attach" => {
                 let Attach {
                     session_id,
                     last_event_id,
+                    format,
+                    tail,
+                    cursor_token,
                 } = params(request.params)?;
                 let sender = state.session(&session_id)?;
+                if format.is_some_and(|version| version != 1)
+                    || (tail.is_some() && format.is_none())
+                {
+                    return Err(RpcError::new(-32006, "Unsupported paged attach format"));
+                }
+                let generation = format.map(|_| {
+                    self.generation += 1;
+                    self.generation
+                });
                 let subscriber = Subscriber {
                     id: self.id,
                     events: self.events.clone(),
                     disconnected: self.disconnected.clone(),
+                    wake: generation.map(|_| self.wake.clone()),
                 };
-                let snapshot = forward(&sender, |reply| Command::Attach {
+                let mut snapshot = forward(&sender, |reply| Command::Attach {
                     after: last_event_id,
+                    tail,
+                    cursor_token,
                     subscriber,
                     reply,
                 })
                 .await?;
                 let watermark = snapshot["watermark"].as_u64().expect("snapshot watermark");
-                self.attached
-                    .insert(session_id.0, Attachment { sender, watermark });
+                self.attached.insert(
+                    session_id.0,
+                    Attachment {
+                        sender,
+                        watermark,
+                        cursor: snapshot["after"].as_u64().expect("snapshot cursor"),
+                        generation,
+                        ready: false,
+                    },
+                );
+                if let Some(generation) = generation {
+                    snapshot["generation"] = json!(generation);
+                }
                 Ok(snapshot)
             }
+            "session.page" => {
+                let Page {
+                    session_id,
+                    generation,
+                    after,
+                } = params(request.params)?;
+                let attachment = self.attachment(&session_id, generation)?;
+                if attachment.ready || after != attachment.cursor {
+                    return Err(RpcError::new(-32602, "Unexpected replay cursor"));
+                }
+                let through = attachment.watermark;
+                let page = forward(&attachment.sender, |reply| Command::Page {
+                    after,
+                    through: Some(through),
+                    reply,
+                })
+                .await?;
+                attachment.cursor = page["through"].as_u64().expect("page cursor");
+                Ok(page)
+            }
+            "session.ready" => {
+                let Page {
+                    session_id,
+                    generation,
+                    after,
+                } = params(request.params)?;
+                let attachment = self.attachment(&session_id, generation)?;
+                if after != attachment.watermark || after != attachment.cursor {
+                    return Err(RpcError::new(
+                        -32602,
+                        "Replay has not reached the attachment watermark",
+                    ));
+                }
+                attachment.ready = true;
+                self.wake.notify_one();
+                Ok(json!({"ready": true}))
+            }
+            "session.detach" => {
+                let Lookup { session_id } = params(request.params)?;
+                if let Some(attachment) = self.attached.remove(&session_id.0) {
+                    let _ = attachment.sender.send(Command::Detach(self.id)).await;
+                }
+                Ok(json!({"detached": true}))
+            }
+            "session.submission" => {
+                let Submission {
+                    session_id,
+                    submission_id,
+                } = params(request.params)?;
+                forward(&state.session(&session_id)?, |reply| Command::Submission {
+                    id: submission_id,
+                    reply,
+                })
+                .await
+            }
             "session.prompt" => {
-                let Prompt { session_id, text } = params(request.params)?;
+                let Prompt {
+                    session_id,
+                    text,
+                    submission_id,
+                } = params(request.params)?;
+                if submission_id.as_ref().is_some_and(|id| {
+                    id.is_empty()
+                        || id.len() > 128
+                        || !id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                }) {
+                    return Err(RpcError::new(-32602, "Invalid submission ID"));
+                }
                 forward(&state.session(&session_id)?, |reply| Command::Prompt {
                     text,
+                    submission: submission_id,
                     reply,
                 })
                 .await
@@ -381,14 +778,69 @@ impl Connection {
     }
 }
 
+impl Connection {
+    fn attachment(&mut self, id: &SessionId, generation: u64) -> Result<&mut Attachment, RpcError> {
+        self.attached
+            .get_mut(&id.0)
+            .filter(|attachment| attachment.generation == Some(generation))
+            .ok_or_else(|| RpcError::new(-32006, "Attachment generation expired"))
+    }
+}
+
 impl State {
-    fn session(&self, id: &SessionId) -> Result<mpsc::Sender<Command>, RpcError> {
-        self.sessions
+    fn resolve(&self, query: &str) -> Result<paper_core::session::SessionMeta, RpcError> {
+        if let Some(error) = self.damaged.get(&SessionId(query.into())) {
+            return Err(storage_error(error));
+        }
+        let mut matches = self
+            .catalog
             .lock()
-            .expect("session registry")
-            .get(id)
-            .cloned()
-            .ok_or_else(|| RpcError::new(-32001, "Unknown session"))
+            .expect("catalog")
+            .lookup(query)
+            .map_err(storage_error)?
+            .into_iter();
+        let first = matches
+            .next()
+            .ok_or_else(|| RpcError::new(-32001, format!("Unknown session {query}")))?;
+        let candidates: Vec<_> = matches.map(|meta| meta.id.0).collect();
+        if candidates.is_empty() {
+            return Ok(first);
+        }
+        let mut ids = vec![first.id.0];
+        ids.extend(candidates);
+        Err(RpcError::new(
+            -32007,
+            format!("Ambiguous session name {query}: {}", ids.join(", ")),
+        )
+        .with_data(json!({"candidates":ids})))
+    }
+
+    fn session(&self, id: &SessionId) -> Result<mpsc::Sender<Command>, RpcError> {
+        let mut sessions = self.sessions.lock().expect("session registry");
+        match sessions.get(id) {
+            Some(SessionEntry::Running(sender)) => return Ok(sender.clone()),
+            Some(SessionEntry::Failed) => return Err(storage_error("previous write failed")),
+            None => {}
+        }
+        let meta = self.resolve(&id.0)?;
+        if meta.id != *id {
+            return Err(RpcError::new(-32001, "Expected an exact session ID"));
+        }
+        let index = self
+            .catalog
+            .lock()
+            .expect("catalog")
+            .indexed(id)
+            .map_err(storage_error)?;
+        let stored = Stored::load(&self.state_dir, id.clone(), index).map_err(storage_error)?;
+        let session = Session::new(stored, self.settings.clone(), self.catalog.clone());
+        let sender = session.spawn(
+            &self.tasks,
+            self.shutdown.clone(),
+            Arc::downgrade(&self.sessions),
+        );
+        sessions.insert(id.clone(), SessionEntry::Running(sender.clone()));
+        Ok(sender)
     }
 }
 
@@ -400,6 +852,10 @@ async fn forward(
     let stopped = || RpcError::new(-32005, "Session task unavailable");
     sender.send(command(reply)).await.map_err(|_| stopped())?;
     result.await.map_err(|_| stopped())?
+}
+
+fn deepseek_model(model: &str) -> &str {
+    model.strip_prefix("deepseek/").unwrap_or(model)
 }
 
 fn valid_request(request: &Request) -> bool {
@@ -436,6 +892,8 @@ struct ClientInfo {
 struct Create {
     cwd: PathBuf,
     model: Option<String>,
+    name: Option<String>,
+    provider: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -443,16 +901,59 @@ struct Attach {
     session_id: SessionId,
     #[serde(default, rename = "lastEventId", alias = "last_event_id")]
     last_event_id: u64,
+    format: Option<u32>,
+    tail: Option<u64>,
+    cursor_token: Option<SessionId>,
 }
 
 #[derive(Deserialize)]
 struct Prompt {
     session_id: SessionId,
     text: String,
+    submission_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Cancel {
     session_id: SessionId,
     turn_id: TurnId,
+}
+
+#[derive(Deserialize)]
+struct Lookup {
+    session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+struct CreateOrResume {
+    session_id: SessionId,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Fork {
+    source_id: SessionId,
+    through_seq: u64,
+}
+
+#[derive(Deserialize)]
+struct Preference {
+    session_id: SessionId,
+    block_id: String,
+    collapsed: bool,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    session_id: SessionId,
+    generation: u64,
+    after: u64,
+}
+
+#[derive(Deserialize)]
+struct Submission {
+    session_id: SessionId,
+    submission_id: String,
 }

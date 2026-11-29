@@ -31,6 +31,8 @@ Use the [M0 code-level implementation handoff](m0-implementation.md) for crate i
 
 ## M1 Interactive sheet
 
+Use the [M1 code-level implementation handoff](m1-implementation.md) for the renderer, transcript projection, CLI integration and PTY acceptance checks.
+
 Build paper-ui first against the transcript fixture. Implement a Veter probe, clipped sheet, paper style, Markdown layout and Unicode cell measurement. Establish wrapping, code plates, tables and image upload before optimizing streaming. Keep harness-specific projection in paper-blocks and input dispatch in paper-cli. Check the §7 dependency boundaries in CI and pin the compatible VGE protocol revision.
 
 Add stable block IDs, lazy layout, collapsible tool results, error expansion, reader anchors and sticky-bottom scrolling. Batch updates to the active block at 30–60 Hz. Wire the composer, history, multiline entry, keyboard and mouse navigation, cancellation, themes and OSC 52 block/code copy. Bind pickers, slash commands and completions as their daemon operations land.
@@ -38,6 +40,8 @@ Add stable block IDs, lazy layout, collapsible tool results, error expansion, re
 **Exit test.** Replay a fixture on a PTY with the VGE probe answered. Scroll above a streaming reply, resize, collapse a preceding tool result, and verify the same text stays anchored. Check representative VGE command goldens, wide glyph boundaries, cleanup on exit and a live prompt in Veter.
 
 ## M2 Durable sessions
+
+Use the [M2 code-level implementation handoff](m2-implementation.md) for journal recovery, bounded attach, fork semantics and the release acceptance scenario.
 
 Implement session listing, attach/detach, resume, fork at a sequence, close/archive and daemon lifecycle commands. Finish headless text, JSON and stream-JSON output and model/provider/cwd selection. Build snapshot plus delta attach around one sequence watermark. Bound subscriber queues and resnapshot lagging clients. Persist UI collapse preferences separately from model history.
 

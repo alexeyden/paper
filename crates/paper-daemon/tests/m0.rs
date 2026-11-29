@@ -1,3 +1,6 @@
+#[path = "support/interactive.rs"]
+mod interactive;
+
 use futures_util::StreamExt as _;
 use paper_core::{
     event::{Event, Outcome, Record},
@@ -317,6 +320,7 @@ enum Response {
     Status(u16),
     Stream(String),
     Stall(String),
+    Delayed(String, String, tokio::sync::oneshot::Receiver<()>),
 }
 
 async fn mock(responses: Vec<Response>) -> (String, JoinHandle<Vec<Value>>) {
@@ -343,6 +347,12 @@ async fn mock(responses: Vec<Response>) -> (String, JoinHandle<Vec<Value>>) {
                 }
                 Response::Stream(events) => {
                     send_sse(socket, &events).await;
+                    socket.write_all(b"0\r\n\r\n").await.unwrap();
+                }
+                Response::Delayed(initial, final_events, resume) => {
+                    send_sse(socket, &initial).await;
+                    timeout(DEADLINE, resume).await.unwrap().unwrap();
+                    send_chunks(socket, &final_events).await;
                     socket.write_all(b"0\r\n\r\n").await.unwrap();
                 }
                 Response::Stall(events) => {
@@ -391,6 +401,10 @@ async fn read_request(socket: &mut BufReader<TcpStream>) -> Value {
 
 async fn send_sse(socket: &mut TcpStream, events: &str) {
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+    send_chunks(socket, events).await;
+}
+
+async fn send_chunks(socket: &mut TcpStream, events: &str) {
     for piece in events.as_bytes().chunks(7) {
         socket
             .write_all(format!("{:x}\r\n", piece.len()).as_bytes())
@@ -687,19 +701,25 @@ impl RpcClient {
             if frame["id"] == id {
                 return frame;
             }
-            assert_eq!(frame["method"], "session.event");
+            assert!(matches!(
+                frame["method"].as_str(),
+                Some("session.event" | "session.events")
+            ));
         }
     }
 
-    async fn through_completion(&mut self, mut seq: u64) {
+    async fn through_completion(&mut self, mut seq: u64) -> u64 {
         loop {
             let frame = self.read().await;
-            assert_eq!(frame["method"], "session.event");
+            assert!(matches!(
+                frame["method"].as_str(),
+                Some("session.event" | "session.events")
+            ));
             let record: Record = serde_json::from_value(frame["params"].clone()).unwrap();
             seq += 1;
             assert_eq!(record.seq, seq);
             match record.event {
-                Event::TurnCompleted(_) => break,
+                Event::TurnCompleted(_) => return seq,
                 Event::TurnFailed(terminal) => panic!("unexpected failure {terminal:?}"),
                 _ => {}
             }
@@ -754,7 +774,7 @@ async fn attach_while_busy_and_ignore_cancellation_for_a_previous_turn() {
             [3, 4, 5]
         );
         gate.add_permits(1);
-        second.through_completion(5).await;
+        let first_terminal = second.through_completion(5).await;
 
         let second_id =
             first.call("session.prompt", valid_prompt).await["result"]["turn_id"].clone();
@@ -767,7 +787,7 @@ async fn attach_while_busy_and_ignore_cancellation_for_a_previous_turn() {
             .await;
         assert_eq!(cancelled["result"]["cancelled"], false);
         gate.add_permits(1);
-        second.through_completion(8).await;
+        second.through_completion(first_terminal).await;
         stop.cancel();
         served.await.unwrap().unwrap();
     })
@@ -776,10 +796,19 @@ async fn attach_while_busy_and_ignore_cancellation_for_a_previous_turn() {
 }
 
 async fn cli_peer(env: &Env) -> (Child, BufReader<UnixStream>) {
+    cli_peer_with_args(env, &[]).await
+}
+
+async fn cli_peer_with_args(env: &Env, args: &[&str]) -> (Child, BufReader<UnixStream>) {
     let socket = env.socket();
     fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(socket).unwrap();
-    let cli = env.cli("Test startup");
+    let cli = env
+        .command(cli_binary())
+        .args(["-p", "Test startup"])
+        .args(args)
+        .spawn()
+        .unwrap();
     let (socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     (cli, BufReader::new(socket))
 }
@@ -861,4 +890,94 @@ async fn ctrl_c_cancels_a_prompt_with_acknowledgement_in_flight() {
     reply_to_cli(&mut peer, &cancel, json!({"cancelled":true})).await;
     let result = output(cli).await;
     assert_eq!(result.status.code(), Some(130), "{result:?}");
+}
+
+#[path = "support/durable.rs"]
+mod durable;
+
+#[tokio::test]
+async fn json_interrupt_reports_unknown_daemon_outcome() {
+    async fn check(format: &str, response: &str, expected: &str) {
+        let env = Env::new();
+        let (mut cli, mut peer) = cli_peer_with_args(&env, &["--output-format", format]).await;
+        let initialize = expect_cli_request(&mut peer, "initialize").await;
+        reply_to_cli(
+            &mut peer,
+            &initialize,
+            json!({
+                "protocolVersion":rpc::PROTOCOL_VERSION, "serverInfo":{"name":"paperd"}
+            }),
+        )
+        .await;
+        expect_cli_request(&mut peer, "initialized").await;
+        let create = expect_cli_request(&mut peer, "session.create").await;
+        reply_to_cli(&mut peer, &create, json!({"session_id":"ses_waiting"})).await;
+        let attach = expect_cli_request(&mut peer, "session.attach").await;
+        reply_to_cli(&mut peer, &attach, json!({"watermark":0})).await;
+        let prompt = expect_cli_request(&mut peer, "session.prompt").await;
+        reply_to_cli(&mut peer, &prompt, json!({"turn_id":"turn_running"})).await;
+        let mut streaming = if format == "stream-json" {
+            let notice = rpc::notification(
+                "session.event",
+                json!({
+                    "v":1,"session_id":"ses_waiting","turn_id":"turn_running","seq":1,
+                    "at":"2026-11-29T00:00:00Z","type":"text.delta","data":{"text":"Partial"},
+                }),
+            );
+            peer.get_mut()
+                .write_all(format!("{notice}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut stdout = BufReader::new(cli.stdout.take().unwrap());
+            let mut first = String::new();
+            timeout(DEADLINE, stdout.read_line(&mut first))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&first).unwrap()["type"],
+                "event"
+            );
+            Some(stdout)
+        } else {
+            None
+        };
+
+        signal(&cli, libc::SIGINT);
+        let cancel = expect_cli_request(&mut peer, "session.cancel").await;
+        let peer = match response {
+            "disconnect" => {
+                drop(peer);
+                None
+            }
+            "decline" => {
+                reply_to_cli(&mut peer, &cancel, json!({"cancelled":false})).await;
+                Some(peer)
+            }
+            "timeout" => Some(peer),
+            _ => unreachable!(),
+        };
+        let result = output(cli).await;
+        drop(peer);
+        assert_eq!(result.status.code(), Some(130), "{result:?}");
+        let mut terminal = result.stdout;
+        if let Some(stdout) = &mut streaming {
+            stdout.read_to_end(&mut terminal).await.unwrap();
+        }
+        let terminal: Value = serde_json::from_slice(&terminal).unwrap();
+        assert_eq!(terminal["type"], "terminal");
+        assert_eq!(terminal["outcome"], "interrupted");
+        assert_eq!(terminal["source"], "client");
+        assert!(terminal["daemon_outcome"].is_null());
+        assert_eq!(terminal["turn_id"], "turn_running");
+        assert_eq!(terminal["cancellation"], expected);
+        if format == "stream-json" {
+            assert_eq!(terminal["text"], "Partial");
+        }
+    }
+    tokio::join!(
+        check("json", "decline", "not_accepted"),
+        check("stream-json", "timeout", "unconfirmed"),
+        check("json", "disconnect", "unconfirmed"),
+    );
 }

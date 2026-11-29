@@ -25,13 +25,14 @@ async fn run() -> Result<()> {
         .into_iter()
         .chain(env::var("DEEPSEEK_API_KEY").ok())
         .collect();
-    let server = Server::bind(
+    let server = Server::bind_with_context(
         &paths.socket,
         paths.state,
         config.defaults.model,
         provider,
         config.defaults.max_steps,
         secrets,
+        config.defaults.context,
     )?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;

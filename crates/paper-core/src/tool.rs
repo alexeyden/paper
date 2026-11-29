@@ -2,14 +2,14 @@ use crate::ids::ToolCallId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolDefinition {
     pub name: &'static str,
     pub description: &'static str,
     pub parameters: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,

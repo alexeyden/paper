@@ -1,7 +1,11 @@
-use crate::{redact::Redactor, session::Command};
+use crate::{
+    history::{round, Memory},
+    redact::Redactor,
+    session::Command,
+};
 use futures_util::StreamExt;
 use paper_core::{
-    event::{Event, Outcome, Terminal},
+    event::{Event, Outcome, RoundTool, Terminal},
     ids::{ToolCallId, TurnId},
 };
 use paper_providers::{CompletionRequest, Message, Provider, ProviderEvent, StopReason};
@@ -18,6 +22,8 @@ pub(crate) struct Worker {
     pub cwd: PathBuf,
     pub model: String,
     pub max_steps: usize,
+    pub context_window: usize,
+    pub compaction_threshold: f64,
     pub shell_path: Option<OsString>,
     pub provider: Arc<dyn Provider>,
     pub redactor: Arc<Redactor>,
@@ -33,13 +39,22 @@ enum End {
 }
 
 impl Worker {
-    pub(crate) async fn run(self, mut history: Vec<Message>) {
+    pub(crate) async fn run(
+        self,
+        exchanges: Vec<(u64, Vec<Message>)>,
+        mut memory: Option<Memory>,
+        mut current: Vec<Message>,
+        mut ratio: Option<f64>,
+    ) {
         let terminal = |outcome, message| Terminal {
             interrupted: false,
             outcome,
             message,
         };
-        let terminal = match self.complete(&mut history).await {
+        let terminal = match self
+            .complete(&exchanges, &mut memory, &mut current, &mut ratio)
+            .await
+        {
             Ok(()) => Some(terminal(Outcome::Success, None)),
             Err(End::Cancelled) => Some(Terminal::cancelled()),
             Err(End::Limit) => Some(terminal(
@@ -56,13 +71,12 @@ impl Worker {
             .session
             .send(Command::Finished {
                 id: self.id,
-                history,
                 terminal,
             })
             .await;
     }
 
-    async fn store(&self, event: Event) -> Result<(), End> {
+    async fn store(&self, event: Event) -> Result<u64, End> {
         let (ack, written) = oneshot::channel();
         self.session
             .send(Command::Persist {
@@ -86,21 +100,18 @@ impl Worker {
         }
     }
 
-    async fn complete(&self, history: &mut Vec<Message>) -> Result<(), End> {
+    async fn complete(
+        &self,
+        exchanges: &[(u64, Vec<Message>)],
+        memory: &mut Option<Memory>,
+        current: &mut Vec<Message>,
+        ratio: &mut Option<f64>,
+    ) -> Result<(), End> {
         for _ in 0..self.max_steps {
             self.check_cancel()?;
-            let request = CompletionRequest {
-                instructions: INSTRUCTIONS.into(),
-                history: history.clone(),
-                tools: paper_tools::definitions(),
-                model: self.model.clone(),
-            };
-            let provider = self.provider.stream(request, self.cancel.clone());
-            let mut stream = tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return Err(End::Cancelled),
-                stream = provider => stream.map_err(|e| End::Provider(format!("{e:#}")))?,
-            };
+            let request = self.request(exchanges, memory, current, *ratio).await?;
+            let request_bytes = request_bytes(&request);
+            let mut stream = self.stream(request).await?;
             let mut calls = Vec::new();
             let mut text = TranscriptText::default();
             let mut reasoning = TranscriptText::default();
@@ -123,7 +134,19 @@ impl Worker {
                     }
                     Some(Ok(ProviderEvent::ToolCall(call))) => calls.push(call),
                     Some(Ok(ProviderEvent::Usage(usage))) => {
-                        self.store(Event::Usage(usage)).await?
+                        if usage.prompt_tokens > 0 {
+                            let observed = (usage.prompt_tokens as f64
+                                / request_bytes.max(1) as f64)
+                                .clamp(0.05, 2.0);
+                            let calibrated =
+                                ratio.map_or(observed, |old| old * 0.75 + observed * 0.25);
+                            *ratio = Some(calibrated);
+                            self.store(Event::ContextCalibrated {
+                                tokens_per_byte: calibrated,
+                            })
+                            .await?;
+                        }
+                        self.store(Event::Usage(usage)).await?;
                     }
                     Some(Ok(ProviderEvent::Done(stop))) => break Ok(stop),
                     Some(Err(e)) => break Err(End::Provider(format!("{e:#}"))),
@@ -141,33 +164,59 @@ impl Worker {
             self.check_cancel()?;
             match stop {
                 StopReason::Stop if calls.is_empty() => {
-                    history.push(Message::Assistant {
-                        text: text.full,
-                        reasoning: reasoning.full,
-                        calls,
-                    });
+                    self.store(Event::RoundCommitted {
+                        version: 1,
+                        tools: Vec::new(),
+                    })
+                    .await?;
                     return Ok(());
                 }
                 StopReason::ToolCalls if !calls.is_empty() => {}
                 _ => return Err(End::Provider(format!("Provider ended with {stop:?}"))),
             }
 
-            let mut dispatched = Vec::new();
+            let mut committed = Vec::new();
             let mut results = Vec::new();
+            let mut prepared = Vec::new();
+            let mut encoded_bytes = 0;
             for call in calls {
+                let parsed = serde_json::from_str(&call.arguments);
+                let mut arguments = parsed
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+                self.redactor.value(&mut arguments);
+                let normalized = paper_core::tool::ToolCall {
+                    id: ToolCallId(self.redactor.text(&call.id.0)),
+                    name: self.redactor.text(&call.name),
+                    arguments: if parsed.as_ref().is_ok_and(|original| *original != arguments) {
+                        arguments.to_string()
+                    } else {
+                        self.redactor.text(&call.arguments)
+                    },
+                };
+                encoded_bytes += serde_json::to_vec(&normalized)
+                    .map_err(|error| End::Provider(error.to_string()))?
+                    .len();
+                if encoded_bytes > 4 * 1024 * 1024 {
+                    return Err(End::Provider(
+                        "Provider tool calls exceed the round size limit".into(),
+                    ));
+                }
+                prepared.push((call, normalized, arguments));
+            }
+            for (call, normalized, arguments) in prepared {
                 if self.cancel.is_cancelled() {
                     break;
                 }
-                let mut arguments = serde_json::from_str(&call.arguments)
-                    .unwrap_or_else(|_| Value::String(call.arguments.clone()));
-                self.redactor.value(&mut arguments);
-                let stored_id = ToolCallId(self.redactor.text(&call.id.0));
-                self.store(Event::ToolStarted {
-                    call_id: stored_id.clone(),
-                    name: self.redactor.text(&call.name),
-                    arguments,
-                })
-                .await?;
+                let start_seq = self
+                    .store(Event::ToolStarted {
+                        call_id: normalized.id.clone(),
+                        name: normalized.name.clone(),
+                        arguments,
+                    })
+                    .await?;
+                self.check_cancel()?;
                 let mut result = paper_tools::dispatch(
                     &call,
                     &self.cwd,
@@ -182,21 +231,24 @@ impl Worker {
                     error.message = self.redactor.text(&error.message);
                 }
                 self.store(Event::ToolCompleted {
-                    call_id: stored_id,
-                    name: self.redactor.text(&call.name),
+                    call_id: normalized.id.clone(),
+                    name: normalized.name.clone(),
                     result: result.clone(),
                 })
                 .await?;
-                dispatched.push(call.clone());
-                results.push(Message::Tool { call, result });
-            }
-            if !dispatched.is_empty() {
-                history.push(Message::Assistant {
-                    text: text.full,
-                    reasoning: reasoning.full,
-                    calls: dispatched,
+                committed.push(RoundTool {
+                    start_seq,
+                    call: normalized.clone(),
                 });
-                history.extend(results);
+                results.push((normalized, result));
+            }
+            if !committed.is_empty() {
+                self.store(Event::RoundCommitted {
+                    version: 1,
+                    tools: committed,
+                })
+                .await?;
+                current.extend(round(text.safe, reasoning.safe, &results));
             }
             self.check_cancel()?;
         }
@@ -210,17 +262,19 @@ impl Worker {
         delta: String,
         reasoning: bool,
     ) -> Result<(), End> {
-        if target.full.len() + delta.len() > MAX_ROUND_TEXT_BYTES {
+        if target.received + delta.len() > MAX_ROUND_TEXT_BYTES {
             return Err(End::Provider("Provider round exceeded text limit".into()));
         }
-        target.full.push_str(&delta);
+        target.received += delta.len();
         target.pending.push_str(&delta);
         let safe = self.redactor.stream(&mut target.pending, false);
+        target.safe.push_str(&safe);
         self.emit(safe, reasoning).await
     }
 
     async fn flush(&self, target: &mut TranscriptText, reasoning: bool) -> Result<(), End> {
         let safe = self.redactor.stream(&mut target.pending, true);
+        target.safe.push_str(&safe);
         self.emit(safe, reasoning).await
     }
 
@@ -228,17 +282,190 @@ impl Worker {
         if text.is_empty() {
             return Ok(());
         }
-        let event = if reasoning {
-            Event::ReasoningDelta { text }
-        } else {
-            Event::TextDelta { text }
-        };
-        self.store(event).await
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let mut boundary = rest.len().min(64 * 1024);
+            while !rest.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            let (chunk, tail) = rest.split_at(boundary);
+            let event = if reasoning {
+                Event::ReasoningDelta { text: chunk.into() }
+            } else {
+                Event::TextDelta { text: chunk.into() }
+            };
+            self.store(event).await?;
+            rest = tail;
+        }
+        Ok(())
     }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<paper_providers::EventStream, End> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(End::Cancelled),
+            stream = self.provider.stream(request, self.cancel.clone()) =>
+                stream.map_err(|error| End::Provider(format!("{error:#}"))),
+        }
+    }
+
+    async fn request(
+        &self,
+        exchanges: &[(u64, Vec<Message>)],
+        memory: &mut Option<Memory>,
+        current: &[Message],
+        ratio: Option<f64>,
+    ) -> Result<CompletionRequest, End> {
+        let ratio = ratio.unwrap_or(0.25);
+        let estimate =
+            |request: &CompletionRequest| (request_bytes(request) as f64 * ratio).ceil() as usize;
+        let make = |memory: Option<&Memory>| {
+            let mut history = memory.map_or_else(Vec::new, |memory| {
+                vec![Message::User(format!(
+                    "Paper summary of earlier conversation:\n{}",
+                    memory.summary
+                ))]
+            });
+            let through = memory.map_or(0, |memory| memory.through);
+            history.extend(
+                exchanges
+                    .iter()
+                    .filter(|(seq, _)| *seq > through)
+                    .flat_map(|(_, messages)| messages.iter().cloned()),
+            );
+            history.extend_from_slice(current);
+            CompletionRequest {
+                instructions: INSTRUCTIONS.into(),
+                history,
+                tools: paper_tools::definitions(),
+                model: self.model.clone(),
+            }
+        };
+        let threshold = (self.context_window as f64 * self.compaction_threshold) as usize;
+        let mut request = make(memory.as_ref());
+        while estimate(&request) > threshold {
+            let covered = memory.as_ref().map_or(0, |memory| memory.through);
+            let first = exchanges.partition_point(|(seq, _)| *seq <= covered);
+            let mut summary_request = CompletionRequest {
+                instructions: "Summarize the conversation for a later agent. Preserve user goals, constraints, decisions, tool outcomes and unfinished work. Produce only a concise factual memory.".into(),
+                history: Vec::new(),
+                tools: Vec::new(),
+                model: self.model.clone(),
+            };
+            if let Some(previous) = memory.as_ref() {
+                summary_request.history.push(Message::User(format!(
+                    "Earlier summary:\n{}",
+                    previous.summary
+                )));
+            }
+            let mut through = None;
+            let mut compact = Vec::new();
+            // Always retain the newest completed exchange intact.
+            for (seq, messages) in exchanges
+                .iter()
+                .skip(first)
+                .take(exchanges.len().saturating_sub(first + 1))
+            {
+                let mut next = compact.clone();
+                next.extend_from_slice(messages);
+                let encoded = serde_json::to_string(&next)
+                    .map_err(|error| End::Provider(error.to_string()))?;
+                summary_request.history.push(Message::User(encoded));
+                if estimate(&summary_request) > threshold {
+                    summary_request.history.pop();
+                    break;
+                }
+                summary_request.history.pop();
+                compact = next;
+                through = Some(*seq);
+            }
+            if let Some(through) = through {
+                summary_request.history.push(Message::User(
+                    serde_json::to_string(&compact)
+                        .map_err(|error| End::Provider(error.to_string()))?,
+                ));
+                match self
+                    .summarize(summary_request, threshold.saturating_div(4).clamp(32, 4096))
+                    .await
+                {
+                    Ok(summary) => {
+                        self.store(Event::ContextCompacted {
+                            version: 1,
+                            model: self.model.clone(),
+                            through_seq: through,
+                            summary: summary.clone(),
+                        })
+                        .await?;
+                        *memory = Some(Memory { through, summary });
+                        request = make(memory.as_ref());
+                    }
+                    Err(End::Provider(message)) if estimate(&request) > self.context_window => {
+                        return Err(End::Provider(format!(
+                            "Context cannot fit after summary failure: {message}"
+                        )));
+                    }
+                    Err(End::Provider(_)) => break,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                break;
+            }
+        }
+        if estimate(&request) > self.context_window {
+            return Err(End::Provider(
+                "Conversation exceeds the configured model context window".into(),
+            ));
+        }
+        Ok(request)
+    }
+
+    async fn summarize(
+        &self,
+        request: CompletionRequest,
+        max_tokens: usize,
+    ) -> Result<String, End> {
+        let mut stream = self.stream(request).await?;
+        let mut summary = String::new();
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(End::Cancelled),
+                event = stream.next() => event,
+            };
+            match event {
+                Some(Ok(ProviderEvent::TextDelta(text))) => {
+                    if summary.len().saturating_add(text.len()) > max_tokens * 4 {
+                        return Err(End::Provider("Summary exceeded its size limit".into()));
+                    }
+                    summary.push_str(&text);
+                }
+                Some(Ok(ProviderEvent::Done(StopReason::Stop))) if !summary.trim().is_empty() => {
+                    return Ok(self.redactor.text(&summary));
+                }
+                Some(Ok(ProviderEvent::Usage(_) | ProviderEvent::ReasoningDelta(_))) => {}
+                _ => {
+                    return Err(End::Provider(
+                        "Provider did not finish the context summary".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn request_bytes(request: &CompletionRequest) -> usize {
+    request.instructions.len()
+        + request.model.len()
+        + serde_json::to_vec(&request.history).map_or(0, |bytes| bytes.len())
+        + serde_json::to_vec(&request.tools).map_or(0, |bytes| bytes.len())
 }
 
 #[derive(Default)]
 struct TranscriptText {
-    full: String,
+    received: usize,
+    safe: String,
     pending: String,
 }

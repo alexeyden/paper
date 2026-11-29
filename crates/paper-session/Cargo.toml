@@ -8,6 +8,8 @@ license.workspace = true
 paper-core.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+rusqlite = { version = "0.30", features = ["bundled"] }
+blake3 = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

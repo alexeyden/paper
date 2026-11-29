@@ -1,21 +1,135 @@
 mod client;
+mod commands;
+mod composer;
+mod images;
+mod input;
+mod interactive;
+mod live;
+mod terminal;
 
-use clap::Parser;
-use std::process::ExitCode;
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
-#[command(version, about = "Run a headless Paper turn")]
+#[command(version, about = "Open a Paper session or run a headless turn")]
 struct Args {
-    #[arg(short = 'p', long = "print", required = true, value_name = "PROMPT")]
-    prompt: String,
+    #[arg(short = 'p', long = "print", value_name = "PROMPT")]
+    prompt: Option<String>,
+    #[arg(long, requires = "prompt")]
+    resume: Option<String>,
+    #[arg(long, value_enum, default_value_t, requires = "prompt")]
+    output_format: Output,
+    #[command(flatten)]
+    selection: Selection,
+    #[command(subcommand)]
+    command: Option<Operation>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum Output {
+    #[default]
+    Text,
+    Json,
+    StreamJson,
+}
+
+#[derive(Clone, Default, ClapArgs, serde::Serialize)]
+struct Selection {
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long, conflicts_with = "resume")]
+    name: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Operation {
+    Ls,
+    Attach {
+        session: String,
+    },
+    Logs {
+        session: String,
+        #[arg(long)]
+        tail: Option<u64>,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    Kill {
+        session: String,
+    },
+    Fork {
+        session: String,
+        #[arg(long)]
+        at: u64,
+    },
+    Daemon {
+        #[command(subcommand)]
+        operation: Daemon,
+    },
+}
+
+#[derive(Subcommand)]
+enum Daemon {
+    Start,
+    Stop,
+    Status,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    match client::run(args.prompt).await {
+    use clap::CommandFactory as _;
+    if args.command.is_some() && args.prompt.is_some() {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--print cannot be combined with a subcommand",
+            )
+            .exit();
+    }
+    if args.command.is_some()
+        && (args.selection.cwd.is_some()
+            || args.selection.model.is_some()
+            || args.selection.provider.is_some()
+            || args.selection.name.is_some())
+    {
+        Args::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "Session settings apply when opening a new sheet or running --print",
+            )
+            .exit();
+    }
+    let result = match (args.command, args.prompt) {
+        (Some(command), _) => commands::run(command, args.selection).await,
+        (_, Some(prompt)) => {
+            client::run(prompt, args.resume, args.selection, args.output_format).await
+        }
+        _ => interactive::run(None, args.selection).await,
+    };
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
+            if args.output_format != Output::Text {
+                let remote = error.downcast_ref::<client::RemoteError>();
+                let code = remote.map(|error| error.0.code);
+                let data = remote.and_then(|error| error.0.data.as_ref());
+                let kind = if remote.is_some() {
+                    "rpc"
+                } else if error.downcast_ref::<client::ConnectionError>().is_some() {
+                    "connection"
+                } else {
+                    "client"
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({"type":"terminal","outcome":"error","error":{"kind":kind,"code":code,"message":format!("{error:#}"),"data":data}})
+                );
+            }
             eprintln!("paper: {error:#}");
             ExitCode::FAILURE
         }

@@ -1,0 +1,364 @@
+use crate::{
+    client::{rpc_failure, Baseline, Client},
+    commands::session_list,
+    Selection,
+};
+use anyhow::{Context, Result};
+use paper_blocks::Transcript;
+use paper_core::{
+    event::Record,
+    ids::{SessionId, TurnId},
+    session::SessionMeta,
+};
+use serde_json::{json, Value};
+use std::{collections::HashMap, time::Duration};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+pub enum Command {
+    Prompt { text: String, submission: SessionId },
+    Cancel(TurnId),
+    Preference { block: String, collapsed: bool },
+    New,
+    List,
+    Resume(String),
+}
+
+pub enum Message {
+    Prompt(Result<Option<TurnId>>),
+    Cancel(Result<bool>),
+    PreferenceError(anyhow::Error),
+    Open {
+        result: Result<Opened>,
+        created: bool,
+    },
+    List(Result<Vec<SessionMeta>>),
+    Notice(Value),
+    Reconnecting(String),
+    Reconnected(Baseline),
+    Reset(Transcript),
+    Disconnected(anyhow::Error),
+}
+
+pub struct Opened {
+    pub transcript: Transcript,
+    pub preferences: HashMap<String, bool>,
+    pub cursor_token: Option<SessionId>,
+}
+
+enum Pending {
+    Prompt(SessionId, tokio::time::Instant),
+    Cancel,
+    Preference,
+}
+
+pub struct Live {
+    pub send: mpsc::Sender<Command>,
+    pub receive: mpsc::Receiver<Message>,
+    task: JoinHandle<()>,
+}
+
+impl Live {
+    pub fn new(
+        client: Client,
+        session: SessionId,
+        sequence: u64,
+        cursor_token: Option<SessionId>,
+    ) -> Self {
+        let (send, commands) = mpsc::channel(16);
+        let (messages, receive) = mpsc::channel(256);
+        let task = tokio::spawn(async move {
+            if let Err(error) =
+                run(client, session, sequence, cursor_token, commands, &messages).await
+            {
+                let _ = messages.send(Message::Disconnected(error)).await;
+            }
+        });
+        Self {
+            send,
+            receive,
+            task,
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub async fn open(
+    name: Option<&str>,
+    resume: bool,
+    selection: &Selection,
+) -> Result<(Client, Opened)> {
+    let mut client = timeout(Duration::from_secs(5), Client::handshake())
+        .await
+        .context("Timed out connecting to paperd")??;
+    let id = match name {
+        Some(name) if resume => client.resume(name, selection).await?.id,
+        Some(name) => client.resolve(name).await?.id,
+        None => client.create(selection).await?,
+    };
+    if !client.paged {
+        let transcript = Transcript::from_attach(client.legacy_attach(id).await?)?;
+        return Ok((
+            client,
+            Opened {
+                transcript,
+                preferences: HashMap::new(),
+                cursor_token: None,
+            },
+        ));
+    }
+    let baseline = client.baseline(&id, 0, None, None).await?;
+    let transcript = project(&mut client, &baseline).await?;
+    client.ready(&baseline).await?;
+    Ok((
+        client,
+        Opened {
+            transcript,
+            preferences: baseline.preferences,
+            cursor_token: Some(baseline.cursor_token),
+        },
+    ))
+}
+
+async fn project(client: &mut Client, baseline: &Baseline) -> Result<Transcript> {
+    let mut transcript = Transcript::new(baseline.session_id.clone());
+    while transcript.sequence < baseline.watermark {
+        for record in client.page(baseline, transcript.sequence).await? {
+            transcript.apply(&record)?;
+        }
+    }
+    transcript.status = baseline.status;
+    transcript.active = baseline.active_turn_id.clone();
+    Ok(transcript)
+}
+
+async fn run(
+    mut client: Client,
+    mut session: SessionId,
+    mut sequence: u64,
+    mut cursor_token: Option<SessionId>,
+    mut commands: mpsc::Receiver<Command>,
+    messages: &mpsc::Sender<Message>,
+) -> Result<()> {
+    let mut pending = HashMap::new();
+    loop {
+        let prompt_deadline = client
+            .paged
+            .then(|| {
+                pending.values().find_map(|op| match op {
+                    Pending::Prompt(id, deadline) => Some((id.clone(), *deadline)),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let message = tokio::select! {
+            _ = async {
+                match prompt_deadline.as_ref() {
+                    Some((_, deadline)) => tokio::time::sleep_until(*deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let submission = prompt_deadline.map(|(id, _)| id);
+                let error = anyhow::anyhow!("Timed out waiting for prompt acknowledgement");
+                client = reconnect(&session, &mut sequence, &mut cursor_token, submission, &error, messages).await?;
+                pending.clear();
+                continue;
+            }
+            command = commands.recv() => match command {
+                Some(Command::Prompt { text, submission }) => {
+                    let result = timeout(Duration::from_secs(3), client.start_call("session.prompt", json!({
+                        "session_id":session,"text":text,"submission_id":submission,
+                    }))).await;
+                    match result {
+                        Ok(Ok(id)) => {
+                            pending.insert(id, Pending::Prompt(submission, tokio::time::Instant::now() + Duration::from_secs(3)));
+                            continue;
+                        }
+                        other => {
+                            let error = match other {
+                                Ok(Err(error)) => error,
+                                Err(error) => error.into(),
+                                _ => unreachable!(),
+                            };
+                            if !client.paged { return Err(error); }
+                            client = reconnect(&session, &mut sequence, &mut cursor_token, Some(submission), &error, messages).await?;
+                            pending.clear();
+                            continue;
+                        }
+                    }
+                }
+                Some(Command::Cancel(turn)) => {
+                    let id = client.start_call("session.cancel", json!({"session_id":session,"turn_id":turn})).await?;
+                    pending.insert(id, Pending::Cancel);
+                    continue;
+                }
+                Some(Command::Preference { block, collapsed }) => {
+                    if client.paged {
+                        let id = client.start_call("session.preference", json!({
+                            "session_id":session, "block_id":block, "collapsed":collapsed,
+                        })).await?;
+                        pending.insert(id, Pending::Preference);
+                    }
+                    continue;
+                }
+                Some(Command::List) => {
+                    let list = timeout(Duration::from_secs(3), async {
+                        let mut listing = Client::handshake().await?;
+                        session_list(&listing.call("session.list", json!({})).await?)
+                    }).await.unwrap_or_else(|error| Err(error.into()));
+                    Message::List(list)
+                }
+                Some(operation @ (Command::New | Command::Resume(_))) => {
+                    let name = match &operation { Command::Resume(name) => Some(name.as_str()), _ => None };
+                    let opened = match open(name, true, &Selection::default()).await {
+                        Ok((next, opened)) => {
+                            client = next;
+                            session = opened.transcript.session.clone();
+                            sequence = opened.transcript.sequence;
+                            cursor_token.clone_from(&opened.cursor_token);
+                            pending.clear();
+                            Ok(opened)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    Message::Open { result: opened, created: name.is_none() }
+                }
+                None => return Ok(()),
+            },
+            received = client.next() => {
+                let frame = match received {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        if !client.paged { return Err(error); }
+                        let submission = pending.values().find_map(|op| match op {
+                            Pending::Prompt(id, _) => Some(id.clone()),
+                            _ => None,
+                        });
+                        client = reconnect(&session, &mut sequence, &mut cursor_token, submission, &error, messages).await?;
+                        pending.clear();
+                        continue;
+                    }
+                };
+                if frame["method"].is_string() {
+                    if frame["method"] == "session.event" && frame["params"]["session_id"] == session.0 {
+                        let last = frame["params"]["seq"].as_u64().context("Missing event sequence")?;
+                        anyhow::ensure!(last == sequence + 1, "Session event sequence gap");
+                        sequence = last;
+                    }
+                    Message::Notice(frame)
+                } else {
+                    let id = frame["id"].as_u64().context("Unexpected daemon response ID")?;
+                    let operation = pending.remove(&id).context("Unexpected daemon response ID")?;
+                    let result = frame.get("error").map_or_else(
+                        || frame.get("result").context("RPC response missing result"),
+                        rpc_failure,
+                    );
+                    match operation {
+                        Pending::Prompt(..) => Message::Prompt(result.and_then(|value| {
+                            Ok(Some(serde_json::from_value(value["turn_id"].clone())?))
+                        })),
+                        Pending::Cancel => Message::Cancel(result.and_then(|value| {
+                            value["cancelled"].as_bool().context("Missing cancellation result")
+                        })),
+                        Pending::Preference => match result {
+                            Ok(_) => continue,
+                            Err(error) => Message::PreferenceError(error),
+                        },
+                    }
+                }
+            }
+        };
+        if messages.send(message).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+async fn reconnect(
+    session: &SessionId,
+    sequence: &mut u64,
+    cursor_token: &mut Option<SessionId>,
+    submission: Option<SessionId>,
+    error: &anyhow::Error,
+    messages: &mpsc::Sender<Message>,
+) -> Result<Client> {
+    messages
+        .send(Message::Reconnecting(error.to_string()))
+        .await?;
+    loop {
+        let connected = timeout(Duration::from_secs(2), async {
+            let mut client = Client::handshake().await?;
+            let baseline = client
+                .baseline(session, *sequence, None, cursor_token.as_ref())
+                .await?;
+            Ok::<_, anyhow::Error>((client, baseline))
+        })
+        .await;
+        if let Ok(Ok((mut client, baseline))) = connected {
+            let result = async {
+                let reset = if baseline.reset {
+                    Some(project(&mut client, &baseline).await?)
+                } else {
+                    while *sequence < baseline.watermark {
+                        for record in client.page(&baseline, *sequence).await? {
+                            let seq = record.seq;
+                            send_record(messages, record).await?;
+                            *sequence = seq;
+                        }
+                    }
+                    None
+                };
+                client.ready(&baseline).await?;
+                let accepted = if let Some(submission) = &submission {
+                    let result = client
+                        .call(
+                            "session.submission",
+                            json!({
+                                "session_id":session,"submission_id":submission
+                            }),
+                        )
+                        .await?;
+                    Some(serde_json::from_value(result["turn_id"].clone())?)
+                } else {
+                    None
+                };
+                if let Some(transcript) = reset {
+                    messages.send(Message::Reset(transcript)).await?;
+                    *sequence = baseline.watermark;
+                }
+                *cursor_token = Some(baseline.cursor_token.clone());
+                messages.send(Message::Reconnected(baseline)).await?;
+                if let Some(accepted) = accepted {
+                    messages.send(Message::Prompt(Ok(accepted))).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if result.is_ok() {
+                return Ok(client);
+            }
+        }
+        if messages.is_closed() {
+            anyhow::bail!("Sheet closed");
+        }
+        sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn send_record(messages: &mpsc::Sender<Message>, record: Record) -> Result<()> {
+    messages
+        .send(Message::Notice(paper_core::rpc::notification(
+            "session.event",
+            json!(record),
+        )))
+        .await?;
+    Ok(())
+}

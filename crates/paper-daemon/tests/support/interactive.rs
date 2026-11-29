@@ -1,0 +1,663 @@
+#[path = "pty.rs"]
+mod pty;
+
+use super::*;
+
+async fn interactive_peer(env: &Env) -> (pty::Pty, BufReader<UnixStream>) {
+    fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(env.socket()).unwrap();
+    let mut pty = pty::Pty::spawn(env.command(cli_binary()), 80, 24);
+    pty.probe(b"A").await;
+    let (peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    let mut peer = BufReader::new(peer);
+    let init = expect_cli_request(&mut peer, "initialize").await;
+    reply_to_cli(
+        &mut peer,
+        &init,
+        json!({
+            "protocolVersion":rpc::PROTOCOL_VERSION, "serverInfo":{"name":"paperd"}
+        }),
+    )
+    .await;
+    expect_cli_request(&mut peer, "initialized").await;
+    let create = expect_cli_request(&mut peer, "session.create").await;
+    reply_to_cli(&mut peer, &create, json!({"session_id":"ses_fixture"})).await;
+    let attach = expect_cli_request(&mut peer, "session.attach").await;
+    reply_to_cli(
+        &mut peer,
+        &attach,
+        json!({
+            "session_id":"ses_fixture","watermark":1,"status":"idle","events":[{
+                "v":1,"seq":1,"at":"2026-11-28T12:00:00Z","session_id":"ses_fixture",
+                "type":"session.created","data":{"cwd":env.cwd,"model":"deepseek-flash"}
+            }]
+        }),
+    )
+    .await;
+    pty.until("pre-probe key retained", |pty| {
+        pty.screen.text("chrome", "A")
+    })
+    .await;
+    (pty, peer)
+}
+
+async fn notify_fixture(peer: &mut BufReader<UnixStream>, sequence: u64, kind: &str, data: Value) {
+    let frame = rpc::notification(
+        "session.event",
+        json!({
+            "v":1, "seq":sequence, "at":"2026-11-28T12:00:00Z", "session_id":"ses_fixture",
+            "turn_id":"turn_fixture","type":kind,"data":data
+        }),
+    );
+    peer.get_mut()
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn verify_pty_exit(mut terminal: pty::Pty) {
+    terminal
+        .until("terminal cleanup", |pty| pty.contains_raw(b"\x1b[?25h"))
+        .await;
+    assert!(terminal.screen.element("sheet").is_none());
+    assert!(terminal.screen.element("chrome").is_none());
+    assert!(terminal.contains_raw(b"\x1b[?1000l"));
+    assert!(terminal.contains_raw(b"\x1b[?2004l"));
+    let result = output(terminal.child.take().unwrap()).await;
+    assert!(result.status.success(), "{result:?}");
+    terminal.restored();
+    replay_veter("cleaned", &terminal.raw);
+}
+
+fn replay_veter(mode: &str, raw: &[u8]) {
+    let Some(executable) = std::env::var_os("PAPER_VETER_REPLAY") else {
+        return;
+    };
+    use std::io::Write as _;
+    let mut child = std::process::Command::new(executable)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(raw).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn missing_ack_preserves_draft_and_late_ack_preserves_edits() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    terminal.send(b" draft\r").await;
+    let prompt = expect_cli_request(&mut peer, "session.prompt").await;
+    terminal
+        .until("acknowledgement timeout", |pty| {
+            pty.screen.text("chrome", "acceptance unknown") && pty.screen.text("chrome", "A draft")
+        })
+        .await;
+    terminal.send(b" edited\r").await;
+    terminal
+        .until("editable draft", |pty| {
+            pty.screen.text("chrome", "A draft edited")
+        })
+        .await;
+    assert!(timeout(Duration::from_millis(100), peer.fill_buf())
+        .await
+        .is_err());
+    reply_to_cli(&mut peer, &prompt, json!({"turn_id":"turn_fixture"})).await;
+    terminal
+        .until("late acknowledgement", |pty| {
+            pty.screen.text("chrome", "Working") && pty.screen.text("chrome", "A draft edited")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn click_then_copy_uses_the_block_under_the_pointer() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(&mut peer, 2, "user.prompt", json!({"text":"first"})).await;
+    notify_fixture(&mut peer, 3, "text.delta", json!({"text":"second"})).await;
+    terminal
+        .until("two visible blocks", |pty| {
+            pty.screen.text("sheet", "second")
+        })
+        .await;
+    let at = terminal
+        .screen
+        .element("sheet")
+        .unwrap()
+        .commands
+        .iter()
+        .find_map(|draw| match draw {
+            pty::Draw::Text { at, text, .. } if text == "second" => Some(*at),
+            _ => None,
+        })
+        .unwrap();
+    let (col, row) = (at[0] as u16 + 1, at[1].ceil() as u16 + 1);
+    terminal
+        .send(format!("\x1b[<0;{col};{row}Mc").as_bytes())
+        .await;
+    terminal
+        .until("copied second block", |pty| {
+            pty.contains_raw(b"\x1b]52;c;c2Vjb25k\x1b\\")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    assert_eq!(terminal.screen.element("sheet").unwrap().clip, [80.0, 21.0]);
+    assert_eq!(terminal.screen.element("sheet").unwrap().order, 0);
+    assert_eq!(terminal.screen.element("chrome").unwrap().order, 1);
+
+    terminal.send(b"\x1b[200~").await;
+    terminal.send("猫\r\n雪".as_bytes()).await;
+    terminal.send(b"\x1b[201~\x1b[13;2uok\r\r\x1b").await;
+    let prompt = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(prompt["params"]["text"], "A猫\n雪\nok");
+    terminal
+        .until("cancel requested before acknowledgement", |pty| {
+            pty.screen.text("chrome", "Cancelling")
+        })
+        .await;
+    notify_fixture(&mut peer, 2, "user.prompt", json!({"text":"A猫\n雪\nok"})).await;
+    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
+    notify_fixture(
+        &mut peer,
+        4,
+        "text.delta",
+        json!({"text":"# Partial\n\n```txt\nproof\n```"}),
+    )
+    .await;
+    reply_to_cli(&mut peer, &prompt, json!({"turn_id":"turn_fixture"})).await;
+    let cancel = expect_cli_request(&mut peer, "session.cancel").await;
+    assert_eq!(
+        cancel["params"],
+        json!({"session_id":"ses_fixture","turn_id":"turn_fixture"})
+    );
+    reply_to_cli(&mut peer, &cancel, json!({"cancelled":true})).await;
+    notify_fixture(&mut peer, 5, "session.status", json!({"status":"idle"})).await;
+    terminal
+        .until("partial assistant reply", |pty| {
+            pty.screen.text("sheet", "Partial")
+        })
+        .await;
+    let previous_updates = terminal.screen.updates;
+    let burst = (6..=105)
+        .map(|sequence| {
+            let text = match sequence {
+                6 => "\n\n",
+                105 => " batch-end",
+                _ => "x",
+            };
+            let frame = rpc::notification(
+                "session.event",
+                json!({
+                    "v":1, "seq":sequence, "at":"2026-11-28T12:00:00Z", "session_id":"ses_fixture",
+                    "turn_id":"turn_fixture","type":"text.delta","data":{"text":text}
+                }),
+            );
+            format!("{frame}\n")
+        })
+        .collect::<String>();
+    peer.get_mut().write_all(burst.as_bytes()).await.unwrap();
+    terminal
+        .until("batched reply", |pty| pty.screen.text("sheet", "batch-end"))
+        .await;
+    assert_eq!(terminal.screen.updates - previous_updates, 1);
+
+    terminal.send(b"Retry me\r").await;
+    assert!(
+        timeout(Duration::from_millis(75), peer.fill_buf())
+            .await
+            .is_err(),
+        "submitted while terminal record pending"
+    );
+    notify_fixture(
+        &mut peer,
+        106,
+        "turn.failed",
+        json!({"outcome":"cancelled","interrupted":true,"message":"Turn interrupted"}),
+    )
+    .await;
+    terminal
+        .until("cancelled turn returns to idle", |pty| {
+            pty.screen.text("chrome", "Ready") && pty.screen.text("sheet", "interrupted")
+        })
+        .await;
+    assert!(terminal.screen.text("sheet", "Partial"));
+    terminal.send(b"\r").await;
+    let retry = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(retry["params"]["text"], "Retry me");
+    let busy = rpc::response(
+        retry["id"].clone(),
+        Err(rpc::RpcError::new(-32002, "Session is busy")),
+    );
+    peer.get_mut()
+        .write_all(format!("{busy}\n").as_bytes())
+        .await
+        .unwrap();
+    terminal
+        .until("error retains draft", |pty| {
+            pty.screen.text("chrome", "Session is busy") && pty.screen.text("chrome", "Retry me")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    let retry = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(retry["params"]["text"], "Retry me");
+
+    // Go to the Markdown block and invoke the explicit code-copy action.
+    terminal.send(b"\tgg\x1b[B").await;
+    terminal
+        .until("sheet focus", |pty| pty.screen.text("chrome", "Sheet"))
+        .await;
+    terminal.send(b"C").await;
+    terminal
+        .until("OSC 52 code copy", |pty| {
+            pty.contains_raw(b"\x1b]52;c;cHJvb2YK\x1b\\")
+        })
+        .await;
+
+    notify_fixture(
+        &mut peer,
+        108,
+        "text.delta",
+        json!({"text":"out of sequence"}),
+    )
+    .await;
+    terminal
+        .until("session sequence gap", |pty| {
+            pty.screen.text("chrome", "sequence gap")
+        })
+        .await;
+    assert!(!terminal.screen.text("sheet", "out of sequence"));
+    assert!(peer.fill_buf().await.unwrap().is_empty());
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn interactive_probe_timeout_and_signal_restore_terminal() {
+    let env = Env::new();
+    let mut unsupported = pty::Pty::spawn(env.command(cli_binary()), 80, 24);
+    unsupported
+        .until("unsupported terminal probe", |pty| pty.screen.probes == 1)
+        .await;
+    let outcome = output(unsupported.child.take().unwrap()).await;
+    assert_eq!(outcome.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&outcome.stderr).contains("paper -p"));
+    assert!(unsupported.screen.elements.is_empty());
+    unsupported.restored();
+
+    let (mut interrupted, peer) = interactive_peer(&env).await;
+    drop(peer);
+    interrupted
+        .until("daemon socket closed", |pty| {
+            pty.screen.text("chrome", "Disconnected")
+        })
+        .await;
+    signal(interrupted.process(), libc::SIGTERM);
+    interrupted
+        .until("SIGTERM terminal cleanup", |pty| {
+            pty.contains_raw(b"\x1b[?25h")
+        })
+        .await;
+    assert!(interrupted.screen.elements.is_empty());
+    let outcome = output(interrupted.child.take().unwrap()).await;
+    assert_eq!(outcome.status.code(), Some(143));
+    interrupted.restored();
+}
+
+#[tokio::test]
+async fn interactive_real_binaries_render_tools_markdown_and_detach() {
+    let env = Env::new();
+    fs::write(
+        env.cwd.join("tiny.png"),
+        include_bytes!("../fixtures/tiny.png"),
+    )
+    .unwrap();
+    fs::write(env.cwd.join("bad.png"), b"invalid PNG").unwrap();
+    let first = tool("read", "fs_read", json!({"path":"note.txt"}));
+    let final_reply = "# Report\n\n| File | Lines |\n| --- | ---: |\n| note.txt | 42 |\n\n```sh\necho ready\n```\n\n![tiny](tiny.png) ![missing](bad.png)\n\nHello\x1b[31m";
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (url, mock) = mock(vec![
+        Response::Stream(first),
+        Response::Stream(tool(
+            "edit",
+            "fs_edit",
+            json!({
+                "path":"note.txt","old_string":"draft","new_string":"ready"
+            }),
+        )),
+        Response::Stream(tool(
+            "check",
+            "shell_run",
+            json!({"command":"test \"$(cat note.txt)\" = ready"}),
+        )),
+        Response::Stream(choice(json!({"content":final_reply}), None) + &done("stop")),
+        Response::Delayed(
+            choice(json!({"content":"Still working"}), None),
+            choice(json!({"content":" after detach."}), None) + &done("stop"),
+            wait,
+        ),
+    ])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let config = env.config.join("paper/config.toml");
+    let mut contents = fs::read_to_string(&config).unwrap();
+    contents.push_str("\n[ui]\ntheme = 'dark'\ncontent_width = 64\n");
+    fs::write(config, contents).unwrap();
+    let mut command = env.command(cli_binary());
+    command.env_remove("M0_FIXTURE_KEY");
+    let mut terminal = pty::Pty::spawn(command, 80, 30);
+    terminal.probe(b"").await;
+    terminal
+        .until("empty composer", |pty| {
+            pty.screen.text("chrome", "Write a prompt")
+        })
+        .await;
+
+    terminal.send(b"Read and update @no\t").await;
+    terminal
+        .until("file completion", |pty| {
+            pty.screen.text("chrome", "@note.txt")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("rendered transcript and image", |pty| {
+            pty.screen.text("sheet", "Report")
+                && pty.screen.text("sheet", "missing")
+                && pty
+                    .screen
+                    .element("sheet")
+                    .unwrap()
+                    .commands
+                    .iter()
+                    .any(|draw| matches!(draw, pty::Draw::Image { .. }))
+                && pty.screen.text("chrome", "12 tokens")
+        })
+        .await;
+    let screen = terminal.screen.element("sheet").unwrap();
+    assert_eq!(screen.clip, [80.0, 27.0]);
+    assert!(screen
+        .commands
+        .iter()
+        .any(|command| matches!(command, pty::Draw::Text {
+        text, color: [235, 222, 201, 255], scale, ..
+    } if text == "Report" && *scale == 1.8)));
+    assert!(screen
+        .commands
+        .iter()
+        .any(|command| matches!(command, pty::Draw::Text {
+        text, align: 2, ..
+    } if text == "42")));
+    assert!(screen
+        .commands
+        .iter()
+        .any(|command| matches!(command, pty::Draw::Image {
+        id, bounds: [_, _, 2.0, 1.0]
+    } if id.starts_with(terminal.screen.prefix.as_ref().unwrap()))));
+    assert!(!terminal.contains_raw(b"\x1b[31m"));
+    replay_veter("visible", &terminal.raw);
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("note.txt")).unwrap(),
+        "ready\n"
+    );
+    let (records, _) = env.journal().await;
+    assert!(records
+        .windows(2)
+        .all(|pair| pair[0].seq + 1 == pair[1].seq));
+    let tools = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::ToolStarted { call_id, .. } => Some(call_id.0.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tools, ["read", "edit", "check"]);
+    assert_eq!(text(&records), final_reply);
+
+    terminal.send(b"\tg").await;
+    terminal
+        .until("top of transcript", |pty| {
+            pty.screen.text("sheet", "@note.txt")
+        })
+        .await;
+    let [col, row] = terminal
+        .screen
+        .element("sheet")
+        .unwrap()
+        .commands
+        .iter()
+        .find_map(|draw| match draw {
+            pty::Draw::Text { at, text, .. } if text.starts_with("▸ fs.read") => {
+                Some(at.map(|coordinate| coordinate as u16 + 1))
+            }
+            _ => None,
+        })
+        .expect("collapsed tool");
+    terminal
+        .send(format!("\x1b[<0;{col};{row}M").as_bytes())
+        .await;
+    terminal
+        .until("expanded tool", |pty| pty.screen.text("sheet", "Arguments"))
+        .await;
+    let reanchors = terminal.screen.element("sheet").unwrap().reanchors;
+    terminal.resize(112, 40);
+    terminal
+        .until("maximized pane while idle", |pty| {
+            pty.screen.element("sheet").unwrap().clip == [112.0, 37.0]
+                && pty.screen.element("chrome").unwrap().clip == [112.0, 40.0]
+                && pty.screen.element("sheet").unwrap().reanchors > reanchors
+                && pty.screen.element("chrome").unwrap().reanchors > reanchors
+        })
+        .await;
+    terminal.resize(65, 19);
+    terminal
+        .until("resized clip", |pty| {
+            pty.screen.element("sheet").unwrap().clip == [65.0, 16.0]
+        })
+        .await;
+    terminal.send(b"G\t\x1b[A").await;
+    terminal
+        .until("prompt history", |pty| {
+            pty.screen.text("chrome", "@note.txt")
+        })
+        .await;
+    terminal.send(b"\x1b[Bsecond turn\r").await;
+    terminal
+        .until("live second turn", |pty| {
+            pty.screen.text("sheet", "Still") && pty.screen.text("chrome", "Working")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+    release.send(()).unwrap();
+    timeout(DEADLINE, async {
+        loop {
+            let (records, _) = env.journal().await;
+            if records
+                .iter()
+                .filter(|record| matches!(record.event, Event::TurnCompleted(_)))
+                .count()
+                == 2
+            {
+                assert!(text(&records).ends_with("Still working after detach."));
+                let mut turns = records.iter().filter(|r| {
+                    matches!(
+                        r.event,
+                        Event::UserPrompt { .. } | Event::PromptAccepted { .. }
+                    )
+                });
+                assert_ne!(turns.next().unwrap().turn_id, turns.next().unwrap().turn_id);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let requests = mock.await.unwrap();
+    assert_eq!(requests.len(), 5);
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn interactive_new_opens_a_focused_empty_session() {
+    let env = Env::new();
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut terminal = pty::Pty::spawn(env.command(cli_binary()), 80, 24);
+    terminal.probe(b"").await;
+    terminal
+        .until("initial composer", |pty| {
+            pty.screen.text("chrome", "Write a prompt")
+        })
+        .await;
+    terminal.send(b"/new\r").await;
+    let sessions = env.paper_state().join("sessions");
+    timeout(DEADLINE, async {
+        while fs::read_dir(&sessions).unwrap().count() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A clean composer and cursor after the new attach let /quit
+    // submit without any leftover command text.
+    terminal
+        .until("new composer", |pty| {
+            pty.screen.text("chrome", "New session opened")
+                && pty.screen.text("chrome", "Write a prompt")
+        })
+        .await;
+    terminal.send(b"/quit\r").await;
+    verify_pty_exit(terminal).await;
+    assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn interactive_attach_picker_and_reconnect_preserve_draft() {
+    let env = Env::new();
+    let (url, fixture) = mock(vec![Response::Stream(
+        choice(json!({"content":"Stored transcript"}), None) + &done("stop"),
+    )])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let result = output(
+        env.command(cli_binary())
+            .args(["--name", "durable", "-p", "Fixture"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(result.status.success(), "{result:?}");
+    let mut first = pty::Pty::spawn(
+        {
+            let mut command = env.command(cli_binary());
+            command.args(["attach", "durable"]);
+            command
+        },
+        100,
+        27,
+    );
+    let mut second = pty::Pty::spawn(env.command(cli_binary()), 100, 27);
+    first.probe(b"").await;
+    second.probe(b"").await;
+    first
+        .until("attached sheet", |pty| {
+            pty.screen.text("sheet", "Stored transcript")
+        })
+        .await;
+    second
+        .until("initial composer", |pty| {
+            pty.screen.text("chrome", "Write a prompt")
+        })
+        .await;
+    second.send(b"/resume\r").await;
+    second
+        .until("resume picker", |pty| {
+            pty.screen.text("chrome", "Resume session") && pty.screen.text("chrome", "durable")
+        })
+        .await;
+    let selected_color = [53, 99, 94, 255];
+    let rows_are_aligned = |terminal: &pty::Pty, selected: bool| {
+        let draws = &terminal.screen.element("chrome").unwrap().commands;
+        let row = |label: &str| {
+            draws.iter().find_map(|draw| match draw {
+                pty::Draw::Text {
+                    at,
+                    align,
+                    color,
+                    text,
+                    ..
+                } if text.starts_with(label) => Some((at[0], *align, *color)),
+                _ => None,
+            })
+        };
+        match (row("Resume session"), row("repo ·"), row("durable")) {
+            (
+                Some((header, 0, _)),
+                Some((first, 0, first_color)),
+                Some((saved, 0, saved_color)),
+            ) => {
+                header == first
+                    && first == saved
+                    && (first_color == selected_color) != selected
+                    && (saved_color == selected_color) == selected
+            }
+            _ => false,
+        }
+    };
+    assert!(rows_are_aligned(&second, false));
+    second.resize(42, 8);
+    second.send(b"\x1b[B").await;
+    second
+        .until("selected row remains aligned in a narrow pane", |pty| {
+            pty.screen.element("chrome").unwrap().clip == [42.0, 8.0] && rows_are_aligned(pty, true)
+        })
+        .await;
+    second.resize(100, 27);
+    second.send(b"\r").await;
+    second
+        .until("picked durable session", |pty| {
+            pty.screen.text("sheet", "Stored transcript")
+        })
+        .await;
+    first.send(b"unsent draft").await;
+    first
+        .until("draft retained before restart", |pty| {
+            pty.screen.text("chrome", "unsent draft")
+        })
+        .await;
+    stop(daemon).await;
+    first
+        .until("disconnected sheet", |pty| {
+            pty.screen.text("chrome", "Disconnected")
+        })
+        .await;
+    let daemon = env.daemon(&url).await;
+    first
+        .until("reconnected sheet", |pty| {
+            pty.screen.text("chrome", "Ready") && pty.screen.text("chrome", "unsent draft")
+        })
+        .await;
+    second
+        .until("second reader reconnected", |pty| {
+            pty.screen.text("sheet", "Stored transcript")
+        })
+        .await;
+    first.send(b"\x03\x03").await;
+    second.send(b"/quit\r").await;
+    verify_pty_exit(first).await;
+    verify_pty_exit(second).await;
+    assert_eq!(fixture.await.unwrap().len(), 1);
+    stop(daemon).await;
+}

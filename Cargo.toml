@@ -9,6 +9,10 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-width = "0.2"
 async-stream = "0.3"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }

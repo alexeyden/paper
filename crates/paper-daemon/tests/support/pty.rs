@@ -1,0 +1,482 @@
+//! Linux PTY fixture and independent VGE v0 decoder. Wire values come
+//! from Veter's specification at bb496b56f9f2b0d3c8c1129d873eaf518b6422e1.
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{Read, Write},
+    mem::MaybeUninit,
+    os::fd::{AsRawFd, FromRawFd},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{unix::AsyncFd, Interest},
+    process::{Child, Command},
+    time::timeout,
+};
+
+const HEADER: &[u8] = b"\x1b_VGE";
+const DEADLINE: Duration = Duration::from_secs(5);
+const STUFF: [(u8, u8); 7] = [
+    (27, 27),
+    (126, b'T'),
+    (17, b'Q'),
+    (19, b'S'),
+    (9, b'H'),
+    (10, b'N'),
+    (13, b'R'),
+];
+
+pub struct Pty {
+    master: AsyncFd<File>,
+    slave: File,
+    saved: libc::termios,
+    pub screen: Screen,
+    pub raw: Vec<u8>,
+    pub child: Option<Child>,
+}
+
+impl Pty {
+    pub fn spawn(mut command: Command, cols: u16, rows: u16) -> Self {
+        let mut master = -1;
+        let mut slave = -1;
+        let initial = size(cols, rows);
+        // openpty initializes two owned descriptors with the specified winsize.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &initial,
+                )
+            },
+            0
+        );
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let fd = master.as_raw_fd();
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let master = unsafe {
+            AsyncFd::register_with_interest(master, Interest::READABLE | Interest::WRITABLE)
+        }
+        .unwrap();
+        let saved = attributes(&slave);
+        let child = command
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        Self {
+            master,
+            slave,
+            saved,
+            screen: Screen::default(),
+            raw: Vec::new(),
+            child: Some(child),
+        }
+    }
+
+    pub fn process(&self) -> &Child {
+        self.child.as_ref().unwrap()
+    }
+
+    pub async fn until(&mut self, label: &str, condition: impl Fn(&Self) -> bool) {
+        let waited = timeout(DEADLINE, async {
+            while !condition(self) {
+                let mut ready = self.master.readable().await.unwrap();
+                let mut bytes = [0; 8192];
+                let Ok(result) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) else {
+                    continue;
+                };
+                let count = result.unwrap();
+                assert_ne!(count, 0);
+                self.raw.extend_from_slice(&bytes[..count]);
+                self.screen.consume(&self.raw);
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "timed out waiting for {label}; screen {:?}, raw tail {:?}",
+            self.screen,
+            String::from_utf8_lossy(&self.raw[self.raw.len().saturating_sub(200)..])
+        );
+    }
+
+    pub async fn send(&self, mut bytes: &[u8]) {
+        timeout(DEADLINE, async {
+            while !bytes.is_empty() {
+                let mut ready = self.master.writable().await.unwrap();
+                let Ok(result) = ready.try_io(|fd| fd.get_ref().write(bytes)) else {
+                    continue;
+                };
+                let count = result.unwrap();
+                assert_ne!(count, 0);
+                bytes = &bytes[count..];
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    pub async fn probe(&mut self, keyed_reply: &[u8]) {
+        self.until("VGE probe", |pty| pty.screen.probes == 1).await;
+        let mut body = Vec::new();
+        for field in [0_u16, 9, 20] {
+            body.extend(field.to_le_bytes());
+        }
+        body.extend(1.0_f32.to_le_bytes());
+        for field in [4096_u32, 4096, 65536, 1024 * 1024, 3] {
+            body.extend(field.to_le_bytes());
+        }
+        body.extend([3, 16]);
+        let mut payload = vec![0];
+        payload.extend((9 + body.len() as u32).to_le_bytes());
+        payload.push(3);
+        payload.extend(self.screen.probe_id.to_le_bytes());
+        payload.extend((body.len() as u32).to_le_bytes());
+        payload.extend(body);
+        let mut reply = b"\x1b_vge".to_vec();
+        for byte in payload {
+            if let Some((_, code)) = STUFF.iter().find(|&&(plain, _)| plain == byte) {
+                reply.extend([27, *code]);
+            } else {
+                reply.push(byte);
+            }
+        }
+        reply.extend(b"\x1b\\");
+        reply.extend_from_slice(keyed_reply);
+        self.send(&reply).await;
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        assert_eq!(
+            unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &size(cols, rows)) },
+            0
+        );
+        // This slave has no foreground process group. Leave signal delivery
+        // out so the idle client must observe the changed PTY dimensions.
+    }
+
+    pub fn restored(&self) {
+        let after = attributes(&self.slave);
+        assert_eq!(after.c_iflag, self.saved.c_iflag);
+        assert_eq!(after.c_oflag, self.saved.c_oflag);
+        assert_eq!(after.c_cflag, self.saved.c_cflag);
+        assert_eq!(after.c_lflag, self.saved.c_lflag);
+        assert_eq!(after.c_cc, self.saved.c_cc);
+    }
+
+    pub fn contains_raw(&self, text: &[u8]) -> bool {
+        self.raw.windows(text.len()).any(|window| window == text)
+    }
+}
+
+fn size(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: cols * 9,
+        ws_ypixel: rows * 20,
+    }
+}
+
+fn attributes(file: &File) -> libc::termios {
+    let mut termios = MaybeUninit::uninit();
+    assert_eq!(
+        unsafe { libc::tcgetattr(file.as_raw_fd(), termios.as_mut_ptr()) },
+        0
+    );
+    unsafe { termios.assume_init() }
+}
+
+#[derive(Debug, Default)]
+pub struct Screen {
+    cursor: usize,
+    pub probes: usize,
+    probe_id: u32,
+    pub elements: HashMap<String, Element>,
+    images: HashSet<String>,
+    pub total_uploads: usize,
+    pub updates: usize,
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Element {
+    pub order: i32,
+    pub clip: [f32; 2],
+    pub reanchors: usize,
+    pub commands: Vec<Draw>,
+}
+
+#[derive(Debug)]
+pub enum Draw {
+    Shape,
+    Text {
+        at: [f32; 2],
+        align: u8,
+        color: [u8; 4],
+        scale: f32,
+        text: String,
+    },
+    Image {
+        id: String,
+        bounds: [f32; 4],
+    },
+}
+
+impl Screen {
+    pub fn element(&self, part: &str) -> Option<&Element> {
+        self.elements
+            .get(&format!("{}{part}", self.prefix.as_ref()?))
+    }
+
+    pub fn text(&self, part: &str, value: &str) -> bool {
+        self.element(part).is_some_and(|element| {
+            element
+                .commands
+                .iter()
+                .any(|draw| matches!(draw, Draw::Text { text, .. } if text.contains(value)))
+        })
+    }
+
+    fn consume(&mut self, bytes: &[u8]) {
+        while self.cursor < bytes.len() {
+            let available = &bytes[self.cursor..];
+            let Some(marker) = available
+                .windows(HEADER.len())
+                .position(|window| window == HEADER)
+            else {
+                self.cursor = bytes
+                    .len()
+                    .saturating_sub(HEADER.len() - 1)
+                    .max(self.cursor);
+                return;
+            };
+            self.cursor += marker;
+            let mut payload = Vec::new();
+            let mut remaining = &bytes[self.cursor + HEADER.len()..];
+            loop {
+                match remaining {
+                    [27, b'\\', tail @ ..] => {
+                        self.cursor = bytes.len() - tail.len();
+                        break;
+                    }
+                    [27, escape, tail @ ..] => {
+                        let value = STUFF.iter().find(|&&(_, code)| code == *escape).unwrap().0;
+                        payload.push(value);
+                        remaining = tail;
+                    }
+                    [27] | [] => return,
+                    [byte, tail @ ..] => {
+                        payload.push(*byte);
+                        remaining = tail;
+                    }
+                }
+            }
+            let mut packet = Reader(&payload);
+            assert_eq!(packet.u8(), 0);
+            let length = packet.u32();
+            assert_eq!(packet.0.len(), length as usize);
+            while !packet.0.is_empty() {
+                let kind = packet.u8();
+                let request = packet.u32();
+                let length = packet.u32();
+                let mut body = Reader(packet.take(length as usize));
+                self.frame(kind, request, &mut body);
+                assert!(body.0.is_empty(), "unparsed command {kind}");
+            }
+        }
+    }
+
+    fn frame(&mut self, kind: u8, request: u32, body: &mut Reader<'_>) {
+        if kind == 1 {
+            self.probes += 1;
+            self.probe_id = request;
+            return;
+        }
+        assert_eq!(request, u32::MAX);
+        match kind {
+            3 => {
+                let id = body.string();
+                assert!(id.len() <= 64);
+                let commands = self.draws(body);
+                assert_eq!(body.floats::<2>(), [0.0, 0.0]);
+                assert_eq!(body.u8(), 1);
+                let order = i32::from_le_bytes(body.take(4).try_into().unwrap());
+                assert_eq!(body.u8(), 2, "clipped element");
+                let clip = body.floats();
+                if let Some(prefix) = id.strip_suffix("sheet") {
+                    assert!(!prefix.is_empty());
+                    self.prefix = Some(prefix.into());
+                }
+                assert!(self
+                    .elements
+                    .insert(
+                        id,
+                        Element {
+                            order,
+                            clip,
+                            reanchors: 0,
+                            commands
+                        }
+                    )
+                    .is_none());
+            }
+            4 => {
+                assert_eq!(body.u8(), 1, "delete only Paper's prefix");
+                let prefix = body.string();
+                assert!(prefix.starts_with("paper."));
+                assert!(self.prefix.as_ref().is_none_or(|owned| owned == &prefix));
+                self.prefix = Some(prefix.clone());
+                self.elements.retain(|id, _| !id.starts_with(&prefix));
+            }
+            5 => {
+                let id = body.string();
+                let commands = self.draws(body);
+                self.elements.get_mut(&id).unwrap().commands = commands;
+                self.updates += 1;
+            }
+            12 => {
+                let id = body.string();
+                assert!(matches!(body.u8(), 1 | 2));
+                let width = body.u32();
+                let height = body.u32();
+                let length = body.u32();
+                let offset = body.u32();
+                let last = body.u8() != 0;
+                assert_eq!(body.u8(), 1);
+                assert!(length <= 1024 * 1024 && width > 0 && height > 0);
+                let bytes = body.buffer();
+                assert_eq!(last, offset as usize + bytes.len() == length as usize);
+                if last {
+                    assert!(self.images.insert(id));
+                    assert!(self.images.len() <= 3);
+                    self.total_uploads += 1;
+                }
+            }
+            13 => {
+                let prefix = body.u8() == 1;
+                let id = body.string();
+                if prefix {
+                    assert_eq!(self.prefix.as_ref(), Some(&id));
+                    self.images.retain(|key| !key.starts_with(&id));
+                } else {
+                    assert!(self.images.remove(&id));
+                }
+            }
+            9 => {
+                let id = body.string();
+                assert_eq!(body.floats::<2>(), [0.0, 0.0]);
+                self.elements.get_mut(&id).unwrap().reanchors += 1;
+            }
+            15 => {
+                let id = body.string();
+                self.elements.get_mut(&id).unwrap().clip = body.floats();
+            }
+            _ => panic!("unexpected VGE command {kind}"),
+        }
+    }
+
+    fn draws(&self, body: &mut Reader<'_>) -> Vec<Draw> {
+        let count = body.var();
+        assert!(count <= 4096);
+        (0..count)
+            .map(|_| match body.u8() {
+                1 | 2 => {
+                    body.color();
+                    let count = body.var();
+                    // Paper uses polygons for rounded geometry and one rect per rectangle command.
+                    match count {
+                        1 => {
+                            body.floats::<4>();
+                        }
+                        16 => {
+                            for _ in 0..count {
+                                body.floats::<2>();
+                            }
+                        }
+                        _ => panic!("unexpected number of shape vertices or rectangles"),
+                    }
+                    Draw::Shape
+                }
+                32 => {
+                    let at = body.floats();
+                    let align = body.u8();
+                    let color = body.color();
+                    body.u8();
+                    let [scale] = body.floats();
+                    let text = body.string();
+                    assert!(text.len() <= 65536 && !text.chars().any(char::is_control));
+                    Draw::Text {
+                        at,
+                        align,
+                        color,
+                        scale,
+                        text,
+                    }
+                }
+                33 => {
+                    let bounds = body.floats();
+                    let id = body.string();
+                    assert!(self.images.contains(&id), "missing image {id}");
+                    assert_eq!(body.u8(), 0);
+                    Draw::Image { id, bounds }
+                }
+                other => panic!("unexpected draw opcode {other}"),
+            })
+            .collect()
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        head
+    }
+    fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+    fn floats<const N: usize>(&mut self) -> [f32; N] {
+        std::array::from_fn(|_| f32::from_le_bytes(self.take(4).try_into().unwrap()))
+    }
+    fn var(&mut self) -> usize {
+        let mut value = 0;
+        for shift in (0..42).step_by(7) {
+            let next = self.u8();
+            value |= usize::from(next & 127) << shift;
+            if next < 128 {
+                return value;
+            }
+        }
+        panic!("invalid VGE varint")
+    }
+    fn buffer(&mut self) -> &'a [u8] {
+        let n = self.var();
+        self.take(n)
+    }
+    fn string(&mut self) -> String {
+        String::from_utf8(self.buffer().to_vec()).unwrap()
+    }
+    fn color(&mut self) -> [u8; 4] {
+        assert_eq!(self.take(2), [1, 1]);
+        self.take(4).try_into().unwrap()
+    }
+}

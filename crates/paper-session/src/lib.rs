@@ -1,3 +1,7 @@
 mod journal;
 
 pub use journal::Journal;
+mod catalog;
+
+pub use catalog::{Catalog, IndexedSession};
+pub use journal::{atomic_write, JournalIndex, JournalReader, LEGACY_RECORD_BYTES};

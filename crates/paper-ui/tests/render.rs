@@ -1,0 +1,259 @@
+use paper_ui::{
+    layout::{elide, hard_wrap, Geometry, Item, Layout},
+    paint::{sheet, Page},
+    sheet::{Block, BlockId, Content, Tone},
+    theme::Theme,
+    viewport::Viewport,
+    wire::Draw,
+};
+use std::time::Instant;
+
+fn block(sequence: u64, content: Content) -> Block {
+    Block {
+        id: BlockId {
+            session: "fixture".into(),
+            sequence,
+        },
+        revision: sequence,
+        content,
+    }
+}
+
+fn markdown(sequence: u64, text: impl Into<String>) -> Block {
+    block(sequence, Content::Markdown(text.into()))
+}
+
+fn shape(layout: &Layout) -> Vec<(String, f32, bool)> {
+    layout
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Draw(Draw::Text {
+                text, scale, right, ..
+            }) => Some((text.clone(), *scale, *right)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn fixed_metrics_markdown_and_disclosure() {
+    let md = markdown(1, "# Guide\n\nText **bold** *italic* and `chip`\n\n> A quote\n\n- First\n- Second\n\n```sh\necho 雪\n```\n\n| Label | Value |\n|---|---:|\n| Wide 猫 | 42 |\n\n![tiny](tiny.png) ![missing](bad.png)");
+    let geometry = Geometry {
+        width: 15,
+        cell: [9, 20],
+    };
+    let layout = Layout::build(&md, false, geometry, Theme::LIGHT, &|path| {
+        (path == "tiny.png").then_some([45, 40])
+    });
+    let runs = shape(&layout);
+    assert_eq!(runs[0], ("Guide".into(), 1.8, false));
+    assert!(runs.contains(&("42".into(), 1.0, true)));
+    assert!(layout.items.iter().any(
+        |item| matches!(item, Item::Draw(Draw::Text { text, font: 2, .. }) if text == "italic")
+    ));
+    assert_eq!(layout.code, ["echo 雪\n"]);
+    let images = layout
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Image {
+                bounds,
+                alt,
+                resolved,
+                ..
+            } => Some((bounds[2], bounds[3], alt.as_str(), *resolved)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        images,
+        [(5.0, 2.0, "tiny", true), (15.0, 1.0, "missing", false)]
+    );
+    let dark = Layout::build(&md, false, geometry, Theme::DARK, &|_| None);
+    assert!(
+        matches!(&dark.items[0], Item::Draw(Draw::Text { color, .. }) if *color == Theme::DARK.ink)
+    );
+
+    let tool = block(
+        2,
+        Content::Disclosure {
+            title: "fs.read · Completed".into(),
+            text: "Arguments\nContents: snow".into(),
+            tone: Tone::Normal,
+            open: false,
+        },
+    );
+    let closed = Layout::build(&tool, false, geometry, Theme::LIGHT, &|_| None);
+    let open = Layout::build(&tool, true, geometry, Theme::LIGHT, &|_| None);
+    assert_eq!(shape(&closed), [("▸ fs.read · …".into(), 1.0, false)]);
+    assert!(shape(&open).iter().any(|(text, _, _)| text == "Arguments"));
+    assert!(open.height > closed.height);
+    let failed = block(
+        2,
+        Content::Disclosure {
+            title: "fs.read · Failed".into(),
+            text: "Permission denied".into(),
+            tone: Tone::Error,
+            open: true,
+        },
+    );
+    let failed = Layout::build(&failed, true, geometry, Theme::DARK, &|_| None);
+    assert!(
+        matches!(&failed.items[1], Item::Draw(Draw::Text { color, .. }) if *color == Theme::DARK.error)
+    );
+}
+
+#[test]
+fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
+    assert_eq!(
+        hard_wrap("e\u{301}雪\n\n雪x", 2),
+        ["e\u{301}", "雪", "", "雪", "x"]
+    );
+    assert_eq!(hard_wrap("雪", 1), ["…"]);
+    assert_eq!(elide("雪雪雪", 4), "雪…");
+    let prefix = "longwordthatwontfit\n\n";
+    let mut source = prefix.to_owned();
+    source.push_str("```\n");
+    for row in 0..5_000 {
+        source.push_str(&format!("row {row}\n"));
+    }
+    source.push_str("```\n");
+    let blocks = vec![markdown(1, source.clone())];
+    let cell = [9, 20];
+    let mut view = Viewport::default();
+    let page = Page::new(42, 16.0, 24, cell);
+    let range = view.measure(
+        &blocks,
+        16.0,
+        Geometry { width: 24, cell },
+        Theme::LIGHT,
+        [0],
+        |_| None,
+    );
+    let frame = sheet(page, Theme::LIGHT, &view, range, None, 128, |_| None);
+    assert!(frame
+        .commands
+        .iter()
+        .any(|command| matches!(command, Draw::Text { text, .. } if text == "row 4999")));
+    assert!(!frame
+        .commands
+        .iter()
+        .any(|command| matches!(command, Draw::Text { text, .. } if text == "row 1")));
+    assert_eq!(blocks[0].content.text(), source);
+    assert!(frame.commands.len() < 32);
+}
+
+#[test]
+fn visible_layout_stays_bounded_and_batch_parses_once() {
+    let mut view = Viewport::default();
+    let mut blocks = (1..=10_000)
+        .map(|i| markdown(i, format!("Paragraph {i}")))
+        .collect::<Vec<_>>();
+    let geometry = Geometry {
+        width: 45,
+        cell: [9, 20],
+    };
+    let start = Instant::now();
+    view.measure(
+        &blocks,
+        27.0,
+        geometry,
+        Theme::LIGHT,
+        0..blocks.len(),
+        |_| None,
+    );
+    assert!(view.counts.measured < 32, "{:?}", view.counts);
+    let mut frames = 0;
+    for tick in 0..200 {
+        view.scroll_to(f64::from(tick * 4), &blocks);
+        let old = view.counts.measured;
+        let visible = view.measure(&blocks, 27.0, geometry, Theme::LIGHT, [], |_| None);
+        assert!(view.counts.measured - old < 32, "{:?}", view.counts);
+        let frame = sheet(
+            Page::new(80, 27.0, 45, geometry.cell),
+            Theme::LIGHT,
+            &view,
+            visible,
+            None,
+            256,
+            |_| None,
+        );
+        assert!(frame.commands.len() < 96);
+        frames += 1;
+    }
+    let scroll_counts = view.counts;
+    let scroll_time = start.elapsed();
+    view.scroll_to(view.total(), &blocks);
+    view.measure(&blocks, 27.0, geometry, Theme::LIGHT, [], |_| None);
+    let before = view.counts.markdown;
+    let block = blocks.last_mut().unwrap();
+    let Content::Markdown(text) = &mut block.content else {
+        unreachable!()
+    };
+    for _ in 0..100 {
+        text.push('x');
+        block.revision += 1;
+    }
+    let batch = Instant::now();
+    let visible = view.measure(&blocks, 27.0, geometry, Theme::LIGHT, [9999; 100], |_| None);
+    let frame = sheet(
+        Page::new(80, 27.0, 45, geometry.cell),
+        Theme::LIGHT,
+        &view,
+        visible,
+        None,
+        256,
+        |_| None,
+    );
+    assert!(!frame.commands.is_empty());
+    assert_eq!(view.counts.markdown - before, 1);
+    println!("10,000 blocks, initial layout plus {frames} scroll frames: {scroll_counts:?} in {scroll_time:?}. Batch of 100 deltas: one parse and paint in {:?}.", batch.elapsed());
+}
+
+#[test]
+fn anchored_reading_survives_image_arrival_collapse_resize_and_streaming() {
+    let mut view = Viewport::default();
+    let mut blocks = (1..=60)
+        .map(|i| markdown(i, "Paragraph"))
+        .collect::<Vec<_>>();
+    blocks[9] = markdown(10, "![img](asset.png)");
+    blocks[10] = block(
+        11,
+        Content::Disclosure {
+            title: "Tool".into(),
+            text: "Successful result".into(),
+            tone: Tone::Normal,
+            open: true,
+        },
+    );
+    let geometry = Geometry {
+        width: 30,
+        cell: [9, 20],
+    };
+    view.measure(&blocks, 11.0, geometry, Theme::LIGHT, [], |_| None);
+    view.scroll_to(30.5, &blocks);
+    view.measure(&blocks, 11.0, geometry, Theme::LIGHT, [], |_| None);
+    let anchor = view.top();
+    let y = view.y(anchor);
+    assert!(anchor > 10 && anchor < 15);
+    let dims = |path: &str| (path == "asset.png").then_some([70, 235]);
+    view.measure(&blocks, 11.0, geometry, Theme::LIGHT, [], dims);
+    assert_eq!(view.top(), anchor);
+    assert!((view.y(anchor) - y).abs() < 0.01);
+    assert!(view.toggle(10, &blocks));
+    blocks.push(markdown(61, "Streaming additional content"));
+    view.measure(
+        &blocks,
+        9.0,
+        Geometry {
+            width: 15,
+            ..geometry
+        },
+        Theme::LIGHT,
+        [60],
+        dims,
+    );
+    assert_eq!(view.top(), anchor);
+    assert!((view.y(anchor) - y).abs() < 0.01);
+}

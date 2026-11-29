@@ -1,0 +1,215 @@
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub font: u8,
+    pub accent: bool,
+    pub chip: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Inline {
+    Text(String, Style),
+    Break,
+    Image { path: String, alt: String },
+}
+
+#[derive(Debug)]
+pub enum Node {
+    Paragraph(Vec<Inline>),
+    Heading(u8, Vec<Inline>),
+    Code(String),
+    Quote(Vec<Node>),
+    List(Option<u64>, Vec<Vec<Node>>),
+    Table(Vec<Vec<Vec<Inline>>>),
+    Rule,
+}
+
+pub fn parse(source: &str) -> Vec<Node> {
+    let mut events = Parser::new_ext(
+        source,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+    );
+    blocks(&mut events, None, 0)
+}
+
+fn blocks<'a>(
+    events: &mut impl Iterator<Item = Event<'a>>,
+    until: Option<TagEnd>,
+    depth: usize,
+) -> Vec<Node> {
+    let mut result = Vec::new();
+    let mut loose = Vec::new();
+    let mut loose_styles = vec![Style::default()];
+    while let Some(event) = events.next() {
+        match event {
+            Event::End(tag) if Some(tag) == until => break,
+            Event::Start(tag) => {
+                if depth >= 32 {
+                    skip(events, tag.to_end());
+                    continue;
+                }
+                let block = match tag {
+                    Tag::Paragraph
+                    | Tag::Heading { .. }
+                    | Tag::CodeBlock(_)
+                    | Tag::BlockQuote(_)
+                    | Tag::List(_)
+                    | Tag::Table(_) => true,
+                    _ => false,
+                };
+                if block && !loose.is_empty() {
+                    result.push(Node::Paragraph(std::mem::take(&mut loose)));
+                }
+                match tag {
+                    Tag::Paragraph => {
+                        result.push(Node::Paragraph(inlines(events, TagEnd::Paragraph)))
+                    }
+                    Tag::Heading { level, .. } => result.push(Node::Heading(
+                        level as u8,
+                        inlines(events, TagEnd::Heading(level)),
+                    )),
+                    Tag::CodeBlock(_) => {
+                        result.push(Node::Code(plain(inlines(events, TagEnd::CodeBlock))))
+                    }
+                    Tag::BlockQuote(_) => {
+                        result.push(Node::Quote(blocks(events, Some(tag.to_end()), depth + 1)))
+                    }
+                    Tag::List(start) => {
+                        let mut items = Vec::new();
+                        while let Some(event) = events.next() {
+                            match event {
+                                Event::Start(Tag::Item) => {
+                                    items.push(blocks(events, Some(TagEnd::Item), depth + 1))
+                                }
+                                Event::End(TagEnd::List(_)) => break,
+                                _ => {}
+                            }
+                        }
+                        result.push(Node::List(start, items));
+                    }
+                    Tag::Table(_) => result.push(Node::Table(table(events))),
+                    _ => append(Event::Start(tag), events, &mut loose, &mut loose_styles),
+                }
+            }
+            Event::Rule => {
+                if !loose.is_empty() {
+                    result.push(Node::Paragraph(std::mem::take(&mut loose)));
+                }
+                result.push(Node::Rule);
+            }
+            other => {
+                // Tight list items emit their inlines directly.
+                append(other, events, &mut loose, &mut loose_styles);
+            }
+        }
+    }
+    if !loose.is_empty() {
+        result.push(Node::Paragraph(loose));
+    }
+    result
+}
+
+fn skip<'a>(events: &mut impl Iterator<Item = Event<'a>>, end: TagEnd) {
+    let mut depth = 0;
+    for event in events {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(tag) if depth == 0 && tag == end => break,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+}
+
+fn table<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> Vec<Vec<Vec<Inline>>> {
+    let mut rows = Vec::new();
+    let mut cells = Vec::new();
+    while let Some(event) = events.next() {
+        match event {
+            Event::Start(Tag::TableCell) => cells.push(inlines(events, TagEnd::TableCell)),
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                rows.push(std::mem::take(&mut cells))
+            }
+            Event::End(TagEnd::Table) => break,
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn inlines<'a>(events: &mut impl Iterator<Item = Event<'a>>, end: TagEnd) -> Vec<Inline> {
+    let mut result = Vec::new();
+    let mut styles = vec![Style::default()];
+    while let Some(event) = events.next() {
+        if event == Event::End(end) {
+            break;
+        }
+        append(event, events, &mut result, &mut styles);
+    }
+    result
+}
+
+fn append<'a>(
+    event: Event<'a>,
+    events: &mut impl Iterator<Item = Event<'a>>,
+    result: &mut Vec<Inline>,
+    styles: &mut Vec<Style>,
+) {
+    let mut style = *styles.last().unwrap_or(&Style::default());
+    match event {
+        Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+            result.push(Inline::Text(text.into_string(), style))
+        }
+        Event::SoftBreak => result.push(Inline::Text(" ".into(), style)),
+        Event::HardBreak => result.push(Inline::Break),
+        Event::Code(text) => {
+            style.chip = true;
+            result.push(Inline::Text(text.into_string(), style));
+        }
+        Event::Start(Tag::Image { dest_url, .. }) => {
+            let mut alt = String::new();
+            for event in events {
+                match event {
+                    Event::End(TagEnd::Image) => break,
+                    Event::Text(text) | Event::Code(text) => alt.push_str(&text),
+                    Event::SoftBreak | Event::HardBreak => alt.push(' '),
+                    _ => {}
+                }
+            }
+            result.push(Inline::Image {
+                path: dest_url.into_string(),
+                alt,
+            });
+        }
+        Event::Start(tag) => {
+            match tag {
+                Tag::Strong => style.font |= 1,
+                Tag::Emphasis => style.font |= 2,
+                Tag::Link { .. } => {
+                    style.font |= 4;
+                    style.accent = true;
+                }
+                Tag::Strikethrough => style.font |= 8,
+                _ => {}
+            }
+            styles.push(style);
+        }
+        Event::End(_) => {
+            if styles.len() > 1 {
+                styles.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn plain(inlines: Vec<Inline>) -> String {
+    inlines
+        .into_iter()
+        .map(|inline| match inline {
+            Inline::Text(text, _) | Inline::Image { alt: text, .. } => text,
+            Inline::Break => "\n".into(),
+        })
+        .collect()
+}

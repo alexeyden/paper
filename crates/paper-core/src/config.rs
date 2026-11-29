@@ -1,6 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
 };
@@ -40,6 +41,7 @@ impl Paths {
 pub struct Config {
     pub defaults: Defaults,
     pub providers: Providers,
+    pub ui: UiConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +50,8 @@ pub struct Defaults {
     pub model: String,
     pub provider: String,
     pub max_steps: usize,
+    #[serde(flatten)]
+    pub context: ContextLimits,
 }
 
 impl Default for Defaults {
@@ -56,7 +60,49 @@ impl Default for Defaults {
             model: "deepseek/deepseek-flash".into(),
             provider: "deepseek".into(),
             max_steps: 50,
+            context: ContextLimits::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ContextLimits {
+    pub context_window: usize,
+    pub compaction_threshold: f64,
+    pub model_context_windows: HashMap<String, usize>,
+}
+
+impl Default for ContextLimits {
+    fn default() -> Self {
+        Self {
+            context_window: 128_000,
+            compaction_threshold: 0.7,
+            model_context_windows: HashMap::new(),
+        }
+    }
+}
+
+impl ContextLimits {
+    pub fn window(&self, model: &str) -> usize {
+        let model_name = model.strip_prefix("deepseek/").unwrap_or(model);
+        self.model_context_windows
+            .get(model)
+            .or_else(|| self.model_context_windows.get(model_name))
+            .copied()
+            .unwrap_or(self.context_window)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.context_window > 0 && self.model_context_windows.values().all(|limit| *limit > 0),
+            "Context windows must be positive"
+        );
+        ensure!(
+            self.compaction_threshold > 0.0 && self.compaction_threshold < 1.0,
+            "compaction_threshold must be between zero and one"
+        );
+        Ok(())
     }
 }
 
@@ -84,18 +130,63 @@ impl Default for DeepSeekConfig {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub theme: Theme,
+    pub content_width: u16,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Light,
+            content_width: 100,
+        }
+    }
+}
+
+impl UiConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct UiSection {
+            ui: UiConfig,
+        }
+        let section: UiSection = read_config(path)?;
+        ensure!(
+            section.ui.content_width > 0,
+            "content_width must be positive"
+        );
+        Ok(section.ui)
+    }
+}
+
+fn read_config<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    match fs::read_to_string(path) {
+        Ok(contents) => toml::from_str(&contents)
+            .map_err(|_| anyhow::anyhow!("invalid Paper config at {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let config: Self = match fs::read_to_string(path) {
-            Ok(contents) => toml::from_str(&contents)
-                .map_err(|_| anyhow::anyhow!("invalid Paper config at {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
+        let config: Self = read_config(path)?;
         ensure!(
             config.defaults.provider == "deepseek",
-            "M0 supports the deepseek provider"
+            "Paper supports the deepseek provider"
         );
+        config.defaults.context.validate()?;
         ensure!(config.defaults.max_steps > 0, "max_steps must be positive");
         ensure!(
             config.providers.deepseek.idle_timeout_secs > 0,

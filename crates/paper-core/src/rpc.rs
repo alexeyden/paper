@@ -1,3 +1,7 @@
+use crate::{
+    event::{Record, Status},
+    ids::SessionId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
@@ -6,6 +10,23 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct Attached {
+    pub session_id: SessionId,
+    pub watermark: u64,
+    pub status: Status,
+    pub events: Vec<Record>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Snapshot {
+    pub session_id: Option<SessionId>,
+    pub watermark: u64,
+    pub status: Option<Status>,
+    #[serde(default)]
+    pub events: Vec<Record>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -16,10 +37,12 @@ pub struct Request {
     pub params: Value,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcError {
@@ -27,7 +50,13 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 

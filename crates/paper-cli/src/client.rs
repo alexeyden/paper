@@ -1,12 +1,23 @@
+use crate::{Output, Selection};
 use anyhow::{bail, ensure, Context, Result};
 use paper_core::{
     config::Paths,
-    event::{Event, Outcome, Record},
+    event::{Event, Outcome, Record, Status, Usage},
     ids::{SessionId, TurnId},
-    rpc::{self, RpcError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION},
+    rpc::{
+        self, Attached, RpcError, Snapshot, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
+    },
+    session::SessionMeta,
 };
 use serde_json::{json, Value};
-use std::{collections::VecDeque, env, future::Future, io, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    future::Future,
+    io,
+    path::Path,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::{
@@ -14,41 +25,116 @@ use tokio::{
         UnixStream,
     },
     signal::unix::{signal, SignalKind},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
-pub async fn run(prompt: String) -> Result<u8> {
+pub async fn run(
+    prompt: String,
+    resume: Option<String>,
+    selection: Selection,
+    output: Output,
+) -> Result<u8> {
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let (mut client, session, mut seq) = tokio::select! {
-        biased;
-        _ = interrupt.recv() => return Ok(interrupted()),
-        prepared = Client::prepare() => prepared?,
-    };
-    let prompt_id = tokio::select! {
-        biased;
-        _ = interrupt.recv() => return Ok(interrupted()),
-        sent = client.start_call("session.prompt", json!({"session_id":session,"text":prompt})) => sent?,
-    };
-    let turn = tokio::select! {
+    let mut stdout = tokio::io::stdout();
+    let (mut client, attached) = tokio::select! {
         biased;
         _ = interrupt.recv() => {
-            // The complete prompt frame was sent. Obtain the daemon's turn ID
-            // even if the acknowledgement was still in flight at SIGINT.
-            return Ok(interrupt_after(async {
-                let turn = client.accepted_turn(prompt_id).await?;
-                client.cancel(&session, &turn).await
-            }).await);
+            report_interrupt(&mut stdout, output, None, None, "", None, Cancellation::NotRequested).await?;
+            return Ok(interrupted());
         }
-        accepted = client.accepted_turn(prompt_id) => accepted?,
+        prepared = Client::headless(resume.as_deref(), &selection) => prepared?,
     };
-    let mut stdout = tokio::io::stdout();
-    loop {
-        let message = tokio::select! {
+    let (session, mut seq, cursor_token) = attached;
+    let submission = client.paged.then(SessionId::fresh);
+    let sent = tokio::select! {
+        biased;
+        _ = interrupt.recv() => {
+            report_interrupt(&mut stdout, output, Some(&session), None, "", None, Cancellation::NotRequested).await?;
+            return Ok(interrupted());
+        }
+        sent = client.start_call("session.prompt", json!({"session_id":session,"text":prompt,"submission_id":submission})) => sent,
+    };
+    let accepted = match sent {
+        Ok(sent) => tokio::select! {
             biased;
             _ = interrupt.recv() => {
-                return Ok(interrupt_after(client.cancel(&session, &turn)).await);
+                let mut turn = None;
+                let cancellation = interrupt_after(async {
+                    let id = client.accepted_turn(sent).await?;
+                    turn = Some(id.clone());
+                    client.cancel(&session, &id).await
+                }).await;
+                report_interrupt(&mut stdout, output, Some(&session), turn.as_ref(), "", None, cancellation).await?;
+                return Ok(130);
             }
-            frame = client.notification() => frame?,
+            accepted = async {
+                if submission.is_some() {
+                    timeout(Duration::from_secs(3), client.accepted_turn(sent)).await?
+                } else {
+                    client.accepted_turn(sent).await
+                }
+            } => accepted,
+        },
+        Err(error) if error.downcast_ref::<io::Error>().is_some() => Err(error),
+        Err(error) => return Err(error),
+    };
+    let mut baseline = None;
+    let turn = match accepted {
+        Ok(turn) => turn,
+        Err(error) if error.downcast_ref::<RemoteError>().is_none() && submission.is_some() => {
+            eprintln!("paper: Prompt acceptance unknown. Reconnecting to check submission.");
+            let (mut restored, attachment) = reconnect(&session, seq, cursor_token.as_ref())
+                .await
+                .context("Prompt acceptance is unknown")?;
+            let result = restored
+                .call(
+                    "session.submission",
+                    json!({
+                        "session_id":session, "submission_id":submission,
+                    }),
+                )
+                .await?;
+            let turn: Option<TurnId> = serde_json::from_value(result["turn_id"].clone())?;
+            baseline = Some(attachment);
+            client = restored;
+            turn.context("Paper found no accepted submission")?
+        }
+        Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    let mut usage: Option<Usage> = None;
+    loop {
+        let received = tokio::select! {
+            biased;
+            _ = interrupt.recv() => {
+                let cancellation = interrupt_after(async {
+                    if client.paged {
+                        Client::handshake().await?.cancel(&session, &turn).await
+                    } else {
+                        client.cancel(&session, &turn).await
+                    }
+                }).await;
+                report_interrupt(&mut stdout, output, Some(&session), Some(&turn), &text, usage.as_ref(), cancellation).await?;
+                return Ok(130);
+            }
+            frame = client.replay_next(&mut baseline, seq) => frame,
+        };
+        let message = match received {
+            Ok(frame) => frame,
+            Err(error) if client.paged && error.downcast_ref::<RemoteError>().is_none() => {
+                let (restored, attachment) = reconnect(&session, seq, cursor_token.as_ref())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Lost connection to session {} during turn {}",
+                            session.0, turn.0
+                        )
+                    })?;
+                client = restored;
+                baseline = Some(attachment);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         match message["method"].as_str() {
             Some("session.event") => {
@@ -64,19 +150,55 @@ pub async fn run(prompt: String) -> Result<u8> {
                 if record.turn_id.as_ref() != Some(&turn) {
                     continue;
                 }
+                if output == Output::StreamJson
+                    && !matches!(record.event, Event::TurnCompleted(_) | Event::TurnFailed(_))
+                {
+                    write_json(&mut stdout, &json!({"type":"event","record":record})).await?;
+                }
                 match record.event {
-                    Event::TextDelta { text } => {
-                        stdout.write_all(text.as_bytes()).await?;
+                    Event::TextDelta { text: delta } if output == Output::Text => {
+                        stdout.write_all(delta.as_bytes()).await?;
                         stdout.flush().await?;
                     }
-                    Event::TurnCompleted(_) => return Ok(0),
-                    Event::TurnFailed(terminal) => {
-                        let message = terminal.message.as_deref().unwrap_or("Turn failed");
-                        if terminal.outcome == Outcome::Cancelled {
-                            eprintln!("paper: {message}");
-                            return Ok(130);
+                    Event::TextDelta { text: delta } => text.push_str(&delta),
+                    Event::Usage(received) => {
+                        if let Some(total) = &mut usage {
+                            total.prompt_tokens =
+                                total.prompt_tokens.saturating_add(received.prompt_tokens);
+                            total.completion_tokens = total
+                                .completion_tokens
+                                .saturating_add(received.completion_tokens);
+                            total.total_tokens =
+                                total.total_tokens.saturating_add(received.total_tokens);
+                        } else {
+                            usage = Some(received);
                         }
-                        bail!("{message}");
+                    }
+                    Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {
+                        if output != Output::Text {
+                            write_json(
+                                &mut stdout,
+                                &json!({
+                                    "type":"terminal", "session_id":session, "turn_id":turn,
+                                    "seq":record.seq, "outcome":terminal.outcome,
+                                    "text":text, "usage":usage, "interrupted":terminal.interrupted,
+                                    "message":terminal.message,
+                                }),
+                            )
+                            .await?;
+                        }
+                        if terminal.outcome == Outcome::Success {
+                            return Ok(0);
+                        }
+                        eprintln!(
+                            "paper: {}",
+                            terminal.message.as_deref().unwrap_or("Turn failed")
+                        );
+                        return Ok(if terminal.outcome == Outcome::Cancelled {
+                            130
+                        } else {
+                            1
+                        });
                     }
                     _ => {}
                 }
@@ -90,40 +212,151 @@ pub async fn run(prompt: String) -> Result<u8> {
     }
 }
 
+pub(crate) async fn write_json(
+    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
+    value: &Value,
+) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stdout.write_all(&line).await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+async fn report_interrupt(
+    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: Output,
+    session: Option<&SessionId>,
+    turn: Option<&TurnId>,
+    text: &str,
+    usage: Option<&Usage>,
+    cancellation: Cancellation,
+) -> Result<()> {
+    if output != Output::Text {
+        write_json(
+            stdout,
+            &json!({
+                "type":"terminal","outcome":"interrupted","session_id":session,"turn_id":turn,
+                "text":text,"usage":usage,"interrupted":true,"source":"client",
+                "cancellation":cancellation,"daemon_outcome":null,
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reconnect(
+    session: &SessionId,
+    after: u64,
+    cursor_token: Option<&SessionId>,
+) -> Result<(Client, Baseline)> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = interrupt.recv() => bail!("Interrupted while reconnecting to paperd"),
+        result = timeout(Duration::from_secs(5), async {
+            loop {
+                let attempt = timeout(Duration::from_millis(750), async {
+                    let mut client = Client::handshake().await?;
+                    let baseline = client.baseline(session, after, None, cursor_token).await?;
+                    Ok::<_, anyhow::Error>((client, baseline))
+                }).await;
+                match attempt {
+                    Ok(Ok((_, baseline))) if baseline.reset => bail!("The session journal changed since this client last read it"),
+                    Ok(Ok(opened)) => return Ok(opened),
+                    Ok(Err(error)) if error.downcast_ref::<RemoteError>().is_some() => return Err(error),
+                    _ => sleep(Duration::from_millis(100)).await,
+                }
+            }
+        }) => result.context("Timed out reconnecting to paperd")?,
+    }
+}
+
 fn interrupted() -> u8 {
     eprintln!("paper: Turn interrupted");
     130
 }
 
-async fn interrupt_after(cancellation: impl Future<Output = Result<()>>) -> u8 {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Cancellation {
+    NotRequested,
+    Requested,
+    NotAccepted,
+    Unconfirmed,
+}
+
+async fn interrupt_after(cancellation: impl Future<Output = Result<bool>>) -> Cancellation {
     match timeout(Duration::from_secs(3), cancellation).await {
-        Ok(Ok(())) => interrupted(),
+        Ok(Ok(true)) => {
+            eprintln!("paper: Turn interrupted");
+            Cancellation::Requested
+        }
+        Ok(Ok(false)) => {
+            eprintln!("paper: Daemon did not accept cancellation for this turn");
+            Cancellation::NotAccepted
+        }
         Ok(Err(error)) => {
             eprintln!("paper: Could not confirm cancellation: {error:#}");
-            130
+            Cancellation::Unconfirmed
         }
         Err(_) => {
             eprintln!("paper: Timed out confirming cancellation");
-            130
+            Cancellation::Unconfirmed
         }
     }
 }
 
-fn rpc_failure<T>(value: &Value) -> Result<T> {
-    let error: RpcError = serde_json::from_value(value.clone())?;
-    bail!("{}", error.message)
+#[derive(Debug)]
+pub(crate) struct ConnectionError(String);
+
+impl std::fmt::Display for ConnectionError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(out)
+    }
+}
+impl std::error::Error for ConnectionError {}
+
+#[derive(Debug)]
+pub(crate) struct RemoteError(pub RpcError);
+
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.message.fmt(out)
+    }
+}
+impl std::error::Error for RemoteError {}
+
+pub(crate) fn rpc_failure<T>(value: &Value) -> Result<T> {
+    Err(RemoteError(serde_json::from_value(value.clone())?).into())
 }
 
-struct Client {
+#[derive(serde::Deserialize)]
+pub(crate) struct Baseline {
+    pub session_id: SessionId,
+    pub watermark: u64,
+    pub after: u64,
+    pub generation: u64,
+    pub cursor_token: SessionId,
+    pub reset: bool,
+    pub status: Status,
+    pub active_turn_id: Option<TurnId>,
+    pub preferences: HashMap<String, bool>,
+}
+
+pub(crate) struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     pending: Vec<u8>,
     notifications: VecDeque<Value>,
+    records: VecDeque<Record>,
+    pub(crate) paged: bool,
+    generations: HashMap<SessionId, u64>,
     next_id: u64,
 }
 
 impl Client {
-    async fn prepare() -> Result<(Self, SessionId, u64)> {
+    pub(crate) async fn handshake() -> Result<Self> {
         let paths = Paths::resolve()?;
         let mut client = Self::connect(&paths.socket).await?;
         let hello = client
@@ -142,19 +375,156 @@ impl Client {
         client
             .send(rpc::notification("initialized", json!({})))
             .await?;
-        let cwd = env::current_dir()?;
+        client.paged = hello["attachFormats"]
+            .as_array()
+            .is_some_and(|formats| formats.contains(&json!(1)));
+        Ok(client)
+    }
+
+    async fn headless(
+        resume: Option<&str>,
+        selection: &Selection,
+    ) -> Result<(Self, (SessionId, u64, Option<SessionId>))> {
+        let mut client = Self::handshake().await?;
+        let session = match resume {
+            Some(name) => client.resume(name, selection).await?.id,
+            None => client.create(selection).await?,
+        };
+        let (watermark, token) = if client.paged {
+            let baseline = client.baseline(&session, 0, Some(0), None).await?;
+            client.ready(&baseline).await?;
+            (baseline.watermark, Some(baseline.cursor_token))
+        } else {
+            (client.legacy_attach(session.clone()).await?.watermark, None)
+        };
+        Ok((client, (session, watermark, token)))
+    }
+
+    pub(crate) async fn create(&mut self, selection: &Selection) -> Result<SessionId> {
+        let cwd = match &selection.cwd {
+            Some(cwd) => std::fs::canonicalize(cwd).context("Invalid cwd")?,
+            None => env::current_dir()?,
+        };
         let cwd = cwd
             .to_str()
             .context("Working directory must be valid UTF-8")?;
-        let created = client.call("session.create", json!({"cwd":cwd})).await?;
-        let session: SessionId = serde_json::from_value(created["session_id"].clone())?;
-        let attached = client
-            .call("session.attach", json!({"session_id":session}))
-            .await?;
-        let seq = attached["watermark"]
-            .as_u64()
-            .context("Missing snapshot watermark")?;
-        Ok((client, session, seq))
+        let mut params = serde_json::to_value(selection)?;
+        params["cwd"] = json!(cwd);
+        let created = self.call("session.create", params).await?;
+        Ok(serde_json::from_value(created["session_id"].clone())?)
+    }
+
+    pub(crate) async fn resolve(&mut self, name: &str) -> Result<SessionMeta> {
+        Ok(serde_json::from_value(
+            self.call("session.resolve", json!({"session_id":name}))
+                .await?,
+        )?)
+    }
+
+    pub(crate) async fn resume(
+        &mut self,
+        name: &str,
+        selection: &Selection,
+    ) -> Result<SessionMeta> {
+        let mut params = serde_json::to_value(selection)?;
+        params["session_id"] = json!(name);
+        Ok(serde_json::from_value(
+            self.call("session.resume", params).await?,
+        )?)
+    }
+
+    pub(crate) async fn baseline(
+        &mut self,
+        session: &SessionId,
+        after: u64,
+        tail: Option<u64>,
+        cursor_token: Option<&SessionId>,
+    ) -> Result<Baseline> {
+        ensure!(self.paged, "Daemon does not support paged attach");
+        let baseline: Baseline = serde_json::from_value(
+            self.call(
+                "session.attach",
+                json!({
+                    "session_id":session,"last_event_id":after,"format":1,"tail":tail,"cursor_token":cursor_token
+                }),
+            )
+            .await?,
+        )?;
+        ensure!(
+            baseline.session_id == *session && baseline.after <= baseline.watermark,
+            "Invalid attachment replay bounds"
+        );
+        self.generations
+            .insert(session.clone(), baseline.generation);
+        Ok(baseline)
+    }
+
+    pub(crate) async fn page(&mut self, baseline: &Baseline, after: u64) -> Result<Vec<Record>> {
+        let page = self.call("session.page", json!({
+            "session_id":baseline.session_id, "generation":baseline.generation, "after":after,
+        })).await?;
+        let through = page["through"].as_u64().context("Missing page watermark")?;
+        let events: Vec<Record> = serde_json::from_value(page["events"].clone())?;
+        check_coverage(&events, &baseline.session_id, after, through)?;
+        ensure!(
+            through > after && through <= baseline.watermark,
+            "Invalid replay page range"
+        );
+        Ok(events)
+    }
+
+    pub(crate) async fn ready(&mut self, baseline: &Baseline) -> Result<()> {
+        self.call("session.ready", json!({
+            "session_id":baseline.session_id, "generation":baseline.generation, "after":baseline.watermark,
+        })).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn legacy_attach(&mut self, session: SessionId) -> Result<Attached> {
+        let snapshot: Snapshot = serde_json::from_value(
+            self.call("session.attach", json!({"session_id": session}))
+                .await?,
+        )?;
+        ensure!(
+            snapshot.session_id.is_none_or(|value| value == session),
+            "Mismatched attached session"
+        );
+        Ok(Attached {
+            session_id: session,
+            watermark: snapshot.watermark,
+            status: snapshot.status.unwrap_or(Status::Idle),
+            events: snapshot.events,
+        })
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Value> {
+        loop {
+            if let Some(record) = self.records.pop_front() {
+                return Ok(rpc::notification("session.event", json!(record)));
+            }
+            let frame = match self.notifications.pop_front() {
+                Some(frame) => frame,
+                None => self.read().await?,
+            };
+            if frame["method"] != "session.events" {
+                return Ok(frame);
+            }
+            let params = &frame["params"];
+            let session: SessionId = serde_json::from_value(params["session_id"].clone())?;
+            if self.generations.get(&session).copied() != params["generation"].as_u64() {
+                continue;
+            }
+            let before = params["from"]
+                .as_u64()
+                .and_then(|seq| seq.checked_sub(1))
+                .context("Invalid live batch start")?;
+            let through = params["through"]
+                .as_u64()
+                .context("Missing live batch watermark")?;
+            let events = serde_json::from_value::<Vec<Record>>(params["events"].clone())?;
+            check_coverage(&events, &session, before, through)?;
+            self.records.extend(events);
+        }
     }
 
     async fn accepted_turn(&mut self, id: u64) -> Result<TurnId> {
@@ -162,33 +532,41 @@ impl Client {
         Ok(serde_json::from_value(accepted["turn_id"].clone())?)
     }
 
-    async fn cancel(&mut self, session: &SessionId, turn: &TurnId) -> Result<()> {
-        self.call(
-            "session.cancel",
-            json!({"session_id":session,"turn_id":turn}),
-        )
-        .await?;
-        Ok(())
+    async fn cancel(&mut self, session: &SessionId, turn: &TurnId) -> Result<bool> {
+        let result = self
+            .call(
+                "session.cancel",
+                json!({"session_id":session,"turn_id":turn}),
+            )
+            .await?;
+        result["cancelled"]
+            .as_bool()
+            .context("Missing cancellation result")
     }
 
     async fn connect(path: &Path) -> Result<Self> {
-        let socket = match UnixStream::connect(path).await {
-            Ok(socket) => socket,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                bail!(
-                    "No daemon socket at {}. Start the daemon in another terminal with `paperd`.",
-                    path.display()
-                );
-            }
-            Err(e) => return Err(e).with_context(|| format!("Connect to {}", path.display())),
-        };
+        let socket = UnixStream::connect(path).await.map_err(|error| {
+            ConnectionError(format!(
+                "Could not connect to paperd at {}: {error}",
+                path.display()
+            ))
+        })?;
+        // SAFETY: geteuid is a side-effect-free process credential query.
+        if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+            return Err(
+                ConnectionError("The paperd socket is owned by another user".into()).into(),
+            );
+        }
         let (reader, writer) = socket.into_split();
         Ok(Self {
             reader: BufReader::new(reader),
             writer,
             pending: Vec::new(),
             notifications: VecDeque::new(),
+            records: VecDeque::new(),
             next_id: 0,
+            paged: false,
+            generations: HashMap::new(),
         })
     }
 
@@ -212,11 +590,21 @@ impl Client {
         Ok(frame)
     }
 
-    async fn notification(&mut self) -> Result<Value> {
-        if let Some(frame) = self.notifications.pop_front() {
-            return Ok(frame);
+    async fn replay_next(&mut self, replay: &mut Option<Baseline>, after: u64) -> Result<Value> {
+        if let Some(baseline) = replay {
+            if after == baseline.watermark {
+                self.ready(baseline).await?;
+                *replay = None;
+            } else if self.records.is_empty() {
+                let events = self.page(baseline, after).await?;
+                self.records.extend(events);
+            }
         }
-        let frame = self.read().await?;
+        self.notification().await
+    }
+
+    async fn notification(&mut self) -> Result<Value> {
+        let frame = self.next().await?;
         ensure!(
             frame["method"].is_string(),
             "Unexpected daemon RPC response"
@@ -224,12 +612,12 @@ impl Client {
         Ok(frame)
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.start_call(method, params).await?;
         self.response(id).await
     }
 
-    async fn start_call(&mut self, method: &str, params: Value) -> Result<u64> {
+    pub(crate) async fn start_call(&mut self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -261,4 +649,17 @@ impl Client {
             };
         }
     }
+}
+
+fn check_coverage(events: &[Record], session: &SessionId, after: u64, through: u64) -> Result<()> {
+    let mut seen = after;
+    for record in events {
+        ensure!(
+            record.session_id == *session && seen.checked_add(1) == Some(record.seq),
+            "Session event sequence gap"
+        );
+        seen = record.seq;
+    }
+    ensure!(seen == through, "Session event coverage mismatch");
+    Ok(())
 }

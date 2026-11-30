@@ -1,5 +1,7 @@
 #[path = "support/interactive.rs"]
 mod interactive;
+#[path = "support/m6.rs"]
+mod m6;
 
 use futures_util::StreamExt as _;
 use paper_core::{
@@ -35,21 +37,34 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const TEST_KEY: &str = "paper-fixture-key-sentinel";
 const DAEMON: &str = env!("CARGO_BIN_EXE_paperd");
 
+fn installed_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("PAPER_TEST_BIN_DIR").map(PathBuf::from)
+}
+
+fn daemon_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        installed_bin_dir().map_or_else(|| PathBuf::from(DAEMON), |dir| dir.join("paperd"))
+    })
+}
+
 fn cli_binary() -> &'static Path {
     static CLI: OnceLock<PathBuf> = OnceLock::new();
     CLI.get_or_init(|| {
+        if let Some(path) = installed_bin_dir() {
+            return path.join("paper");
+        }
         let target = Path::new(DAEMON).parent().unwrap();
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         // Cargo exposes paths to binaries from the package under test only.
-        let status = std::process::Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--locked",
-                "--quiet",
-                "-p",
-                "paper-cli",
-                "--target-dir",
-            ])
+        let mut build = std::process::Command::new(env!("CARGO"));
+        if target.ends_with("release") {
+            build.arg("build").arg("--release");
+        } else {
+            build.arg("build");
+        }
+        let status = build
+            .args(["--locked", "--quiet", "-p", "paper-cli", "--target-dir"])
             .arg(target.parent().unwrap())
             .current_dir(workspace)
             .status()
@@ -118,6 +133,10 @@ impl Env {
     }
 
     async fn daemon(&self, base_url: &str) -> Child {
+        self.daemon_from(base_url, daemon_binary()).await
+    }
+
+    async fn daemon_from(&self, base_url: &str, binary: &Path) -> Child {
         fs::create_dir_all(self.config.join("paper")).unwrap();
         fs::write(self.config.join("paper/config.toml"), format!(
             "[providers.deepseek]\nbase_url = {base_url:?}\napi_key_env = 'M0_FIXTURE_KEY'\nidle_timeout_secs = 1\n",
@@ -128,7 +147,7 @@ impl Env {
             PathBuf::from("/bin"),
         ])
         .unwrap();
-        let daemon = self.command(DAEMON).env("PATH", path).spawn().unwrap();
+        let daemon = self.command(binary).env("PATH", path).spawn().unwrap();
         self.handshake().await;
         daemon
     }
@@ -493,7 +512,7 @@ async fn real_binaries_read_recover_edit_check_and_stream() {
     fs::write(&executable, "#!/bin/sh\ncat note.txt\n").unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let daemon = env.daemon(&url).await;
-    let second = output(env.command(DAEMON).spawn().unwrap()).await;
+    let second = output(env.command(daemon_binary()).spawn().unwrap()).await;
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("address already in use"));
 

@@ -132,6 +132,17 @@ pub(crate) struct Settings {
     pub clock: crate::schedule::Clock,
 }
 
+#[derive(Debug)]
+pub(crate) struct MissingCredential(pub(crate) String);
+
+impl std::fmt::Display for MissingCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for MissingCredential {}
+
 impl Settings {
     pub(crate) fn shell_path(&self) -> Option<OsString> {
         self.shell_path
@@ -204,7 +215,9 @@ impl Settings {
                 .account
                 .as_ref()
                 .filter(|id| auth.available(id))
-                .ok_or_else(|| anyhow::anyhow!("Sign in to the selected ChatGPT plan account"))?;
+                .ok_or_else(|| {
+                    MissingCredential("Sign in to the selected ChatGPT plan account".into())
+                })?;
             return Ok(Arc::new(crate::auth::PlanProvider {
                 auth: auth.clone(),
                 account: account.clone(),
@@ -228,10 +241,11 @@ impl Settings {
             };
         }
         self.providers.get(&route.provider).cloned().ok_or_else(|| {
-            anyhow::anyhow!(
+            MissingCredential(format!(
                 "Missing {} API key in the daemon environment",
                 route.provider.name()
-            )
+            ))
+            .into()
         })
     }
 }

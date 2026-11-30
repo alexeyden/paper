@@ -677,7 +677,7 @@ Shadows:
 - History, slash commands, `@agent` mentions, `@file` completion.
 - VGE caret; no reliance on the terminal cursor.
 - `Esc` cancels the active turn; `Ctrl-C` twice exits.
-- Slash commands: `/model`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
+- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
 
 ### 14.8 Modals
 
@@ -896,7 +896,7 @@ Credentials:
 5. **TUI fallback:** how much of the sheet should degrade in a non-VGE terminal?
 6. **Windows:** WSL only, or native later?
 7. **Anthropic provider:** add later for Claude models?
-8. **Packaging:** `cargo install`, AUR, static musl builds?
+8. **Packaging:** M6 publishes the existing project history and a tagged source release to [alexeyden/paper](https://github.com/alexeyden/paper). Install both Linux binaries from that tag with `make install`.
 9. **Session naming:** auto-name from the first prompt, or user-defined?
 
 ---

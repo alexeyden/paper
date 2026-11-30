@@ -85,11 +85,13 @@ Implement configurable task routing, explicit model override, capability checks 
 
 ## M6 Linux release
 
+Use the [M6 code-level implementation handoff](m6-implementation.md) for GitHub repository setup, the Make installer, first-run interactive login, built-in Markdown help and publication of the tested source release.
+
 Finish paper doctor, config commands, session management, slash commands and non-VGE headless behavior. Exercise installation on a clean machine with an isolated home and no sibling Veter checkout. Provide reproducible dependency resolution, license notices, install and upgrade instructions, and recovery guidance for interrupted turns and pending work.
 
 Run the §19 suite in CI, including PTY host replay, mocked providers and OAuth, crash injection, fake-clock schedules and multi-session races. Soak-test long transcripts, repeated attachment and noisy monitors. Measure visible-sheet update time, daemon memory, queue sizes and reconnect time against a recorded workload. Set regression thresholds using the M1/M2 baselines. Check socket and credential modes and scan fixtures, logs and transcripts for injected test secrets.
 
-**Release acceptance.** Install both binaries from the proposed distribution, upgrade a populated prior-format state directory, and run the MVP scenario plus provider switching, headless output and a real Veter session. Publish supported versions, limitations and recovery behavior with the release.
+**Release acceptance.** Clone the published release tag from [alexeyden/paper](https://github.com/alexeyden/paper), verify its commit matches the tested SHA, install both binaries with `make install`, upgrade a populated prior-format state directory, and run the MVP scenario plus provider switching, headless output and a real Veter session. Publish supported versions, limitations and recovery behavior with the release.
 
 ## Decisions to record in the specification
 
@@ -100,7 +102,7 @@ Run the §19 suite in CI, including PTY host replay, mocked providers and OAuth,
 | M3 | Local timezone by default | Specify repeated/skipped local times and monitor restart behavior, then encode fake-clock and restart fixtures |
 | M4 | Advisory claims for v1 | Verify warnings on file/directory overlap without blocking independent work |
 | M5 | Flash by default with per-session model selection | Confirm model availability, routing policy and SIWC access. Record any deferred provider mode |
-| M6 | Linux Cargo installation first | Verify install on clean Linux. Decide AUR and musl artifacts from tested demand and build compatibility |
+| M6 | Source checkout with `make install` for both Linux binaries | Verify user-local install, reinstall and populated-state upgrade on clean Linux |
 | After v1 | Revisit native Windows, Anthropic, hard locks, text-range selection and a paper-ui repo split | Prioritize from observed usage and maintenance cost |
 
 Start with one reviewable change that creates the workspace and runs a scripted prompt through paper -p, the local socket and the JSONL writer. That fixture becomes the common input for the provider, renderer and recovery work.

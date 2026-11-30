@@ -1117,6 +1117,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-width",
+ "uuid",
 ]
 
 [[package]]
@@ -1130,7 +1131,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tempfile",
  "toml",
+ "toml_edit",
  "uuid",
 ]
 

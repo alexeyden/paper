@@ -1,0 +1,109 @@
+# Paper manual
+
+On Linux, install Rust, Make, a C compiler and the system build tools.
+Install Paper and start its daemon.
+
+```sh
+git clone https://github.com/alexeyden/paper.git
+cd paper
+make install
+export PATH="$HOME/.local/bin:$PATH"
+paper daemon start
+```
+
+In Veter, change to the directory you want to work in and run `paper`.
+Enter `/login` to continue with ChatGPT or enter an OpenAI or DeepSeek API
+key. Choose a model and check its billing mode. Type a prompt and press Enter.
+For example, ask Paper to summarize the files in the current directory.
+
+## Sheet keys
+
+- Enter submits. Ctrl+J inserts a newline.
+- Tab completes an `@file` path or switches to the transcript.
+- The wheel and Page Up or Page Down scroll. In the transcript, use the
+  arrows to select a block, Enter to expand it, and `c` or `C` to copy it
+  or its first code block.
+- Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use
+  `/quit` to close the sheet. The daemon continues running.
+
+## Sign-in, models and billing
+
+`/help` opens this manual. `/login` adds credentials. `/auth status` shows
+credential availability. For browser sign-in, copy the URL from the sheet
+with Enter and open it in your browser. API keys are entered in a masked
+field. Use `/auth login ACCOUNT` to renew a particular ChatGPT account,
+`/auth logout ACCOUNT` to sign it out, and `/auth cancel` to cancel a login
+started with `/auth login`. Esc cancels browser sign-in started in this
+sheet with `/login`.
+
+Open `/model` to choose a model, provider, account and billing mode. An
+API key uses the provider's API billing. Continue with ChatGPT uses the
+selected ChatGPT plan account. Signing in during an existing session
+leaves its selection in place until you change it with `/model`.
+
+## Sessions and agents
+
+Use `/new` to start another session, `/resume` to browse, or
+`/resume SESSION` to reopen one. Use `/agents` to find a peer, or enter
+`@agent:SESSION Review the changes` to send a message. Paper can delegate
+work to child sessions with restricted tool access when you ask it to.
+
+A waiting question appears in the sheet. Use the arrows and Enter to
+choose an answer, or type a response when a question asks for text.
+You can also answer from another terminal.
+
+```sh
+paper ls
+paper attach SESSION
+paper logs SESSION --tail 20
+paper fork SESSION --at 12
+paper answer SESSION QUESTION_ID '["answer"]'
+paper kill SESSION
+```
+
+Fork from an event sequence listed by `paper logs`. `paper kill` archives
+the session and cancels its turn. Explicit resume reopens it.
+
+## Background work
+
+```text
+/cron once 2027-01-15T15:00:00Z Check the repository
+/cron add 0 9 * * 1-5 --tz=Europe/Berlin | Check the repository
+/cron list
+/cron delete ID
+/monitor start build | tail -f build.log
+/monitor ws feed | ws://localhost:9000
+/monitor list
+/monitor cancel ID
+/goal set --budget=10000 Audit the repository
+/goal get
+/goal complete
+/goal clear
+```
+
+Schedules and monitors keep running when a sheet detaches. For recurring
+schedules, add `--catch-up` before the pipe to run one missed occurrence
+after a daemon restart.
+
+## Headless use and recovery
+
+```sh
+paper -p 'Summarize the README'
+paper -p 'Continue the review' --resume SESSION --output-format json
+paper -p 'Check the build' --output-format stream-json
+paper auth login deepseek --mode api-key
+paper doctor
+paper config get ui.theme
+paper config set ui.theme dark
+paper daemon status
+```
+
+Use `paper --help` for command-line syntax. Bare `paper` requires a VGE
+terminal and exits with status 1 when its input or output is redirected.
+Pass the prompt as a `-p` argument for pipes and scripts.
+
+If the socket is unavailable, run `paper daemon start` in a shell and enter
+`/retry` to try the original session settings again. After
+an upgrade, restart with `paper daemon stop` and `paper daemon start`.
+Paper restores waiting questions on restart. Review any tool reported
+as having an unknown outcome before retrying it.

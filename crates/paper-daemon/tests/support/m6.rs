@@ -1,0 +1,421 @@
+use super::*;
+use interactive::pty::Pty;
+
+fn signed_in(env: &Env) -> Pty {
+    let mut command = env.command(cli_binary());
+    command
+        .args(["--name", "first-sheet", "--cwd"])
+        .arg(&env.cwd);
+    Pty::spawn(command, 96, 24)
+}
+
+async fn show(pty: &mut Pty, text: &str) {
+    pty.until(text, |pty| {
+        pty.screen.text("chrome", text) || pty.screen.text("sheet", text)
+    })
+    .await;
+}
+
+async fn quit(mut pty: Pty) {
+    pty.send(b"\x03\x03").await;
+    pty.until("terminal restored", |pty| pty.contains_raw(b"\x1b[?25h"))
+        .await;
+    assert!(output(pty.child.take().unwrap()).await.status.success());
+    pty.restored();
+}
+
+#[tokio::test]
+async fn interactive_fresh_sheet_api_sign_in() {
+    for (provider, model, arrows, inference) in [
+        (
+            "deepseek",
+            "deepseek-flash",
+            b"\x1b[B\x1b[B\r".as_slice(),
+            "/chat/completions",
+        ),
+        (
+            "openai",
+            "fixture-gpt",
+            b"\x1b[B\r".as_slice(),
+            "/responses",
+        ),
+    ] {
+        let env = Env::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config_dir = env.config.join("paper");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[providers.{provider}]\nbase_url = 'http://{}'\n",
+                listener.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let _daemon = env.command(daemon_binary()).spawn().unwrap();
+        env.handshake().await;
+        let mut pty = signed_in(&env);
+        pty.probe(b"").await;
+        show(&mut pty, "Welcome to Paper").await;
+        pty.send(b"/help\r").await;
+        show(&mut pty, "Paper manual").await;
+        pty.send(b"\x1b").await;
+        show(&mut pty, "Welcome to Paper").await;
+        pty.send(b"/login\r").await;
+        show(&mut pty, "Continue with ChatGPT").await;
+        pty.send(arrows).await;
+        show(&mut pty, "Paste or type").await;
+        const CANCELLED: &[u8] = b"fixture-cancelled-private-key";
+        pty.send(&[b"\x1b[200~", CANCELLED, b"\x1b[201~"].concat())
+            .await;
+        show(&mut pty, "••••").await;
+        pty.send(b"\x1b").await;
+        show(&mut pty, "Continue with ChatGPT").await;
+        pty.send(arrows).await;
+        show(&mut pty, "Paste or type").await;
+        assert!(!pty.screen.text("chrome", "••••"));
+
+        let fixture = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            assert!(headers.starts_with("GET /models "));
+            assert!(headers.contains(TEST_KEY));
+            let body = json!({"data":[{"id":model}]}).to_string();
+            socket.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let prompt = read_request(&mut socket, &format!("POST {inference} HTTP/1.1\r\n")).await;
+            assert_eq!(prompt["model"], model);
+            assert!(prompt.to_string().contains("first prompt"));
+            if provider == "openai" {
+                let body = format!("provider rejected {TEST_KEY}");
+                socket.get_mut().write_all(format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            } else {
+                let reply = choice(json!({"content":"first complete"}), None) + &done("stop");
+                send_sse(socket.get_mut(), &reply).await;
+                socket.get_mut().write_all(b"0\r\n\r\n").await.unwrap();
+            }
+        });
+        pty.send(format!("\x1b[200~{TEST_KEY}\x1b[201~\r").as_bytes())
+            .await;
+        show(&mut pty, "Choose the first session model").await;
+        assert!(pty.screen.text("chrome", "API key"));
+        pty.send(b"\r").await;
+        show(&mut pty, "Session ready").await;
+        pty.send(b"first prompt\r").await;
+        let (records, journal) = env.journal().await;
+        let Event::SessionCreated {
+            cwd,
+            model: selected,
+            route,
+        } = &records[0].event
+        else {
+            panic!("Missing session creation event");
+        };
+        assert_eq!(cwd, env.cwd.to_str().unwrap());
+        assert_eq!(selected, &format!("{provider}/{model}"));
+        let route = route.clone().unwrap_or_default();
+        assert_eq!(route.provider.name(), provider);
+        assert_eq!(route.auth, paper_core::route::AuthMode::ApiKey);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record.event, Event::PromptAccepted { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(records.last().map(|record| &record.event),
+            Some(Event::TurnFailed(_)) if provider == "openai")
+                || matches!(records.last().map(|record| &record.event),
+                Some(Event::TurnCompleted(_)) if provider == "deepseek")
+        );
+        if provider == "deepseek" {
+            show(&mut pty, "first complete").await;
+        } else {
+            show(&mut pty, "401").await;
+        }
+        let mut client = RpcClient::connect(&env.socket()).await;
+        let sessions = client.call("session.list", json!({})).await;
+        assert_eq!(sessions["result"]["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(sessions["result"]["sessions"][0]["name"], "first-sheet");
+        let credentials = config_dir.join("credentials.json");
+        assert_eq!(
+            fs::metadata(&credentials).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let saved = fs::read_to_string(credentials).unwrap();
+        assert!(saved.contains(TEST_KEY));
+        assert!(!saved.contains(std::str::from_utf8(CANCELLED).unwrap()));
+        assert!(!pty.contains_raw(TEST_KEY.as_bytes()) && !pty.contains_raw(CANCELLED));
+        assert!(
+            !journal.contains(TEST_KEY)
+                && !journal.contains(std::str::from_utf8(CANCELLED).unwrap())
+        );
+        fixture.await.unwrap();
+        quit(pty).await;
+    }
+}
+
+#[tokio::test]
+async fn interactive_browser_observer_cannot_cancel_owner() {
+    let env = Env::new();
+    let _daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut owner = signed_in(&env);
+    owner.probe(b"").await;
+    show(&mut owner, "Welcome to Paper").await;
+    owner.send(b"/login\r\r").await;
+    show(&mut owner, "Waiting for browser sign-in").await;
+    owner.send(b"\r").await;
+    owner
+        .until("browser URL copied", |pty| pty.contains_raw(b"\x1b]52;c;"))
+        .await;
+
+    let mut observer = signed_in(&env);
+    observer.probe(b"").await;
+    show(&mut observer, "Welcome to Paper").await;
+    observer.send(b"/login\r\r").await;
+    show(&mut observer, "Waiting for browser sign-in").await;
+    observer.send(b"\x1b").await;
+    show(&mut observer, "Welcome to Paper").await;
+    quit(observer).await;
+
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let status = client.call("auth.status", json!({})).await;
+    assert_eq!(status["result"]["chatgpt"]["pending"], true);
+    owner.send(b"\x1b").await;
+    show(&mut owner, "Provider sign-in").await;
+    let status = client.call("auth.status", json!({})).await;
+    assert_eq!(
+        status["result"]["chatgpt"]["error"],
+        "ChatGPT sign-in cancelled"
+    );
+    owner.send(b"\x1b").await;
+    show(&mut owner, "Welcome to Paper").await;
+    quit(owner).await;
+}
+
+#[tokio::test]
+async fn plain_terminal_and_config_diagnostics() {
+    let env = Env::new();
+    let no_input = output(
+        env.command(cli_binary())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(no_input.status.code(), Some(1));
+    assert!(no_input.stdout.is_empty());
+    let mut piped = env
+        .command(cli_binary())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = piped.stdin.take().unwrap();
+    let _ = stdin.write_all(b"piped prompt\n").await;
+    drop(stdin);
+    let piped = output(piped).await;
+    assert_eq!(piped.status.code(), Some(1));
+    assert!(piped.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&piped.stderr).contains("paper -p PROMPT"));
+
+    let dir = env.config.join("paper");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, "[broken").unwrap();
+    let doctor = output(env.command(cli_binary()).arg("doctor").spawn().unwrap()).await;
+    assert_eq!(doctor.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["config"]["valid"], false);
+    assert_eq!(report["daemon"]["reachable"], false);
+    assert!(report["vge"]["available"].is_null());
+
+    fs::write(
+        &path,
+        "# Preserve this comment\n[unrelated]\nplugin = 'retained'\n",
+    )
+    .unwrap();
+    let mut daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut a = RpcClient::connect(&env.socket()).await;
+    let mut b = RpcClient::connect(&env.socket()).await;
+    let (theme, model) = tokio::join!(
+        a.call("config.set", json!({"key":"ui.theme","value":"dark"})),
+        b.call(
+            "config.set",
+            json!({"key":"defaults.model","value":"openai/fixture-gpt"})
+        ),
+    );
+    assert_eq!(theme["result"]["takes_effect"], "new_sheet");
+    assert_eq!(model["result"]["takes_effect"], "daemon_restart");
+    let saved = fs::read_to_string(&path).unwrap();
+    for text in [
+        "# Preserve this comment",
+        "retained",
+        "dark",
+        "openai/fixture-gpt",
+    ] {
+        assert!(saved.contains(text));
+    }
+    assert!(a
+        .call("config.set", json!({"key":"defaults.max_steps","value":0}))
+        .await
+        .get("error")
+        .is_some());
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    // Refuse to replace a non-regular configuration file and leave its target intact.
+    let backup = dir.join("saved.toml");
+    fs::rename(&path, &backup).unwrap();
+    std::os::unix::fs::symlink(&backup, &path).unwrap();
+    assert!(a
+        .call("config.set", json!({"key":"ui.theme","value":"light"}))
+        .await
+        .get("error")
+        .is_some());
+    assert_eq!(fs::read_to_string(&backup).unwrap(), saved);
+    fs::rename(backup, &path).unwrap();
+    assert_eq!(
+        a.call("daemon.status", json!({})).await["result"]["default_selection"]["model"],
+        "deepseek/deepseek-flash"
+    );
+    assert_eq!(
+        a.call("daemon.stop", json!({})).await["result"]["stopping"],
+        true
+    );
+    assert!(timeout(DEADLINE, daemon.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    let _daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    assert_eq!(
+        client.call("daemon.status", json!({})).await["result"]["default_selection"]["model"],
+        "openai/fixture-gpt"
+    );
+}
+
+async fn fixture_client(listener: &UnixListener) -> BufReader<UnixStream> {
+    let (stream, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    let mut peer = BufReader::new(stream);
+    let request = expect_cli_request(&mut peer, "initialize").await;
+    reply_to_cli(
+        &mut peer,
+        &request,
+        json!({
+            "protocolVersion":rpc::PROTOCOL_VERSION,"serverInfo":{"name":"paperd"}
+        }),
+    )
+    .await;
+    expect_cli_request(&mut peer, "initialized").await;
+    peer
+}
+
+#[tokio::test]
+async fn interactive_browser_recovers_status_and_pins_first_turn() {
+    let env = Env::new();
+    fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(env.socket()).unwrap();
+    let mut terminal = signed_in(&env);
+    terminal.probe(b"").await;
+
+    let mut peer = fixture_client(&listener).await;
+    let create = expect_cli_request(&mut peer, "session.create").await;
+    let error = rpc::RpcError::new(-32602, "Sign in first")
+        .with_data(json!({"kind":"credential_required"}));
+    peer.get_mut()
+        .write_all(format!("{}\n", rpc::response(create["id"].clone(), Err(error))).as_bytes())
+        .await
+        .unwrap();
+    drop(peer);
+    show(&mut terminal, "Welcome to Paper").await;
+    terminal.send(b"/login\r\r").await;
+
+    let mut peer = fixture_client(&listener).await;
+    let status = expect_cli_request(&mut peer, "auth.status").await;
+    reply_to_cli(
+        &mut peer,
+        &status,
+        json!({"chatgpt":{
+            "pending":true,"flow_id":"test-flow","authorization_url":"http://127.0.0.1/fixture"
+        }}),
+    )
+    .await;
+    drop(peer);
+
+    // Connection loss after the browser callback and before status acknowledgement.
+    let mut peer = fixture_client(&listener).await;
+    expect_cli_request(&mut peer, "auth.status").await;
+    drop(peer);
+    let mut peer = fixture_client(&listener).await;
+    let status = expect_cli_request(&mut peer, "auth.status").await;
+    reply_to_cli(
+        &mut peer,
+        &status,
+        json!({"chatgpt":{
+            "pending":false,"flow_id":"test-flow","account":"fixture-account"
+        }}),
+    )
+    .await;
+    drop(peer);
+
+    let mut peer = fixture_client(&listener).await;
+    let catalog = expect_cli_request(&mut peer, "model.list").await;
+    let route = json!({"provider":"openai","auth":"chatgpt_plan","account":"fixture-account"});
+    assert_eq!(catalog["params"]["route"], route);
+    let mut model = route.clone();
+    model["model"] = json!("openai/fixture-gpt");
+    reply_to_cli(&mut peer, &catalog, json!({"models":[model],"errors":[]})).await;
+    drop(peer);
+    show(&mut terminal, "Choose the first session model").await;
+    assert!(terminal.screen.text("chrome", "ChatGPT plan"));
+    terminal.send(b"\r").await;
+
+    let mut peer = fixture_client(&listener).await;
+    let created = expect_cli_request(&mut peer, "session.create").await;
+    assert_eq!(created["params"]["cwd"], json!(env.cwd));
+    assert_eq!(created["params"]["name"], "first-sheet");
+    for key in ["provider", "auth", "account", "model"] {
+        assert_eq!(created["params"][key], model[key]);
+    }
+    reply_to_cli(&mut peer, &created, json!({"session_id":"ses_fixture"})).await;
+    let attached = expect_cli_request(&mut peer, "session.attach").await;
+    reply_to_cli(
+        &mut peer,
+        &attached,
+        json!({
+            "session_id":"ses_fixture","watermark":1,"status":"idle","events":[{
+                "v":1,"seq":1,"at":"2026-11-28T12:00:00Z","session_id":"ses_fixture",
+                "type":"session.created","data":{"cwd":env.cwd,"model":model["model"],"route":route}
+            }]
+        }),
+    )
+    .await;
+    show(&mut terminal, "Session ready").await;
+    terminal.send(b"first plan prompt\r").await;
+    let prompt = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(prompt["params"]["session_id"], "ses_fixture");
+    assert_eq!(prompt["params"]["text"], "first plan prompt");
+    reply_to_cli(&mut peer, &prompt, json!({"turn_id":"turn_fixture"})).await;
+    assert!(timeout(Duration::from_millis(100), peer.fill_buf())
+        .await
+        .is_err());
+    quit(terminal).await;
+}

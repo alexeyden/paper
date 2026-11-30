@@ -100,9 +100,18 @@ pub async fn open(
     resume: bool,
     selection: &Selection,
 ) -> Result<(Client, Opened)> {
-    let mut client = timeout(Duration::from_secs(5), Client::handshake())
+    let client = timeout(Duration::from_secs(5), Client::handshake())
         .await
         .context("Timed out connecting to paperd")??;
+    admit(client, name, resume, selection).await
+}
+
+pub async fn admit(
+    mut client: Client,
+    name: Option<&str>,
+    resume: bool,
+    selection: &Selection,
+) -> Result<(Client, Opened)> {
     let id = match name {
         Some(name) if resume => client.resume(name, selection).await?.id,
         Some(name) => client.resolve(name).await?.id,

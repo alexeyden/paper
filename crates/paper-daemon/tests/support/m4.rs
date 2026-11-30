@@ -782,6 +782,11 @@ async fn corrupt_inbox_does_not_block_reciprocal_sends_or_healthy_schedule() {
 #[tokio::test]
 async fn queued_child_completion_survives_two_restarts_behind_a_question() {
     let env = Env::new();
+    let prior = std::env::var_os("PAPER_TEST_PRIOR_DAEMON").map(PathBuf::from);
+    let legacy = journal_path(&env, &json!("ses_a"));
+    let legacy_journal = include_bytes!("../../../paper-session/tests/fixtures/m0.jsonl");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, legacy_journal).unwrap();
     let (finish, gate) = tokio::sync::oneshot::channel();
     let (url, requests) = mock(vec![
         Response::Stream(multi(&[("ask", "ask_user", ask(None))])),
@@ -793,9 +798,51 @@ async fn queued_child_completion_survives_two_restarts_behind_a_question() {
         final_text("Received once."),
     ])
     .await;
-    let daemon = env.daemon(&url).await;
-    let parent = create(&env).await;
+    let daemon = env
+        .daemon_from(&url, prior.as_deref().unwrap_or(daemon_binary()))
+        .await;
     let mut c = RpcClient::connect(&env.socket()).await;
+    let parent = c
+        .call(
+            "session.create",
+            json!({
+                "cwd":env.cwd,"name":"pinned-parent","provider":"deepseek",
+                "model":"deepseek/deepseek-flash","auth":"api_key"
+            }),
+        )
+        .await["result"]["session_id"]
+        .clone();
+    assert!(parent.is_string());
+    let fork = c
+        .call("session.fork", json!({"source_id":parent,"through_seq":1}))
+        .await;
+    let fork = fork["result"]["session_id"].clone();
+    assert!(fork.is_string());
+    assert!(c
+        .call("session.attach", json!({"session_id":parent}))
+        .await
+        .get("result")
+        .is_some());
+    assert_eq!(
+        c.call(
+            "session.preference",
+            json!({
+                "session_id":parent,"block_id":"1","collapsed":true
+            })
+        )
+        .await["result"]["saved"],
+        true
+    );
+    let schedule = c
+        .call(
+            "schedule.create",
+            json!({
+                "session_id":parent,"kind":"once","at":chrono::Utc::now()+chrono::Duration::days(1),
+                "prompt":"Scheduled before upgrade"
+            }),
+        )
+        .await;
+    assert!(schedule["result"]["id"].is_string(), "{schedule}");
     c.call(
         "session.prompt",
         json!({"session_id":parent,"text":"Pause for my answer."}),
@@ -828,7 +875,12 @@ async fn queued_child_completion_survives_two_restarts_behind_a_question() {
         let pending:bool=db(&env).query_row("SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE id GLOB 'input_msg_result_*' AND state='queued')",[],|r|r.get(0)).unwrap();
         if pending{break}sleep(Duration::from_millis(10)).await;
     }}).await.unwrap();
-    kill(daemon).await;
+    let prefix = fs::read(journal_path(&env, &parent)).unwrap();
+    if prior.is_some() {
+        stop(daemon).await;
+    } else {
+        kill(daemon).await;
+    }
     let daemon = env.daemon(&url).await;
     assert!(!records(&env, &parent)
         .iter()
@@ -836,6 +888,30 @@ async fn queued_child_completion_survives_two_restarts_behind_a_question() {
     stop(daemon).await;
     let daemon = env.daemon(&url).await;
     let mut c = RpcClient::connect(&env.socket()).await;
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_journal);
+    assert_eq!(
+        db(&env)
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    let attached = c
+        .call("session.attach", json!({"session_id":parent,"format":1}))
+        .await;
+    assert_eq!(attached["result"]["preferences"]["1"], true);
+    let listing = c.call("schedule.list", json!({"session_id":parent})).await;
+    assert!(
+        listing.to_string().contains("Scheduled before upgrade"),
+        "{listing}"
+    );
+    let info = c
+        .call("session.resolve", json!({"session_id":parent}))
+        .await;
+    assert_eq!(info["result"]["route"]["auth"], "api_key");
+    assert_eq!(
+        c.call("session.resolve", json!({"session_id":fork})).await["result"]["id"],
+        fork
+    );
     c.call(
         "session.answer",
         json!({"session_id":parent,"question_id":q.id,"answers":["unit"]}),
@@ -846,6 +922,13 @@ async fn queued_child_completion_survives_two_restarts_behind_a_question() {
     })
     .await;
     let history = records(&env, &parent);
+    assert!(fs::read(journal_path(&env, &parent))
+        .unwrap()
+        .starts_with(&prefix));
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("note.txt")).unwrap(),
+        "draft\n"
+    );
     let completions: Vec<_> = history
         .iter()
         .filter_map(|r| match &r.event {

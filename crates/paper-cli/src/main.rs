@@ -5,6 +5,7 @@ mod images;
 mod input;
 mod interactive;
 mod live;
+mod login;
 mod terminal;
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
@@ -51,7 +52,7 @@ struct Selection {
     name: Option<String>,
 }
 
-#[derive(Clone, Copy, ValueEnum, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AuthMode {
     ApiKey,
@@ -72,6 +73,10 @@ enum TaskClass {
 enum Operation {
     Ls,
     Doctor,
+    Config {
+        #[command(subcommand)]
+        operation: Config,
+    },
     Auth {
         #[command(subcommand)]
         operation: Auth,
@@ -104,6 +109,12 @@ enum Operation {
         #[command(subcommand)]
         operation: Daemon,
     },
+}
+
+#[derive(Subcommand)]
+enum Config {
+    Get { key: String },
+    Set { key: String, value: String },
 }
 
 #[derive(Subcommand)]

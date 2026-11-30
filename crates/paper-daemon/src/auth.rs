@@ -108,15 +108,23 @@ impl Tokens {
 #[derive(Default)]
 struct State {
     store: Store,
-    pending: Option<CancellationToken>,
+    flow: Option<LoginFlow>,
     activity: BTreeMap<String, CancellationToken>,
-    login_error: Option<String>,
+}
+
+struct LoginFlow {
+    id: String,
+    owner: Option<String>,
+    url: String,
+    pending: Option<CancellationToken>,
+    result: Option<Result<String, String>>,
 }
 
 pub(crate) struct Auth {
     file: PathBuf,
     issuer: String,
     clock: crate::schedule::Clock,
+    login_deadline: Duration,
     http: Client,
     state: Mutex<State>,
     update: AsyncMutex<()>,
@@ -156,6 +164,7 @@ impl Auth {
             file,
             issuer: ISSUER.into(),
             clock: Arc::new(chrono::Utc::now),
+            login_deadline: LOGIN_DEADLINE,
             http: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
@@ -260,11 +269,21 @@ impl Auth {
         let accounts: Vec<_> = state.store.accounts.iter().map(|(id, account)|
             json!({"id":id,"email":account.email,"signed_in":account.credentials.is_some()})
         ).collect();
-        json!({"accounts":accounts,"active_account":state.store.active,"pending":state.pending.is_some(),
-            "error":state.login_error})
+        let flow = state.flow.as_ref();
+        let pending = flow.is_some_and(|flow| flow.pending.is_some());
+        let result = flow.and_then(|flow| flow.result.as_ref());
+        json!({"accounts":accounts,"active_account":state.store.active,"pending":pending,
+            "flow_id":flow.map(|flow| &flow.id),
+            "authorization_url":flow.filter(|_| pending).map(|flow| &flow.url),
+            "account":result.and_then(|result| result.as_ref().ok()),
+            "error":result.and_then(|result| result.as_ref().err())})
     }
 
-    pub(crate) async fn begin(self: &Arc<Self>, account: Option<&str>) -> Result<Value> {
+    pub(crate) async fn begin(
+        self: &Arc<Self>,
+        account: Option<&str>,
+        owner: Option<String>,
+    ) -> Result<Value> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let redirect = format!(
             "http://127.0.0.1:{}{CALLBACK}",
@@ -277,10 +296,14 @@ impl Auth {
             URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
         let mut authorize = Url::parse(&format!("{}/api/accounts/authorize", self.issuer))?;
         let cancel = CancellationToken::new();
+        let id = uuid::Uuid::new_v4().to_string();
         let existing = {
             let mut state = self.state.lock().expect("auth");
             ensure!(
-                state.pending.is_none(),
+                state
+                    .flow
+                    .as_ref()
+                    .is_none_or(|flow| flow.pending.is_none()),
                 "A ChatGPT sign-in is already pending"
             );
             let existing = account
@@ -326,8 +349,13 @@ impl Auth {
                     .query_pairs_mut()
                     .append_pair("agent_name_hint", "Paper");
             }
-            state.pending = Some(cancel.clone());
-            state.login_error = None;
+            state.flow = Some(LoginFlow {
+                id: id.clone(),
+                owner,
+                url: authorize.to_string(),
+                pending: Some(cancel.clone()),
+                result: None,
+            });
             existing
         };
 
@@ -336,7 +364,7 @@ impl Auth {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("ChatGPT sign-in cancelled")),
-                result = timeout(LOGIN_DEADLINE, async {
+                result = timeout(this.login_deadline, async {
                     let (code, client) = callback(listener, &redirect, &csrf, existing.as_ref().map(|(_, id, _)| id.as_str())).await?;
                     this.redactor.register([code.clone()]);
                     let _update = this.update.lock().await;
@@ -356,23 +384,31 @@ impl Auth {
                     let mut next = state.store.clone();
                     next.accounts.insert(id.clone(), Account { subject, client_id:client, email,
                         credentials: Some(credentials) });
-                    next.active = Some(id);
+                    next.active = Some(id.clone());
                     this.save(&next)?;
                     state.store = next;
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(id)
                 }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("ChatGPT sign-in expired"))),
             };
             let mut state = this.state.lock().expect("auth");
-            state.pending = None;
-            state.login_error = result.err().map(|error| error.to_string());
+            let flow = state.flow.as_mut().expect("pending login flow");
+            flow.pending = None;
+            flow.result = Some(result.map_err(|error| error.to_string()));
         });
-        Ok(json!({"authorization_url":authorize.as_str()}))
+        Ok(json!({"authorization_url":authorize.as_str(),"flow_id":id}))
     }
 
-    pub(crate) fn cancel(&self) {
-        if let Some(pending) = &self.state.lock().expect("auth").pending {
+    pub(crate) fn cancel(&self, owner: Option<&str>) -> bool {
+        let state = self.state.lock().expect("auth");
+        let pending = state
+            .flow
+            .as_ref()
+            .filter(|flow| flow.owner.as_deref() == owner)
+            .and_then(|flow| flow.pending.as_ref());
+        if let Some(pending) = pending {
             pending.cancel();
         }
+        pending.is_some()
     }
 
     async fn tokens(&self, form: &[(&str, &str)]) -> Result<Tokens> {
@@ -491,7 +527,7 @@ impl Auth {
     }
 
     pub(crate) async fn logout(&self, id: Option<&str>) -> Result<Value> {
-        self.cancel();
+        self.cancel(None);
         let _update = self.update.lock().await;
         let (client, token) = {
             let mut state = self.state.lock().expect("auth");

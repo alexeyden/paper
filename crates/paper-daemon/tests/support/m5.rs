@@ -31,7 +31,7 @@ async fn daemon(env: &Env, deepseek: &str, openai: &str, default: &str) -> Child
         "[defaults]\nprovider = {default:?}\nmodel = {default:?}\n\n[providers.deepseek]\nbase_url = {deepseek:?}\napi_key_env = 'M0_FIXTURE_KEY'\n\n[providers.openai]\nbase_url = {openai:?}\napi_key_env = 'M5_FIXTURE_KEY'\n",
     )).unwrap();
     let daemon = env
-        .command(DAEMON)
+        .command(daemon_binary())
         .env("M5_FIXTURE_KEY", TEST_KEY)
         .spawn()
         .unwrap();
@@ -253,7 +253,7 @@ async fn configured_child_route_pins_grants_and_reports_to_openai_parent() {
         "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'deepseek/deepseek-fixture'\n\n[providers.deepseek]\nbase_url = {deepseek:?}\napi_key_env = 'M0_FIXTURE_KEY'\n\n[providers.openai]\nbase_url = {openai:?}\napi_key_env = 'M5_FIXTURE_KEY'\n",
     )).unwrap();
     let process = env
-        .command(DAEMON)
+        .command(daemon_binary())
         .env("M5_FIXTURE_KEY", TEST_KEY)
         .spawn()
         .unwrap();
@@ -312,7 +312,7 @@ async fn a_saved_openai_key_takes_effect_in_a_running_daemon_and_is_redacted() {
         "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[providers.openai]\nbase_url = {openai:?}\napi_key_env = 'M5_FIXTURE_KEY'\n",
     )).unwrap();
     let process = env
-        .command(DAEMON)
+        .command(daemon_binary())
         .env_remove("M0_FIXTURE_KEY")
         .spawn()
         .unwrap();
@@ -400,7 +400,7 @@ async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children(
     // Child dispatch may begin immediately. Sink its HTTPS CONNECT on loopback.
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let daemon = env
-        .command(DAEMON)
+        .command(daemon_binary())
         .env(
             "HTTPS_PROXY",
             format!("http://{}", proxy.local_addr().unwrap()),

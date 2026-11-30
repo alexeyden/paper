@@ -717,7 +717,7 @@ async fn cli_starts_one_daemon_and_stops_the_socket_owner() {
     // The same state directory cannot be written through a second socket.
     let other_runtime = env._root.path().join("other-run");
     let rejected = output(
-        env.command(DAEMON)
+        env.command(daemon_binary())
             .env("XDG_RUNTIME_DIR", other_runtime)
             .spawn()
             .unwrap(),

@@ -2,26 +2,44 @@
 
 **Veter is the wind. Paper is the sheet.**
 
-Paper is an open-source, local-first AI agent harness for [Veter](../veter). It is a Claude-like CLI that renders its conversation as a paper-like sheet through VGE, backed by a long-lived session daemon. It supports GPT and DeepSeek models, background sessions, durable scheduling, and first-class inter-session messaging with subagents.
+Paper is an open-source, local-first AI agent harness for [Veter](https://github.com/alexeyden/veter). It is a Claude-like CLI that renders its conversation as a paper-like sheet through VGE, backed by a long-lived session daemon. It supports GPT and DeepSeek models, background sessions, durable scheduling, and first-class inter-session messaging with subagents.
 
 **Status:** Linux sessions in Veter and headless turns support detach, restart, resume, and fork. See the [specification](docs/spec.md) and [long-term implementation plan](docs/implementation-plan.md).
 
 ## Run Paper on Linux
 
-Build with `cargo build --locked --workspace`. Set `DEEPSEEK_API_KEY` in the daemon's environment and start the installed sibling daemon with `target/debug/paper daemon start`. You can also run `target/debug/paperd` in the foreground. In Veter, open the directory you want Paper to work in and launch the built CLI.
+Install a stable Rust toolchain with Cargo, GNU Make, and a C compiler and
+linker (on Debian or Ubuntu, install `build-essential` and `ca-certificates`).
+Paper builds SQLite from source and uses rustls for TLS.
 
 ```sh
-/path/to/paper/target/debug/paper
+git clone https://github.com/alexeyden/paper.git
+cd paper
+make install
+export PATH="$HOME/.local/bin:$PATH"
+paper daemon start
+paper
 ```
+
+Run the last command in Veter, from the directory you want Paper to work in.
+Type `/help` to read the [built-in manual](docs/help.md) and `/login` to choose
+ChatGPT plan sign-in or enter an API key. Pick a model and review the billing
+mode before submitting your first prompt.
+
+`make install PREFIX="$HOME/my tools"` installs both executables in
+`$HOME/my tools/bin`. You can override `BINDIR`, stage under `DESTDIR`, or
+choose a build directory with `CARGO_TARGET_DIR`. Reinstalling replaces the
+executable files. A running daemon keeps serving from its existing executable
+until you explicitly run `paper daemon stop` and `paper daemon start`.
 
 Enter submits a prompt and Ctrl+J inserts a newline. Tab switches between the composer and transcript, or completes an `@file` path in the composer. In the transcript, use the wheel, Page Up and Page Down to scroll, arrow keys to select a block, Enter to expand a disclosure, and `c` or `C` to copy a block or its first code block. Esc cancels the active turn and keeps its partial reply. `/new` opens a new session. `/resume` lists stored sessions, and `/resume ID-or-name` opens a specific one. `/quit` or two presses of Ctrl+C close the sheet.
 
 Set `theme = "dark"` or `content_width = 80` under `[ui]` in `${XDG_CONFIG_HOME:-$HOME/.config}/paper/config.toml`. The [M1 validation notes](docs/m1-validation.md) cover the tested Veter revision and keyboard behavior.
 
-For a headless turn, pass `-p`.
+For a headless turn, pass `-p`. Bare `paper` exits with status 1 when stdin or stdout is redirected, including with piped input.
 
 ```sh
-/path/to/paper/target/debug/paper -p 'Read note.txt, replace draft with ready, verify it with a shell command, then report the result.'
+paper -p 'Read note.txt, replace draft with ready, verify it with a shell command, then report the result.'
 ```
 
 Assistant text streams to stdout. Ctrl-C cancels the active turn. Closing the client without cancellation lets the daemon finish the turn. Transcripts are written to `${XDG_STATE_HOME:-$HOME/.local/state}/paper/sessions/<id>/events.jsonl`.
@@ -44,6 +62,50 @@ Set a name with `--name` at creation. `paper logs` emits sequenced JSONL records
 Set `context_window` and `compaction_threshold` under `[defaults]` to adjust when Paper summarizes older exchanges. Use `[defaults.model_context_windows]` for per-model window overrides. Summaries live in `memory.md` alongside the original journal.
 
 Run `cargo test --locked --workspace` for the credential-free suite. The credential-free suite drives both CLI modes against a loopback DeepSeek-compatible fixture. See the [M2 validation notes](docs/m2-validation.md) for crash, replay, and Veter coverage.
+
+## Configuration and upgrades
+
+`paper doctor` reports the sibling binary, resolved paths, configuration,
+daemon protocol and provider availability. It checks VGE when its input and
+output are terminals. Use `paper config get KEY` and
+`paper config set KEY VALUE` with a running daemon.
+
+| Setting | Accepted value | Takes effect |
+| --- | --- | --- |
+| `ui.theme` | `light` or `dark` | Next sheet |
+| `ui.content_width` | Positive integer up to 65535 | Next sheet |
+| `defaults.model` | Canonical `provider/model` ID, also sets the provider | Daemon restart |
+| `defaults.max_steps`, `defaults.context_window` | Positive integers | Daemon restart |
+| `defaults.compaction_threshold` | Number between 0 and 1, exclusive | Daemon restart |
+| `providers.openai.auth` | `api_key` or `chatgpt_plan` | Daemon restart |
+
+New defaults apply when creating sessions. Existing sessions keep their saved
+billing and model selection. Use `/model` to change those settings and
+`/login` or `paper auth login` for credentials.
+
+Before upgrading, stop the old daemon and back up the entire Paper state
+and configuration directories together. The state directory contains
+journals, session views, and the database for pending work. The config
+directory can contain credentials. Keep the backup private.
+
+```sh
+paper daemon stop
+umask 077
+backup=$(mktemp -d)
+cp -a "${XDG_STATE_HOME:-$HOME/.local/state}/paper" "$backup/state"
+cp -a "${XDG_CONFIG_HOME:-$HOME/.config}/paper" "$backup/config"
+printf '%s\n' "$backup"
+make install
+paper daemon start
+paper doctor
+paper ls
+```
+
+Copy each directory if it exists. To recover the pre-upgrade state, stop the
+daemon, move the current directories aside, restore both backups to their
+original locations, and use the prior installed pair. Keep the moved
+directories for any work accepted after the backup. If an interrupted turn
+reports a tool outcome as unknown, verify its side effects before retrying.
 
 ## Background work
 
@@ -77,4 +139,4 @@ See the [M3 validation notes](docs/m3-validation.md) for clock behavior, recover
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for dependency notices.

@@ -1,0 +1,21 @@
+Paper
+Copyright 2026 the Paper contributors
+
+Paper is distributed under the Apache License, Version 2.0. See LICENSE.
+
+This source distribution builds dependencies from their original Cargo
+packages. Cargo.lock records the versions and checksums. The source packages
+carry their respective license texts and notices.
+
+The Linux build includes SQLite through libsqlite3-sys. The SQLite
+amalgamation is dedicated to the public domain.
+https://www.sqlite.org/copyright.html
+
+Rustls and ring provide the TLS and cryptography implementation. The ring
+source package includes its own license and notices for code from BoringSSL
+and OpenSSL. Unicode data used by the ICU4X packages carries the Unicode
+License v3. Consult those packages at the versions in Cargo.lock.
+
+Paper's VGE support follows the Veter protocol specification. The pinned
+host replay builds the Veter host separately for testing. Veter is distributed
+from https://github.com/alexeyden/veter.

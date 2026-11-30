@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use paper_ui::wire::{self, Caps, Packet};
 use std::{
     fs::{File, OpenOptions},
@@ -119,6 +120,11 @@ impl Terminal {
     pub fn send(&mut self, packet: Packet) -> io::Result<()> {
         packet.write(&mut self.output)?;
         self.output.flush()
+    }
+
+    pub fn copy(&mut self, value: &str) -> io::Result<()> {
+        let message = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(value));
+        self.write(message.as_bytes())
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {

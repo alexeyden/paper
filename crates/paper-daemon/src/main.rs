@@ -85,7 +85,8 @@ async fn run() -> Result<()> {
     .with_credentials(
         paths.config.with_file_name("credentials.json"),
         config.providers,
-    )?;
+    )?
+    .with_config_path(paths.config);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let stop = CancellationToken::new();

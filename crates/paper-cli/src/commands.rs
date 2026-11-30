@@ -1,11 +1,23 @@
 use crate::{
     client::{rpc_failure, write_json, Client},
-    interactive, Auth, AuthMode, Daemon, Operation, Selection,
+    interactive,
+    terminal::Terminal,
+    Auth, AuthMode, Config, Daemon, Operation, Selection,
 };
 use anyhow::{bail, ensure, Context, Result};
-use paper_core::{config::Paths, event::Record, session::SessionMeta};
+use paper_core::{
+    config::{Config as PaperConfig, Paths},
+    event::Record,
+    session::SessionMeta,
+};
 use serde_json::{json, Value};
-use std::{process::Stdio, time::Duration};
+use std::{
+    io::{self, IsTerminal},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     signal::unix::{signal, SignalKind},
     time::{sleep, timeout},
@@ -15,15 +27,25 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
     match operation {
         Operation::Attach { session } => return interactive::run(Some(session), selection).await,
         Operation::Daemon { operation } => return daemon(operation).await,
+        Operation::Doctor => return doctor().await,
         _ => {}
     }
     let mut client = Client::handshake().await?;
     match operation {
         Operation::Auth { operation } => auth(&mut client, operation).await?,
-        Operation::Doctor => println!(
-            "{}",
-            serde_json::to_string_pretty(&client.call("daemon.status", json!({})).await?)?
-        ),
+        Operation::Config { operation } => {
+            let (method, params) = match operation {
+                Config::Get { key } => ("config.get", json!({"key":key})),
+                Config::Set { key, value } => {
+                    let value = serde_json::from_str(&value).unwrap_or(Value::String(value));
+                    ("config.set", json!({"key":key,"value":value}))
+                }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&client.call(method, params).await?)?
+            );
+        }
         Operation::Ls => {
             let value = client.call("session.list", json!({})).await?;
             for meta in session_list(&value)? {
@@ -80,9 +102,65 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
                 fork["session_id"].as_str().context("Missing fork ID")?
             );
         }
-        Operation::Attach { .. } | Operation::Daemon { .. } => unreachable!(),
+        Operation::Attach { .. } | Operation::Daemon { .. } | Operation::Doctor => unreachable!(),
     }
     Ok(0)
+}
+
+async fn doctor() -> Result<u8> {
+    let sibling = sibling_daemon()?;
+    let executable = sibling
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    let paths = Paths::resolve()?;
+    let config = PaperConfig::load(&paths.config);
+    let mut daemon = daemon_status().await;
+    if let Ok(status) = &mut daemon {
+        status["chatgpt"] = json!({
+            "configured": status["chatgpt"]["accounts"].as_array().into_iter().flatten()
+                .any(|account| account["signed_in"] == true),
+            "pending": status["chatgpt"]["pending"] == true,
+        });
+    }
+    let vge = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        match Terminal::open(format!("paper.doctor.{}.", std::process::id())) {
+            Ok(mut terminal) => match terminal.probe(&mut Vec::new()).await {
+                Ok(caps) => json!({"available":true,"cell":caps.cell,"commands":caps.commands}),
+                Err(error) => json!({"available":false,"message":error.to_string()}),
+            },
+            Err(error) => json!({"available":false,"message":error.to_string()}),
+        }
+    } else {
+        json!({"available":null,"message":"VGE requires terminal input and output"})
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "paper_version": env!("CARGO_PKG_VERSION"),
+            "sibling": {"path":sibling,"executable":executable},
+            "config": {"path":paths.config,"valid":config.is_ok(),"exists":paths.config.exists(),
+                "error": config.as_ref().err().map(ToString::to_string)},
+            "socket": paths.socket,
+            "state_path": paths.state,
+            "daemon": {"reachable":daemon.is_ok(),"status":daemon.as_ref().ok(),
+                "error":daemon.as_ref().err().map(ToString::to_string)},
+            "vge": vge,
+        }))?
+    );
+    Ok(u8::from(!executable || config.is_err() || daemon.is_err()))
+}
+
+fn sibling_daemon() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("paperd"))
+}
+
+pub(crate) fn login_params(
+    provider: &str,
+    mode: AuthMode,
+    account: Option<&str>,
+    key: Option<String>,
+) -> Value {
+    json!({"provider":provider,"mode":mode,"account":account,"key":key})
 }
 
 async fn auth(client: &mut Client, operation: Auth) -> Result<()> {
@@ -113,7 +191,7 @@ async fn auth(client: &mut Client, operation: Auth) -> Result<()> {
             };
             (
                 "auth.login",
-                json!({"provider":provider,"mode":chosen,"account":account,"key":key}),
+                login_params(&provider, chosen, account.as_deref(), key),
             )
         }
         Auth::Logout {
@@ -280,7 +358,7 @@ async fn daemon(operation: Daemon) -> Result<u8> {
                 .create(true)
                 .mode(0o600)
                 .open(&log_path)?;
-            let daemon = std::env::current_exe()?.with_file_name("paperd");
+            let daemon = sibling_daemon()?;
             let mut process = tokio::process::Command::new(daemon)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

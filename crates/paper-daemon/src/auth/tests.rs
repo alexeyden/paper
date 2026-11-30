@@ -188,7 +188,7 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
     };
     let auth = Arc::new(auth);
 
-    let begin = auth.begin(None).await.unwrap();
+    let begin = auth.begin(None, None).await.unwrap();
     let authorize = Url::parse(begin["authorization_url"].as_str().unwrap()).unwrap();
     let fields: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
     assert_eq!(fields["client_id"], REGISTER);
@@ -260,6 +260,8 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
     let status = settled(&auth).await;
     assert_eq!(status["error"], Value::Null, "{status}");
     let id = auth.active().unwrap();
+    assert_eq!(status["flow_id"], begin["flow_id"]);
+    assert_eq!(status["account"], id);
     assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
     assert!(!status.to_string().contains("fixture-access"));
     assert_eq!(redactor.text("fixture-refresh-1"), "[REDACTED]");
@@ -294,6 +296,24 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
 }
 
 #[tokio::test]
+async fn expiration_is_visible_to_a_status_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut auth = Auth::load(
+        directory.path().join("credentials.json"),
+        Arc::new(Redactor::default()),
+    )
+    .unwrap();
+    auth.login_deadline = Duration::from_millis(20);
+    let auth = Arc::new(auth);
+    let flow = auth.begin(None, Some("owner".into())).await.unwrap();
+    assert!(!auth.cancel(Some("other")));
+    assert!(!auth.cancel(None));
+    let status = settled(&auth).await;
+    assert_eq!(status["flow_id"], flow["flow_id"]);
+    assert_eq!(status["error"], "ChatGPT sign-in expired");
+}
+
+#[tokio::test]
 async fn denial_and_cancellation_close_the_callback() {
     let directory = tempfile::tempdir().unwrap();
     let auth = Arc::new(
@@ -304,7 +324,7 @@ async fn denial_and_cancellation_close_the_callback() {
         .unwrap(),
     );
     for denied in [true, false] {
-        let begin = auth.begin(None).await.unwrap();
+        let begin = auth.begin(None, None).await.unwrap();
         let authorize = Url::parse(begin["authorization_url"].as_str().unwrap()).unwrap();
         let fields: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
         if denied {
@@ -315,7 +335,7 @@ async fn denial_and_cancellation_close_the_callback() {
             )
             .await;
         } else {
-            auth.cancel();
+            auth.cancel(None);
         }
         let status = settled(&auth).await;
         assert_eq!(

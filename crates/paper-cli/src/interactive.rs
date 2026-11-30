@@ -1,15 +1,15 @@
 use crate::{
-    client::rpc_failure,
+    client::{rpc_failure, Client, ConnectionError, RemoteError},
     commands,
     composer::Composer,
     images::{Images, VIEW_LIMIT},
     input::{Input, Key},
     live::{self, Command, Live, Message},
+    login::{self, Login},
     terminal::Terminal,
     Selection,
 };
 use anyhow::Result;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use paper_blocks::Transcript;
 use paper_core::{
     config::{Paths, Theme as ThemeSetting, UiConfig},
@@ -20,6 +20,7 @@ use paper_core::{
 use paper_ui::{
     layout::{self, Action, Geometry},
     paint::{self, Page, Target},
+    sheet::{Block, BlockId, Content},
     theme::Theme,
     viewport::Viewport,
     wire::{Caps, Draw, Packet},
@@ -32,6 +33,7 @@ use std::{
 };
 use tokio::{
     signal::unix::{signal, SignalKind},
+    task::JoinHandle,
     time::{interval, sleep_until, Instant, MissedTickBehavior},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -57,21 +59,28 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
         _ = quit.recv() => return Ok(131),
     };
     let config = UiConfig::load(&Paths::resolve()?.config)?;
-    let (client, opened) = tokio::select! {
-        result = live::open(name.as_deref(), false, &selection) => result?,
+    let opened = tokio::select! {
+        result = live::open(name.as_deref(), false, &selection) => result,
         _ = terminate.recv() => return Ok(143),
         _ = hangup.recv() => return Ok(129),
         _ = interrupt.recv() => return Ok(130),
         _ = quit.recv() => return Ok(131),
     };
-    let mut live = Live::new(
-        client,
-        opened.transcript.session.clone(),
-        opened.transcript.sequence,
-        opened.cursor_token,
-    );
-    let mut app = App::new(opened.transcript, config, caps);
-    app.preferences(&opened.preferences);
+    let (mut app, mut live) = match opened {
+        Ok((client, opened)) => {
+            let (app, live) = attach(config, caps, client, opened);
+            (app, Some(live))
+        }
+        Err(error) if name.is_none() && setup_error(&error) => {
+            let mut app = App::new(Transcript::new(SessionId::fresh()), config, caps);
+            app.setup = Some(selection);
+            app.connected = false;
+            app.notice = Some(setup_notice(&error));
+            (app, None)
+        }
+        Err(error) => return Err(error),
+    };
+    let mut admission: Option<JoinHandle<Result<(Client, live::Opened)>>> = None;
     let mut keys = Input::default();
     let mut escape = None;
     let mut frame_due = Some(Instant::now());
@@ -83,7 +92,12 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
 
     loop {
         if !bytes.is_empty() {
-            if app.keys(keys.feed(&bytes, false), &live, &mut terminal)? {
+            if app.keys(
+                keys.feed(&bytes, false),
+                live.as_ref(),
+                &mut terminal,
+                &mut admission,
+            )? {
                 return Ok(0);
             }
             bytes.clear();
@@ -101,7 +115,7 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
             _ = terminate.recv() => return Ok(143),
             _ = hangup.recv() => return Ok(129),
             _ = quit.recv() => return Ok(131),
-            _ = interrupt.recv() => if app.keys([Key::Ctrl('c')], &live, &mut terminal)? { return Ok(0); },
+            _ = interrupt.recv() => if app.keys([Key::Ctrl('c')], live.as_ref(), &mut terminal, &mut admission)? { return Ok(0); },
             signalled = async {
                 tokio::select! {
                     _ = resize.recv() => true,
@@ -114,6 +128,9 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
                     reanchor = true;
                     app.dirty = true;
                 }
+                if let Some(login) = &mut app.login {
+                    login.poll();
+                }
             }
             result = terminal.read(&mut bytes) => { result?; }
             _ = deadline(app.turn.ack_deadline()) => {
@@ -125,25 +142,67 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
             _ = deadline(escape) => {
                 escape = None;
                 terminal.finish_escape(&mut bytes);
-                if app.keys(keys.feed(&bytes, true), &live, &mut terminal)? { return Ok(0); }
+                if app.keys(keys.feed(&bytes, true), live.as_ref(), &mut terminal, &mut admission)? { return Ok(0); }
                 bytes.clear();
             }
             _ = deadline(app.interrupt) => {
                 app.interrupt = None;
                 app.dirty = true;
             }
-            message = live.receive.recv(), if !app.stream_closed => {
+            message = async {
+                match &mut live {
+                    Some(live) => live.receive.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if !app.stream_closed => {
                 if let Some(message) = message {
-                    app.message(message, &live);
+                    let live = live.as_mut().expect("live message");
+                    app.message(message, live);
                     // Apply a burst completely before the next dirty frame.
                     for _ in 0..255 {
                         let Ok(message) = live.receive.try_recv() else { break };
-                        app.message(message, &live);
+                        app.message(message, live);
                     }
                 } else {
                     app.stream_closed = true;
                     app.disconnect("Daemon disconnected");
                 }
+            }
+            result = async {
+                match &mut app.login {
+                    Some(login) => login.completed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let login = app.login.as_mut().expect("login update");
+                if let Some(notice) = login.apply(result, app.setup.as_ref()) {
+                    app.login = None;
+                    app.notice = Some(notice);
+                }
+                app.dirty = true;
+            }
+            result = async {
+                match &mut admission {
+                    Some(job) => job.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                admission = None;
+                app.connecting = false;
+                match result? {
+                    Ok((client, opened)) => {
+                        live = Some(Live::new(client, opened.transcript.session.clone(),
+                            opened.transcript.sequence, opened.cursor_token));
+                        app.transcript = opened.transcript;
+                        app.preferences(&opened.preferences);
+                        app.setup = None;
+                        app.connected = true;
+                        app.composer.clear();
+                        app.notice = Some("Session ready. Enter a prompt to begin.".into());
+                    }
+                    Err(error) => app.notice = Some(setup_notice(&error)),
+                }
+                app.dirty = true;
             }
             _ = deadline(frame_due) => {
                 app.frame(&mut terminal, dimensions, reanchor)?;
@@ -153,6 +212,114 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
             }
             changed = app.images.complete() => app.dirty |= changed,
         }
+    }
+}
+
+fn attach(config: UiConfig, caps: Caps, client: Client, opened: live::Opened) -> (App, Live) {
+    let live = Live::new(
+        client,
+        opened.transcript.session.clone(),
+        opened.transcript.sequence,
+        opened.cursor_token,
+    );
+    let mut app = App::new(opened.transcript, config, caps);
+    app.preferences(&opened.preferences);
+    (app, live)
+}
+
+fn setup_error(error: &anyhow::Error) -> bool {
+    error.is::<ConnectionError>()
+        || error.downcast_ref::<RemoteError>().is_some_and(|error| {
+            error
+                .0
+                .data
+                .as_ref()
+                .is_some_and(|data| data["kind"] == "credential_required")
+                || error.0.message == "Specify a model for the selected provider"
+        })
+}
+
+fn setup_notice(error: &anyhow::Error) -> String {
+    if error.is::<ConnectionError>() {
+        format!("{error}. Run paper daemon start, then enter /retry or /login.")
+    } else {
+        error.to_string()
+    }
+}
+
+struct Manual {
+    blocks: [Block; 1],
+    viewport: Viewport,
+}
+
+impl Manual {
+    fn new() -> Self {
+        let blocks = [Block {
+            id: BlockId {
+                session: String::new(),
+                sequence: 0,
+            },
+            revision: 0,
+            content: Content::Markdown(include_str!("../../../docs/help.md").into()),
+        }];
+        let mut viewport = Viewport::default();
+        viewport.scroll_to(0.0, &blocks);
+        Self { blocks, viewport }
+    }
+
+    fn key(&mut self, key: Key) -> bool {
+        let amount = match key {
+            Key::Escape | Key::Ctrl('c') => return true,
+            Key::Up => -1.0,
+            Key::Down => 1.0,
+            Key::PageUp => -(self.viewport.page() - 1.0).max(1.0),
+            Key::PageDown => (self.viewport.page() - 1.0).max(1.0),
+            Key::Wheel(lines) => f64::from(lines),
+            Key::Home => -self.viewport.total(),
+            Key::End => self.viewport.total(),
+            _ => return false,
+        };
+        self.viewport
+            .scroll_to(self.viewport.scroll() + amount, &self.blocks);
+        false
+    }
+
+    fn draw(&mut self, mut page: Page, rows: u16, theme: Theme, limit: usize) -> Vec<Draw> {
+        page.height = f32::from(rows.saturating_sub(1));
+        let geometry = Geometry {
+            width: page.width,
+            cell: page.cell,
+        };
+        let visible = self.viewport.measure(
+            &self.blocks,
+            f64::from(page.height),
+            geometry,
+            theme,
+            [],
+            |_| None,
+        );
+        let mut draws = paint::sheet(
+            page,
+            theme,
+            &self.viewport,
+            visible,
+            None,
+            limit.saturating_sub(2),
+            |_| None,
+        )
+        .commands;
+        let bottom = f32::from(rows.saturating_sub(1));
+        draws.push(Draw::Rect {
+            bounds: [0.0, bottom, page.columns, 1.0],
+            color: theme.paper,
+        });
+        draws.push(paint::text(
+            [page.x, bottom],
+            layout::elide("↑/↓ Scroll · PgUp/PgDn · Esc Close", page.width),
+            theme.muted,
+            false,
+        ));
+        draws
     }
 }
 
@@ -225,6 +392,9 @@ struct App {
     composer: Composer,
     answer: Option<AnswerEditor>,
     info: Option<(String, Vec<String>, usize)>,
+    manual: Option<Manual>,
+    login: Option<Login>,
+    setup: Option<Selection>,
     viewport: Viewport,
     caps: Caps,
     theme: Theme,
@@ -258,6 +428,9 @@ impl App {
             composer: Composer::default(),
             answer: None,
             info: None,
+            manual: None,
+            login: None,
+            setup: None,
             viewport: Viewport::default(),
             caps,
             theme: match config.theme {
@@ -760,6 +933,9 @@ impl App {
 
     fn submit(&mut self, live: &Live) -> bool {
         let draft = self.composer.draft.trim().to_owned();
+        if self.local_command(&draft) {
+            return false;
+        }
         if self.connected && !self.connecting {
             if draft == "/model" {
                 if self.dispatch(
@@ -879,14 +1055,81 @@ impl App {
         false
     }
 
+    fn local_command(&mut self, command: &str) -> bool {
+        match command {
+            "/help" => self.manual = Some(Manual::new()),
+            "/login" => self.login = Some(Login::new()),
+            _ => return false,
+        }
+        self.composer.clear();
+        true
+    }
+
     fn keys(
         &mut self,
         keys: impl IntoIterator<Item = Key>,
-        live: &Live,
+        live: Option<&Live>,
         terminal: &mut Terminal,
+        admission: &mut Option<JoinHandle<Result<(Client, live::Opened)>>>,
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
+            if let Some(manual) = &mut self.manual {
+                if manual.key(key) {
+                    self.manual = None;
+                }
+                continue;
+            }
+            if let Some(login) = &mut self.login {
+                match login.key(key, terminal, self.setup.as_ref())? {
+                    login::Action::None => {}
+                    login::Action::Close => self.login = None,
+                    login::Action::Create(model) => {
+                        let mut selection = self.setup.clone().expect("initial selection");
+                        selection.provider = Some(model.route.provider.name().into());
+                        selection.model = Some(model.model);
+                        selection.auth = Some(match model.route.auth {
+                            paper_core::route::AuthMode::ApiKey => crate::AuthMode::ApiKey,
+                            paper_core::route::AuthMode::ChatgptPlan => {
+                                crate::AuthMode::ChatgptPlan
+                            }
+                        });
+                        selection.account = model.route.account;
+                        *admission = Some(tokio::spawn(async move {
+                            live::open(None, false, &selection).await
+                        }));
+                        self.connecting = true;
+                        self.login = None;
+                    }
+                }
+                continue;
+            }
+            let Some(live) = live else {
+                match key {
+                    Key::Ctrl('c') if self.interrupt.is_some() => return Ok(true),
+                    Key::Ctrl('c') => self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT),
+                    Key::Enter if !self.connecting => {
+                        let draft = self.composer.draft.trim().to_owned();
+                        if draft == "/quit" {
+                            return Ok(true);
+                        }
+                        if self.local_command(&draft) {
+                            continue;
+                        }
+                        if draft == "/retry" {
+                            let selection = self.setup.clone().expect("initial selection");
+                            *admission = Some(tokio::spawn(async move {
+                                live::open(None, false, &selection).await
+                            }));
+                            self.connecting = true;
+                            self.composer.clear();
+                        }
+                    }
+                    key if !self.connecting => self.composer.edit(key),
+                    _ => {}
+                }
+                continue;
+            };
             if let Some((models, index)) = &mut self.models {
                 match key {
                     Key::Escape | Key::Ctrl('c') => self.models = None,
@@ -1151,8 +1394,7 @@ impl App {
                 .map(String::as_str),
         };
         if let Some(value) = value {
-            let message = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(value));
-            terminal.write(message.as_bytes())?;
+            terminal.copy(value)?;
             if self.connected {
                 self.notice = Some("Copied to clipboard".into());
             }
@@ -1269,13 +1511,46 @@ impl App {
     }
 
     fn chrome_commands(
-        &self,
+        &mut self,
         page: Page,
         rows: u16,
         editor_height: usize,
         editor: &[String],
         caret: [usize; 2],
     ) -> Vec<Draw> {
+        if let Some(manual) = &mut self.manual {
+            return manual.draw(page, rows, self.theme, self.caps.commands);
+        }
+        if let Some(login) = &self.login {
+            let (title, lines, footer) = login.dialog(page.width, rows);
+            return paint_dialog(page, rows, self.theme, title, lines.iter(), footer);
+        }
+        if self.setup.is_some() {
+            let mut lines = layout::hard_wrap(
+                if self.connecting {
+                    "Opening your session…"
+                } else {
+                    self.notice
+                        .as_deref()
+                        .unwrap_or("Sign in to start a session.")
+                },
+                page.width,
+            );
+            lines.extend(
+                editor
+                    .iter()
+                    .take(editor_height)
+                    .map(|line| format!("› {line}")),
+            );
+            return paint_dialog(
+                page,
+                rows,
+                self.theme,
+                "Welcome to Paper",
+                lines.iter(),
+                "/login Sign in · /help Manual · /quit",
+            );
+        }
         if let Some((models, index)) = &self.models {
             let title = format!(
                 "Model · {} · {}",
@@ -1559,7 +1834,7 @@ impl App {
         } else if self.busy() {
             "Prompt · Esc Cancel · Tab Sheet · /quit"
         } else {
-            "Prompt · Ctrl+J Newline · Tab Sheet / @file · /model · /agents · /resume · /new · /quit"
+            "Prompt · Ctrl+J Newline · Tab Sheet / @file · /help · /login · /model · /agents · /resume · /new · /quit"
         };
         if f32::from(rows) - top >= 3.0 {
             commands.push(paint::text(

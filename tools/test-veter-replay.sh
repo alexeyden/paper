@@ -1,7 +1,12 @@
 #!/bin/sh
 set -eu
 
-revision=bb496b56f9f2b0d3c8c1129d873eaf518b6422e1
+pinned=bb496b56f9f2b0d3c8c1129d873eaf518b6422e1
+revision=${2:-"$pinned"}
+if [ "$revision" != "$pinned" ]; then
+    echo "The Paper replay harness expects Veter $pinned" >&2
+    exit 1
+fi
 paper=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 veter=$(CDPATH='' cd -- "${1:?Pass a checkout of Veter at $revision}" && pwd)
 if [ "$(git -C "$veter" rev-parse HEAD)" != "$revision" ] ||
@@ -39,7 +44,14 @@ PY
 target=${PAPER_TEST_TARGET_DIR:-"$paper/target"}
 mkdir -p "$target"
 target=$(CDPATH='' cd -- "$target" && pwd)
-cargo build --locked --manifest-path "$work/Cargo.toml" --target-dir "$target"
+profile=${PAPER_TEST_PROFILE:-debug}
+case "$profile" in
+    debug) set -- ;;
+    release) set -- --release ;;
+    *) echo "Unsupported test profile $profile" >&2; exit 1 ;;
+esac
+cargo build --locked "$@" --manifest-path "$work/Cargo.toml" --target-dir "$target"
 cd "$paper"
-PAPER_VETER_REPLAY="$target/debug/paper-veter-replay" \
-    cargo test --locked --target-dir "$target" -p paper-daemon --test m0 interactive_ -- --nocapture
+cargo build --locked "$@" --target-dir "$target" -p paper-cli
+PAPER_VETER_REPLAY="$target/$profile/paper-veter-replay" \
+    cargo test --locked "$@" --target-dir "$target" -p paper-daemon --test m0 interactive_ -- --nocapture

@@ -1,14 +1,15 @@
 use crate::{
     redact::Redactor,
     session::{
-        storage_error, Command, Reply, Session, SessionEntry, SessionRegistry, Settings, Subscriber,
+        storage_error, Command, MissingCredential, Reply, Session, SessionEntry, SessionRegistry,
+        Settings, Subscriber,
     },
     storage::Stored,
 };
 use anyhow::{ensure, Context, Result};
 use paper_core::route::{AuthMode, ProviderId, Route, Selection, TaskClass};
 use paper_core::{
-    config::ContextLimits,
+    config::{Config, ConfigKey, ContextLimits},
     ids::{SessionId, TurnId},
     rpc::{self, Request, RpcError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION},
 };
@@ -65,6 +66,7 @@ pub(crate) struct State {
     stop: CancellationToken,
     selection: Selection,
     settings: Settings,
+    config: Mutex<Option<PathBuf>>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
 }
@@ -230,6 +232,7 @@ impl Server {
                     shell_path,
                     redactor: Arc::new(Redactor::new(secrets)),
                 },
+                config: Mutex::new(None),
                 shutdown: CancellationToken::new(),
                 tasks: TaskTracker::new(),
             }),
@@ -241,6 +244,13 @@ impl Server {
             .expect("server has not started")
             .settings
             .web = web;
+        self
+    }
+
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .config = Mutex::new(Some(path));
         self
     }
 
@@ -644,6 +654,9 @@ impl Connection {
                 };
                 Ok(json!({
                     "pid": std::process::id(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "protocol_version": PROTOCOL_VERSION,
+                    "state_path": state.state_dir,
                     "default_selection": state.selection,
                     "providers": [
                         {"id": "deepseek", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Deepseek)},
@@ -652,6 +665,28 @@ impl Connection {
                     "chatgpt": state.settings.auth.as_ref().map(|auth| auth.status()),
                 }))
             }
+            "config.get" | "config.set" => {
+                #[derive(Deserialize)]
+                struct ConfigRequest {
+                    key: String,
+                    value: Option<Value>,
+                }
+                let ConfigRequest { key, value } = params(request.params)?;
+                let setting = ConfigKey::parse(&key).map_err(selection_error)?;
+                // Serialize the entire read, validation and atomic write with other clients.
+                let path = state.config.lock().expect("config");
+                let path = path
+                    .as_ref()
+                    .ok_or_else(|| RpcError::new(-32008, "Configuration is unavailable"))?;
+                let value = if request.method == "config.set" {
+                    let value =
+                        value.ok_or_else(|| RpcError::new(-32602, "Provide a config value"))?;
+                    setting.write(path, &value).map_err(selection_error)?
+                } else {
+                    setting.value(&Config::load(path).map_err(selection_error)?)
+                };
+                Ok(json!({"key":key,"value":value,"takes_effect":setting.takes_effect()}))
+            }
             "auth.login" | "auth.logout" | "auth.cancel" => {
                 #[derive(Deserialize)]
                 struct AuthRequest {
@@ -659,13 +694,21 @@ impl Connection {
                     mode: AuthMode,
                     account: Option<String>,
                     key: Option<String>,
+                    owner: Option<String>,
                 }
                 let AuthRequest {
                     provider,
                     mode,
                     account,
                     key,
+                    owner,
                 } = params(request.params)?;
+                if owner
+                    .as_deref()
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_err())
+                {
+                    return Err(RpcError::new(-32602, "Invalid sign-in owner"));
+                }
                 let provider = ProviderId::parse(&provider).map_err(selection_error)?;
                 let auth =
                     state.settings.auth.as_ref().ok_or_else(|| {
@@ -678,17 +721,26 @@ impl Connection {
                     }
                     ("auth.logout", AuthMode::ApiKey, _) => auth.set_key(provider, None)
                         .map(|()| json!({"removed_saved_key":true,"environment_key_configured":state.settings.providers.contains_key(&provider)})),
-                    ("auth.login", AuthMode::ChatgptPlan, ProviderId::Openai) => auth.begin(account.as_deref()).await,
+                    ("auth.login", AuthMode::ChatgptPlan, ProviderId::Openai) => auth.begin(account.as_deref(), owner).await,
                     ("auth.logout", AuthMode::ChatgptPlan, ProviderId::Openai) => auth.logout(account.as_deref()).await,
                     ("auth.cancel", AuthMode::ChatgptPlan, ProviderId::Openai) => {
-                        auth.cancel();
-                        Ok(json!({"cancelled":true}))
+                        Ok(json!({"cancelled":auth.cancel(owner.as_deref())}))
                     }
                     _ => Err(anyhow::anyhow!("Unsupported authentication operation")),
                 };
                 result.map_err(selection_error)
             }
             "model.list" => {
+                #[derive(Deserialize)]
+                struct CatalogRequest {
+                    route: Option<Route>,
+                }
+                let CatalogRequest { route } = params(if request.params.is_null() {
+                    json!({})
+                } else {
+                    request.params
+                })?;
+                let scoped = route.is_some();
                 let mut routes = vec![
                     Route::default(),
                     Route {
@@ -702,6 +754,9 @@ impl Connection {
                         auth: AuthMode::ChatgptPlan,
                         account: Some(account),
                     });
+                }
+                if let Some(route) = route {
+                    routes = vec![route];
                 }
                 let catalogs =
                     futures_util::future::join_all(routes.into_iter().map(|route| async move {
@@ -744,12 +799,14 @@ impl Connection {
                     models.extend(entries);
                     errors.extend(error);
                 }
-                if let Ok(selection) =
-                    state
-                        .settings
-                        .select(&state.selection, None, None, None, None, None)
-                {
-                    models.push(selection);
+                if !scoped {
+                    if let Ok(selection) =
+                        state
+                            .settings
+                            .select(&state.selection, None, None, None, None, None)
+                    {
+                        models.push(selection);
+                    }
                 }
                 models.sort_by(|left, right| {
                     left.model
@@ -1267,7 +1324,12 @@ pub(crate) async fn forward(
 }
 
 fn selection_error(error: anyhow::Error) -> RpcError {
-    RpcError::new(-32602, error.to_string())
+    let reply = RpcError::new(-32602, error.to_string());
+    if error.is::<MissingCredential>() {
+        reply.with_data(json!({"kind":"credential_required"}))
+    } else {
+        reply
+    }
 }
 
 fn valid_request(request: &Request) -> bool {

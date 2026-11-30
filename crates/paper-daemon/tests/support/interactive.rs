@@ -710,3 +710,51 @@ async fn interactive_model_picker_enter_keeps_the_exact_pinned_plan_selection() 
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
+
+#[tokio::test]
+async fn interactive_help_preserves_session_and_receives_peer_messages() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    terminal.send(b"\x7f/help\r").await;
+    terminal
+        .until("manual heading", |pty| {
+            pty.screen.text("chrome", "Paper manual")
+        })
+        .await;
+    assert!(timeout(Duration::from_millis(100), peer.fill_buf())
+        .await
+        .is_err());
+    let message = json!({
+        "id":"msg_fixture","from":"ses_peer","to":"ses_fixture","summary":"Help test",
+        "body":"Peer delivered behind help","origin":"human","at":"2026-11-28T12:00:00Z"
+    });
+    notify_fixture(&mut peer, 2, "agent.received", message).await;
+    terminal.send(b"\x1b[6~").await;
+    terminal
+        .until("manual scrolled", |pty| {
+            !pty.screen.text("chrome", "Paper manual")
+        })
+        .await;
+    terminal.resize(46, 18);
+    terminal
+        .until("manual reflow", |pty| {
+            pty.screen
+                .element("chrome")
+                .is_some_and(|element| element.clip == [46.0, 18.0])
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("peer message after closing help", |pty| {
+            pty.screen.text("sheet", "Peer delivered behind help")
+        })
+        .await;
+    let occurrences = terminal.screen.element("sheet").unwrap().commands.iter()
+        .filter(|draw| matches!(draw, pty::Draw::Text { text, .. } if text.contains("Peer delivered behind help"))).count();
+    assert_eq!(occurrences, 1);
+    assert!(timeout(Duration::from_millis(100), peer.fill_buf())
+        .await
+        .is_err());
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}

@@ -1,11 +1,15 @@
 use crate::route::{AuthMode, ProviderId, Route, Selection, TaskClass};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env, fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+use toml_edit::{DocumentMut, Item, TableLike};
 
 pub struct Paths {
     pub config: PathBuf,
@@ -264,6 +268,16 @@ impl Config {
 
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = read_config(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let config = self;
+        ensure!(
+            config.ui.content_width > 0,
+            "content_width must be positive"
+        );
         let default = config.selection()?;
         for (model, price) in &config.pricing {
             ensure!(
@@ -300,8 +314,141 @@ impl Config {
                 "invalid api_key_env"
             );
         }
-        Ok(config)
+        Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum ConfigKey {
+    Model,
+    MaxSteps,
+    ContextWindow,
+    CompactionThreshold,
+    OpenAiBilling,
+    Theme,
+    ContentWidth,
+}
+
+impl ConfigKey {
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "defaults.model" => Self::Model,
+            "defaults.max_steps" => Self::MaxSteps,
+            "defaults.context_window" => Self::ContextWindow,
+            "defaults.compaction_threshold" => Self::CompactionThreshold,
+            "providers.openai.auth" => Self::OpenAiBilling,
+            "ui.theme" => Self::Theme,
+            "ui.content_width" => Self::ContentWidth,
+            _ => bail!("Unknown or read-only config key"),
+        })
+    }
+
+    pub fn value(self, config: &Config) -> Value {
+        match self {
+            Self::Model => json!(config.defaults.model),
+            Self::MaxSteps => json!(config.defaults.max_steps),
+            Self::ContextWindow => json!(config.defaults.context.context_window),
+            Self::CompactionThreshold => json!(config.defaults.context.compaction_threshold),
+            Self::OpenAiBilling => json!(config.providers.openai.auth),
+            Self::Theme => json!(match config.ui.theme {
+                Theme::Light => "light",
+                Theme::Dark => "dark",
+            }),
+            Self::ContentWidth => json!(config.ui.content_width),
+        }
+    }
+
+    pub fn takes_effect(self) -> &'static str {
+        match self {
+            Self::Theme | Self::ContentWidth => "new_sheet",
+            _ => "daemon_restart",
+        }
+    }
+
+    pub fn write(self, path: &Path, raw: &Value) -> Result<Value> {
+        let mut document = match fs::read_to_string(path) {
+            Ok(source) => source
+                .parse::<DocumentMut>()
+                .map_err(|_| anyhow::anyhow!("invalid Paper config at {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        let integer = || raw.as_i64().context("Expected a positive integer");
+        let string = || raw.as_str().context("Expected a string");
+        match self {
+            Self::Model => {
+                let model = string()?;
+                let (provider, _) = model
+                    .split_once('/')
+                    .context("Use a canonical provider/model ID")?;
+                let table = section(document.as_table_mut(), "defaults")?;
+                table.insert("provider", toml_edit::value(provider));
+                table.insert("model", toml_edit::value(model));
+            }
+            Self::MaxSteps => {
+                section(document.as_table_mut(), "defaults")?
+                    .insert("max_steps", toml_edit::value(integer()?));
+            }
+            Self::ContextWindow => {
+                section(document.as_table_mut(), "defaults")?
+                    .insert("context_window", toml_edit::value(integer()?));
+            }
+            Self::CompactionThreshold => {
+                section(document.as_table_mut(), "defaults")?.insert(
+                    "compaction_threshold",
+                    toml_edit::value(raw.as_f64().context("Expected a number")?),
+                );
+            }
+            Self::OpenAiBilling => {
+                let providers = section(document.as_table_mut(), "providers")?;
+                section(providers, "openai")?.insert("auth", toml_edit::value(string()?));
+            }
+            Self::Theme => {
+                section(document.as_table_mut(), "ui")?
+                    .insert("theme", toml_edit::value(string()?));
+            }
+            Self::ContentWidth => {
+                section(document.as_table_mut(), "ui")?
+                    .insert("content_width", toml_edit::value(integer()?));
+            }
+        }
+        let source = document.to_string();
+        let config: Config =
+            toml::from_str(&source).map_err(|_| anyhow::anyhow!("Invalid config value"))?;
+        config.validate()?;
+        let directory = path.parent().context("Config has no parent directory")?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(directory)?;
+        let permissions = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "Config must be a regular file");
+                meta.permissions()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::Permissions::from_mode(0o600)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(source.as_bytes())?;
+        file.as_file().set_permissions(permissions)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        fs::File::open(directory)?.sync_all()?;
+        Ok(self.value(&config))
+    }
+}
+
+fn section<'a>(parent: &'a mut dyn TableLike, name: &str) -> Result<&'a mut dyn TableLike> {
+    if !parent.contains_key(name) {
+        parent.insert(name, Item::Table(toml_edit::Table::new()));
+    }
+    parent
+        .get_mut(name)
+        .and_then(Item::as_table_like_mut)
+        .with_context(|| format!("Invalid config section {name}"))
 }
 
 #[derive(Debug, Default, Deserialize)]

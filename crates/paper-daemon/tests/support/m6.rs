@@ -200,7 +200,17 @@ async fn interactive_browser_observer_cannot_cancel_owner() {
     assert_eq!(status["result"]["chatgpt"]["pending"], true);
     owner.send(b"\x1b").await;
     show(&mut owner, "Provider sign-in").await;
-    let status = client.call("auth.status", json!({})).await;
+    let status = timeout(DEADLINE, async {
+        loop {
+            let status = client.call("auth.status", json!({})).await;
+            if status["result"]["chatgpt"]["pending"] == false {
+                break status;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         status["result"]["chatgpt"]["error"],
         "ChatGPT sign-in cancelled"

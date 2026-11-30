@@ -13,7 +13,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --workspace --all-targets
       - run: cargo build --locked -p paper-cli
-      - run: cargo test --locked --workspace
+      - name: Test the workspace
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/paper-workspace-tests.log"
+          if ! cargo test --locked --workspace 2>&1 | tee "$log"; then
+              awk '/^test .* \.\.\. FAILED$|^thread .* panicked at / { print "::error::" $0 }' "$log"
+              exit 1
+          fi
   installed:
     runs-on: ubuntu-latest
     steps:

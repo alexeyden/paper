@@ -24,6 +24,12 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("fs.write", "Write a UTF-8 file atomically.", json!({"path":path,"content":string}), &["path","content"]),
         ("fs.edit", "Replace a unique exact string in a UTF-8 file.", json!({"path":path,"old_string":string,"new_string":string}), &["path","old_string","new_string"]),
         ("ask_user", "Ask one to three questions. Optionally supply an absolute RFC 3339 deadline.", json!({"deadline":string,"questions":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","properties":{"prompt":string,"kind":{"type":"string","enum":["single_choice","multi_select","free_text"]},"choices":{"type":"array","items":string}},"required":["prompt","kind"],"additionalProperties":false}}}), &["questions"]),
+        ("agent.list","Discover sessions and live claims.",json!({"name":string,"repo":string,"cwd":string,"status":string,"parent":string,"after":string,"limit":positive}),&[]),
+        ("agent.send","Send a threaded peer message.",json!({"to":string,"summary":string,"body":string,"replyTo":string,"paths":{"type":"array","items":string}}),&["to","summary","body"]),
+        ("agent.claim","Publish advisory path ownership.",json!({"path":string,"kind":{"type":"string","enum":["file","directory"]},"mode":string}),&["path"]),
+        ("agent.release","Release your claim by ID.",json!({"id":string}),&["id"]),
+        ("agent.spawn","Delegate a task to a child session.",json!({"prompt":string,"cwd":string,"model":string,"task_class":{"type":"string","enum":["bulk","reasoning","planning_review","low_cost","long_context"]},"tools":{"type":"array","items":string},"siblings":{"type":"boolean"}}),&["prompt"]),
+        ("agent.wait","Subscribe to peer completion. After registration, end your turn. Paper wakes you when the peer finishes.",json!({"to":string}),&["to"]),
         ("schedule.create", "Schedule work with five-field cron or an absolute RFC 3339 one-shot time.", json!({"kind":{"type":"string","enum":["cron","once"]},"cron":string,"at":string,"timezone":string,"catch_up":{"type":"boolean"},"prompt":string}), &["kind","prompt"]),
         ("schedule.list", "List this session's upcoming schedules.", json!({}), &[]),
         ("schedule.delete", "Delete a schedule by ID.", json!({"id":string}), &["id"]),
@@ -110,7 +116,13 @@ pub async fn dispatch(
 pub fn is_session_tool(name: &str) -> bool {
     matches!(
         name,
-        "schedule.create"
+        "agent.list"
+            | "agent.send"
+            | "agent.spawn"
+            | "agent.wait"
+            | "agent.claim"
+            | "agent.release"
+            | "schedule.create"
             | "schedule.list"
             | "schedule.delete"
             | "schedule.wake"

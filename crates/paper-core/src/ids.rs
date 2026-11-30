@@ -29,3 +29,6 @@ impl TurnId {
         Self(format!("turn_{}", Uuid::new_v4().simple()))
     }
 }
+id!(MessageId);
+id!(ClaimId);
+id!(WaitId);

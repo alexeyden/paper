@@ -1,4 +1,8 @@
-use crate::{schema, CompletionRequest, EventStream, Message, Provider, ProviderEvent, StopReason};
+use crate::{
+    http, schema,
+    sse::{Sse, MAX_EVENT_BYTES},
+    CompletionRequest, EventStream, Message, Provider, ProviderEvent, StopReason,
+};
 use anyhow::{bail, ensure, Context, Result};
 use paper_core::{config::DeepSeekConfig, event::Usage, ids::ToolCallId, tool::ToolCall};
 use reqwest::{Client, Url};
@@ -8,10 +12,9 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+
 use tokio_util::sync::CancellationToken;
 
-const MAX_EVENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CALLS: usize = 128;
 
 pub struct DeepSeek {
@@ -57,36 +60,33 @@ impl DeepSeek {
             .as_deref()
             .filter(|key| !key.is_empty())
             .context("DeepSeek API key is missing from the daemon environment")?;
-        for attempt in 0..3 {
-            let response = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => bail!("provider cancelled"),
-                response = timeout(self.idle_timeout, self.client.post(self.endpoint.clone())
-                    .bearer_auth(key).header("accept", "text/event-stream").json(body).send()) => {
-                    response.map_err(|_| anyhow::anyhow!("DeepSeek connection timed out"))?
-                        .map_err(|_| anyhow::anyhow!("DeepSeek connection failed"))?
-                }
-            };
-            let status = response.status();
-            if status.is_success() {
-                return Ok(response);
-            }
-            if attempt == 2 || !(status.as_u16() == 429 || status.is_server_error()) {
-                bail!("DeepSeek returned HTTP {status}");
-            }
-            let delay =
-                Duration::from_millis((200 << attempt) + u64::from(rand::random::<u8>() % 100));
-            tokio::select! {
-                _ = cancel.cancelled() => bail!("provider cancelled"),
-                _ = sleep(delay) => {}
-            }
-        }
-        unreachable!("attempts return on the final response")
+        http::connect(
+            &self.client,
+            &self.endpoint,
+            key,
+            body,
+            self.idle_timeout,
+            cancel,
+            None,
+        )
+        .await
     }
 }
 
 #[async_trait::async_trait]
 impl Provider for DeepSeek {
+    async fn models(&self) -> Result<Vec<String>> {
+        http::models(
+            &self.client,
+            &self.endpoint,
+            self.key.as_deref().context("Missing DeepSeek API key")?,
+            2,
+            self.idle_timeout,
+            false,
+        )
+        .await
+    }
+
     async fn stream(
         &self,
         request: CompletionRequest,
@@ -119,14 +119,7 @@ impl Provider for DeepSeek {
             let mut calls = Calls::default();
             let mut finish = None;
             loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(anyhow::anyhow!("provider cancelled")),
-                    next = timeout(idle_timeout, response.chunk()) => next
-                        .map_err(|_| anyhow::anyhow!("DeepSeek stream idle timeout"))
-                        .and_then(|result| result.map_err(|_| anyhow::anyhow!("DeepSeek stream read failed"))),
-                };
-                let chunk = next?.context("DeepSeek stream ended before its final marker")?;
+                let chunk = http::chunk(&mut response, idle_timeout, &cancel, "DeepSeek stream ended before its final marker").await?;
                 for byte in chunk {
                     let Some(data) = sse.push(byte)? else { continue };
                     if data == b"[DONE]" {
@@ -186,6 +179,7 @@ fn wire_message(message: &Message) -> Value {
             text,
             reasoning,
             calls,
+            ..
         } => {
             let mut message =
                 json!({"role":"assistant","content":text,"reasoning_content":reasoning});
@@ -312,47 +306,5 @@ impl Calls {
                 })
             })
             .collect()
-    }
-}
-
-#[derive(Default)]
-struct Sse {
-    line: Vec<u8>,
-    data: Vec<u8>,
-    started: bool,
-}
-
-impl Sse {
-    fn push(&mut self, byte: u8) -> Result<Option<Vec<u8>>> {
-        if byte != b'\n' {
-            ensure!(
-                self.line.len() < MAX_EVENT_BYTES,
-                "DeepSeek SSE line exceeds limit"
-            );
-            self.line.push(byte);
-            return Ok(None);
-        }
-        let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
-        let line = if self.started {
-            line
-        } else {
-            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
-        };
-        self.started = true;
-        let mut event = None;
-        if line.is_empty() && !self.data.is_empty() {
-            self.data.pop();
-            event = Some(std::mem::take(&mut self.data));
-        } else if let Some(data) = line.strip_prefix(b"data:") {
-            let data = data.strip_prefix(b" ").unwrap_or(data);
-            ensure!(
-                self.data.len() + data.len() < MAX_EVENT_BYTES,
-                "DeepSeek SSE event exceeds limit"
-            );
-            self.data.extend_from_slice(data);
-            self.data.push(b'\n');
-        }
-        self.line.clear();
-        Ok(event)
     }
 }

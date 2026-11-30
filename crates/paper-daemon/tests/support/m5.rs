@@ -1,0 +1,582 @@
+use super::*;
+
+const OPAQUE: &str = "fixture-opaque-reasoning";
+
+fn completed(items: Vec<Value>) -> String {
+    frame(json!({"type":"response.completed","response":{
+        "status":"completed", "output": items,
+        "usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15,
+            "input_tokens_details":{"cached_tokens": 2}}
+    }}))
+}
+
+fn answer(text: &str) -> String {
+    frame(json!({"type":"response.output_text.delta","delta":text}))
+        + &completed(vec![
+            json!({"type":"message","id":"msg_final","role":"assistant",
+            "status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]}),
+        ])
+}
+
+fn function(id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "type":"function_call", "id":format!("fc_{id}"), "call_id":format!("call_{id}"),
+        "name":name,"arguments":arguments.to_string(),"status":"completed",
+    })
+}
+
+async fn daemon(env: &Env, deepseek: &str, openai: &str, default: &str) -> Child {
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(env.config.join("paper/config.toml"), format!(
+        "[defaults]\nprovider = {default:?}\nmodel = {default:?}\n\n[providers.deepseek]\nbase_url = {deepseek:?}\napi_key_env = 'M0_FIXTURE_KEY'\n\n[providers.openai]\nbase_url = {openai:?}\napi_key_env = 'M5_FIXTURE_KEY'\n",
+    )).unwrap();
+    let daemon = env
+        .command(DAEMON)
+        .env("M5_FIXTURE_KEY", TEST_KEY)
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    daemon
+}
+
+async fn prompt(client: &mut RpcClient, id: &Value, text: &str) -> Value {
+    let result = client
+        .call("session.prompt", json!({"session_id":id,"text":text}))
+        .await;
+    let turn = result["result"]["turn_id"].clone();
+    assert!(turn.is_string(), "{result}");
+    turn
+}
+
+async fn terminal(env: &Env, id: &Value, turn: &Value) -> Record {
+    m3::wait_for(env, id, |r| {
+        json!(r.turn_id) == *turn
+            && matches!(r.event, Event::TurnCompleted(_) | Event::TurnFailed(_))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dual_provider_restarts_waiting_with_ordered_stateless_tool_history() {
+    let reasoning = json!({"type":"reasoning","id":"rs_first","summary":[],
+        "encrypted_content":OPAQUE});
+    let edit = function(
+        "edit",
+        "fs_edit",
+        json!({"path":"note.txt","old_string":"draft","new_string":"ready"}),
+    );
+    let question = function("ask", "ask_user", m3::ask(None));
+    let mut initial = frame(json!({"type":"response.output_text.delta","delta":"Checking 雪."}));
+    for (item, delta) in [
+        ("fc_edit", "{\"path\""),
+        ("fc_ask", "{\"questions\""),
+        ("fc_edit", ":\"note.txt\"}"),
+    ] {
+        initial += &frame(
+            json!({"type":"response.function_call_arguments.delta","item_id":item,"delta":delta}),
+        );
+    }
+    initial += &completed(vec![reasoning.clone(), edit.clone(), question.clone()]);
+    let (openai, openai_requests) = mock_at(
+        "POST /v1/responses HTTP/1.1\r\n",
+        vec![
+            Response::Stream(initial),
+            Response::Status(503),
+            Response::Stream(answer("GPT follow-up")),
+        ],
+    )
+    .await;
+    let (deepseek, deepseek_requests) = mock(vec![
+        Response::Stream(choice(json!({"content":"DeepSeek"}), None) + &done("stop")),
+        Response::Stream(choice(json!({"content":"Still DeepSeek"}), None) + &done("stop")),
+    ])
+    .await;
+
+    let env = Env::new();
+    let process = daemon(&env, &deepseek, &openai, "deepseek").await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let legacy = m3::create(&env).await;
+    let legacy_turn = prompt(&mut client, &legacy, "Legacy").await;
+    assert!(matches!(
+        terminal(&env, &legacy, &legacy_turn).await.event,
+        Event::TurnCompleted(_)
+    ));
+
+    let result = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"provider":"openai","model":"gpt-fixture"}),
+        )
+        .await;
+    let gpt = result["result"]["session_id"].clone();
+    assert!(gpt.is_string(), "{result}");
+    let turn = prompt(&mut client, &gpt, "Edit and ask").await;
+    let waiting = m3::wait_for(&env, &gpt, |r| matches!(r.event, Event::QuestionWaiting(_))).await;
+    let Event::QuestionWaiting(waiting) = waiting.event else {
+        unreachable!()
+    };
+    let rejected = client
+        .call(
+            "session.model",
+            json!({"session_id":gpt,"model":"deepseek/deepseek-flash"}),
+        )
+        .await;
+    assert!(rejected["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("idle"));
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("note.txt")).unwrap(),
+        "ready\n"
+    );
+    m3::kill(process).await;
+
+    let process = daemon(&env, &deepseek, &openai, "openai").await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let attached = client
+        .call("session.attach", json!({"session_id":gpt}))
+        .await;
+    assert_eq!(
+        attached["result"]["metadata"]["route"]["provider"],
+        "openai"
+    );
+    assert!(!attached.to_string().contains(OPAQUE));
+    let result = client
+        .call(
+            "session.answer",
+            json!({"session_id":gpt,"question_id":waiting.id,"answers":["unit"]}),
+        )
+        .await;
+    assert!(result.get("error").is_none(), "{result}");
+    assert!(matches!(
+        terminal(&env, &gpt, &turn).await.event,
+        Event::TurnCompleted(_)
+    ));
+
+    let resumed = client
+        .call("session.resume", json!({"session_id":legacy}))
+        .await;
+    assert_eq!(resumed["result"]["provider"], "deepseek");
+    let second = prompt(&mut client, &legacy, "After restart").await;
+    assert!(matches!(
+        terminal(&env, &legacy, &second).await.event,
+        Event::TurnCompleted(_)
+    ));
+    stop(process).await;
+
+    let records = Journal::read_path_after(&m3::journal_path(&env, &gpt), 0).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(&r.event, Event::ToolStarted {name,..} if name == "fs.edit"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::Usage(usage) => Some(usage),
+                _ => None,
+            })
+            .map(|usage| {
+                assert_eq!(
+                    usage.selection.as_ref().unwrap().model,
+                    "openai/gpt-fixture"
+                );
+                assert_eq!(usage.cached_input_tokens, Some(2));
+                usage.total_tokens
+            })
+            .sum::<u64>(),
+        30
+    );
+
+    let deepseek = deepseek_requests.await.unwrap();
+    assert!(deepseek
+        .iter()
+        .all(|request| request["model"] == "deepseek"));
+    let requests = openai_requests.await.unwrap();
+    assert_eq!(requests[1], requests[2]);
+    assert_eq!(requests[0]["model"], "gpt-fixture");
+    assert_eq!(requests[0]["store"], false);
+    assert_eq!(requests[0]["tools"][0]["strict"], false);
+    let history = requests[1]["input"].as_array().unwrap();
+    assert_eq!(&history[1..4], &[reasoning, edit, question]);
+    assert_eq!(history[4]["call_id"], "call_edit");
+    assert_eq!(history[5]["call_id"], "call_ask");
+    assert_eq!(history.len(), 6);
+}
+
+#[tokio::test]
+async fn incomplete_responses_preserve_text_and_report_typed_failure() {
+    let partial = frame(json!({"type":"response.output_text.delta","delta":"Partial text"}))
+        + &frame(
+            json!({"type":"response.function_call_arguments.delta","item_id":"unfinished","delta":"{"}),
+        );
+    let (openai, requests) = mock_at(
+        "POST /v1/responses HTTP/1.1\r\n",
+        vec![Response::Stream(partial)],
+    )
+    .await;
+    let env = Env::new();
+    let process = daemon(&env, &openai, &openai, "openai").await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let id = m3::create(&env).await;
+    let turn = prompt(&mut client, &id, "Stop before completion").await;
+    let terminal = terminal(&env, &id, &turn).await;
+    assert!(
+        matches!(terminal.event, Event::TurnFailed(ref failure) if matches!(failure.failure, Some(paper_core::event::FailureKind::Incomplete)))
+    );
+    let records = Journal::read_path_after(&m3::journal_path(&env, &id), 0).unwrap();
+    assert_eq!(text(&records), "Partial text");
+    assert!(records
+        .iter()
+        .all(|r| !matches!(r.event, Event::ToolStarted { .. })));
+    assert_eq!(requests.await.unwrap().len(), 1);
+    stop(process).await;
+}
+
+#[tokio::test]
+async fn configured_child_route_pins_grants_and_reports_to_openai_parent() {
+    let (deepseek, child_requests) = mock(vec![Response::Stream(
+        choice(json!({"content":"Child report"}), None) + &done("stop"),
+    )])
+    .await;
+    let (openai, parent_requests) = mock_at(
+        "POST /v1/responses HTTP/1.1\r\n",
+        vec![Response::Stream(answer("Parent received"))],
+    )
+    .await;
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(env.config.join("paper/config.toml"), format!(
+        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'deepseek/deepseek-fixture'\n\n[providers.deepseek]\nbase_url = {deepseek:?}\napi_key_env = 'M0_FIXTURE_KEY'\n\n[providers.openai]\nbase_url = {openai:?}\napi_key_env = 'M5_FIXTURE_KEY'\n",
+    )).unwrap();
+    let process = env
+        .command(DAEMON)
+        .env("M5_FIXTURE_KEY", TEST_KEY)
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let parent = m3::create(&env).await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let child = client
+        .call(
+            "agent.spawn",
+            json!({"session_id":parent,"operation_id":"m5-child",
+        "prompt":"Report without tools","tools":[]}),
+        )
+        .await;
+    let id = child["result"]["session_id"].clone();
+    assert!(id.is_string(), "{child}");
+    m3::wait_for(&env, &id, |r| matches!(r.event, Event::TurnCompleted(_))).await;
+    m3::wait_for(
+        &env,
+        &parent,
+        |r| matches!(&r.event, Event::PeerReceived(message) if message.from.0 == id),
+    )
+    .await;
+    let known = client.call("session.info", json!({"session_id":id})).await;
+    assert_eq!(
+        known["result"]["session"]["model"],
+        "deepseek/deepseek-fixture"
+    );
+    assert_eq!(known["result"]["session"]["policy"]["tools"], json!([]));
+    m3::wait_for(&env, &parent, |r| {
+        matches!(r.event, Event::TurnCompleted(_))
+    })
+    .await;
+    let child_requests = child_requests.await.unwrap();
+    assert_eq!(child_requests[0]["model"], "deepseek-fixture");
+    assert_eq!(child_requests[0]["tools"], json!([]));
+    assert!(child_requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("rounds remaining"));
+    let requests = parent_requests.await.unwrap();
+    assert_eq!(requests[0]["model"], "gpt-fixture");
+    assert!(requests[0]["input"].to_string().contains("Child report"));
+    stop(process).await;
+}
+
+#[tokio::test]
+async fn a_saved_openai_key_takes_effect_in_a_running_daemon_and_is_redacted() {
+    let (openai, requests) = mock_at(
+        "POST /v1/responses HTTP/1.1\r\n",
+        vec![Response::Stream(answer(TEST_KEY))],
+    )
+    .await;
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(env.config.join("paper/config.toml"), format!(
+        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[providers.openai]\nbase_url = {openai:?}\napi_key_env = 'M5_FIXTURE_KEY'\n",
+    )).unwrap();
+    let process = env
+        .command(DAEMON)
+        .env_remove("M0_FIXTURE_KEY")
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let denied = client.call("session.create", json!({"cwd":env.cwd})).await;
+    assert!(denied["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Missing openai API key"));
+    let login = client
+        .call(
+            "auth.login",
+            json!({"mode":"api_key","provider":"openai","key":TEST_KEY}),
+        )
+        .await;
+    assert_eq!(login["result"]["configured"], true, "{login}");
+    assert!(!login.to_string().contains(TEST_KEY));
+    let id = m3::create(&env).await;
+    let turn = prompt(&mut client, &id, "Reply").await;
+    assert!(matches!(
+        terminal(&env, &id, &turn).await.event,
+        Event::TurnCompleted(_)
+    ));
+    let raw = fs::read_to_string(m3::journal_path(&env, &id)).unwrap();
+    assert!(!raw.contains(TEST_KEY));
+    assert!(raw.contains("[REDACTED]"));
+    let path = env.config.join("paper/credentials.json");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let removed = client
+        .call("auth.logout", json!({"mode":"api_key","provider":"openai"}))
+        .await;
+    assert_eq!(removed["result"]["removed_saved_key"], true);
+    let turn = prompt(&mut client, &id, "Reply again").await;
+    assert!(matches!(
+        terminal(&env, &id, &turn).await.event,
+        Event::TurnFailed(_)
+    ));
+    assert_eq!(requests.await.unwrap().len(), 1);
+    stop(process).await;
+}
+
+#[tokio::test]
+async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(
+        env.config.join("paper/config.toml"),
+        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'openai/gpt-fixture'\n\n[providers.openai]\nauth = 'chatgpt_plan'\n",
+    )
+    .unwrap();
+
+    let account = |label: &str| {
+        json!({
+            "subject":format!("fixture-{label}"),
+            "client_id":format!("oaiapp_fixture_{label}"),
+            "credentials":{
+                "access_token":format!("synthetic-access-{label}"),
+                "refresh_token":format!("synthetic-refresh-{label}"),
+                "scope":"offline_access resource.invoke chatgpt.tokens.use.direct",
+                "expires_at":chrono::Utc::now().timestamp() + 3600,
+            }
+        })
+    };
+    let mut credentials = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(env.config.join("paper/credentials.json"))
+        .unwrap();
+    write!(
+        credentials,
+        "{}",
+        json!({"active":"account-b","accounts":{"account-a":account("a"), "account-b":account("b")}}),
+    )
+    .unwrap();
+    drop(credentials);
+
+    // Child dispatch may begin immediately. Sink its HTTPS CONNECT on loopback.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon = env
+        .command(DAEMON)
+        .env(
+            "HTTPS_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let status = client.call("auth.status", json!({})).await;
+    assert_eq!(status["result"]["chatgpt"]["active_account"], "account-b");
+    let result = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"account":"account-a"}),
+        )
+        .await;
+    let parent = result["result"]["session_id"].clone();
+    assert!(parent.is_string(), "{result}");
+
+    let result = client
+        .call(
+            "session.model",
+            json!({"session_id":parent,"task_class":"bulk"}),
+        )
+        .await;
+    assert_eq!(
+        result["result"]["selection"]["account"], "account-a",
+        "{result}"
+    );
+    let child = client
+        .call("agent.spawn", json!({
+            "session_id":parent,"operation_id":"pinned-child","prompt":"Child fixture","tools":[]
+        }))
+        .await;
+    let child_id = &child["result"]["session_id"];
+    assert!(child_id.is_string(), "{child}");
+    let resolved = client
+        .call("session.resolve", json!({"session_id":child_id}))
+        .await;
+    assert_eq!(
+        resolved["result"]["route"]["auth"], "chatgpt_plan",
+        "{resolved}"
+    );
+    assert_eq!(
+        resolved["result"]["route"]["account"], "account-a",
+        "{resolved}"
+    );
+
+    let explicit = client
+        .call(
+            "session.model",
+            json!({"session_id":parent,"task_class":"bulk","account":"account-b"}),
+        )
+        .await;
+    assert_eq!(
+        explicit["result"]["selection"]["account"], "account-b",
+        "{explicit}"
+    );
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn scheduled_goal_charges_zero_for_http_rejection_but_estimates_after_ambiguous_retry() {
+    for (compact, ambiguous_retry) in [(false, false), (true, false), (false, true)] {
+        let mut responses = Vec::new();
+        if compact {
+            for _ in 0..2 {
+                responses.push(Response::Stream(
+                    choice(json!({"content":"History"}), None)
+                        + &choice(json!({}), Some("stop"))
+                        + "data: [DONE]\r\n\r\n",
+                ));
+            }
+        }
+        if ambiguous_retry {
+            responses.push(Response::Status(503));
+        }
+        responses.push(Response::Status(401));
+        let (url, requests) = mock(responses).await;
+        let env = Env::new();
+        let provider = Arc::new(
+            paper_providers::DeepSeek::new(
+                &paper_core::config::DeepSeekConfig {
+                    base_url: url,
+                    ..Default::default()
+                },
+                Some(TEST_KEY.into()),
+            )
+            .unwrap(),
+        );
+        let tools = serde_json::to_vec(&paper_tools::definitions())
+            .unwrap()
+            .len()
+            / 4;
+        let context = if compact {
+            paper_core::config::ContextLimits {
+                context_window: tools + 2200,
+                compaction_threshold: (tools + 1200) as f64 / (tools + 2200) as f64,
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        };
+        let server = Server::bind_with_context(
+            &env.socket(),
+            env.paper_state(),
+            "deepseek-flash".into(),
+            provider,
+            5,
+            vec![],
+            context,
+        )
+        .unwrap();
+        let shutdown = CancellationToken::new();
+        let serve = tokio::spawn(server.serve(shutdown.clone()));
+        env.handshake().await;
+        let id = m3::create(&env).await;
+        let mut client = RpcClient::connect(&env.socket()).await;
+
+        if compact {
+            for text in ["a".repeat(3000), "b".repeat(3000)] {
+                let turn = prompt(&mut client, &id, &text).await;
+                assert!(matches!(
+                    terminal(&env, &id, &turn).await.event,
+                    Event::TurnCompleted(_)
+                ));
+            }
+        }
+        let goal = client.call("session.goal", json!({
+            "session_id":id,"action":"set","text":"Test request settlement","token_budget":128
+        })).await;
+        let goal_id = &goal["result"]["goal"]["id"];
+        assert!(goal_id.is_string(), "{goal}");
+        let wake = client
+            .call(
+                "schedule.wake",
+                json!({
+                    "session_id":id,"at":chrono::Utc::now() + chrono::Duration::milliseconds(100),
+                    "prompt":if compact {"c".repeat(3000)} else {"Go".to_owned()}
+                }),
+            )
+            .await;
+        assert!(wake["result"]["id"].is_string(), "{wake}");
+
+        let failed = m3::wait_for(&env, &id, |r| matches!(&r.event, Event::TurnFailed(_))).await;
+        assert!(matches!(&failed.event, Event::TurnFailed(failure)
+            if matches!(failure.failure, Some(paper_core::event::FailureKind::Authentication))));
+        let records = Journal::read_path_after(&m3::journal_path(&env, &id), 0).unwrap();
+        let charges: Vec<_> = records
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::GoalRequestCharged {
+                    tokens, estimated, ..
+                } => Some((*tokens, *estimated)),
+                _ => None,
+            })
+            .collect();
+        let info = client.call("session.info", json!({"session_id":id})).await;
+        if ambiguous_retry {
+            assert!(
+                matches!(charges.as_slice(), [(tokens, true)] if *tokens > 128),
+                "{charges:?}"
+            );
+        } else {
+            assert_eq!(charges, [(0, false)]);
+            assert_eq!(info["result"]["goal"]["tokens_used"], 0);
+            assert_eq!(info["result"]["goal"]["status"], "active");
+            assert_eq!(info["result"]["remaining_goal_tokens"], 128);
+        }
+        let requests = requests.await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1 + usize::from(ambiguous_retry) + 2 * usize::from(compact)
+        );
+        assert_eq!(requests.last().unwrap()["tools"] == json!([]), compact);
+        shutdown.cancel();
+        serve.await.unwrap().unwrap();
+    }
+}

@@ -24,7 +24,7 @@ impl Catalog {
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 5 {
+        if version > 6 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = db.transaction()?;
@@ -71,6 +71,9 @@ impl Catalog {
                  PRAGMA user_version = 5;",
             )?;
         }
+        if version < 6 {
+            tx.execute_batch(include_str!("peer.sql"))?;
+        }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -78,6 +81,7 @@ impl Catalog {
     pub fn remove_projection(&mut self, id: &SessionId) -> rusqlite::Result<()> {
         let tx = self.0.transaction()?;
         tx.execute("DELETE FROM checkpoints WHERE session_id=?1", [&id.0])?;
+        tx.execute("DELETE FROM peer_projection WHERE session=?1", [&id.0])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", [&id.0])?;
         tx.commit()
     }
@@ -180,7 +184,22 @@ impl Catalog {
                 meta.created_at.to_rfc3339(), meta.updated_at.to_rfc3339(),
                 journal.watermark(), journal.offset(), encoded, journal.fingerprint().as_slice(), recovery, waiting_ready_at],
         )?;
+        let repo = Path::new(&meta.cwd)
+            .ancestors()
+            .find(|p| p.join(".git").exists())
+            .and_then(Path::to_str);
+        tx.execute(
+            "INSERT INTO peer_projection(session,repo,current_tool,parent) VALUES(?,?,?,?)
+             ON CONFLICT(session) DO UPDATE SET repo=excluded.repo,current_tool=excluded.current_tool,parent=excluded.parent",
+            params![meta.id.0, repo, meta.current_tool, meta.policy.as_ref().and_then(|policy|policy.parent.as_ref()).map(|id|&id.0)],
+        )?;
         if meta.archived {
+            tx.execute(
+                "UPDATE waits SET state='settled' WHERE caller=? AND state='pending'",
+                [&meta.id.0],
+            )?;
+            tx.execute("UPDATE notices SET state='settled',envelope='{}' WHERE recipient=? AND state='pending'",[&meta.id.0])?;
+            tx.execute("DELETE FROM claims WHERE owner=?1", [&meta.id.0])?;
             tx.execute("DELETE FROM schedules WHERE session_id=?1", [&meta.id.0])?;
             tx.execute(
                 "UPDATE pending_inputs SET state='settled' WHERE session_id=?1 AND state='queued'",
@@ -286,6 +305,7 @@ mod tests {
                 paper_core::event::Event::SessionCreated {
                     cwd: "/tmp".into(),
                     model: "fixture".into(),
+                    route: None,
                 },
             )
             .unwrap();
@@ -296,10 +316,13 @@ mod tests {
             cwd: "/tmp".into(),
             model: "fixture".into(),
             provider: "deepseek".into(),
+            route: Default::default(),
             status: paper_core::event::Status::Idle,
             archived: false,
             created_at: now,
             updated_at: now,
+            policy: None,
+            current_tool: None,
             provenance: None,
         };
         catalog
@@ -356,6 +379,7 @@ mod tests {
                         paper_core::event::Event::SessionCreated {
                             cwd: "/tmp".into(),
                             model: "fixture".into(),
+                            route: None,
                         },
                     )
                     .unwrap();
@@ -365,10 +389,13 @@ mod tests {
                     cwd: "/tmp".into(),
                     model: "fixture".into(),
                     provider: "deepseek".into(),
+                    route: Default::default(),
                     status: paper_core::event::Status::Idle,
                     archived: false,
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
+                    policy: None,
+                    current_tool: None,
                     provenance: None,
                 };
                 // Add the fixture before the migration so it exercises the pre-M3 projection layout.
@@ -407,7 +434,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(schema, 5);
+            assert_eq!(schema, 6);
             assert_eq!(
                 catalog.preferences(&session).unwrap().get("4").copied(),
                 (version >= 2).then_some(true)

@@ -44,11 +44,14 @@ pub struct Transcript {
     pub sequence: u64,
     pub cwd: String,
     pub model: String,
+    pub route: paper_core::route::Route,
     pub status: Status,
     pub archived: bool,
     pub active: Option<TurnId>,
     pub usage: Option<Usage>,
     pub question: Option<paper_core::question::WaitingQuestion>,
+    received: HashSet<paper_core::ids::MessageId>,
+    pub peer_blocks: HashMap<usize, (SessionId, paper_core::ids::MessageId)>,
     question_block: Option<usize>,
     todo_block: Option<usize>,
     goal_block: Option<usize>,
@@ -69,11 +72,14 @@ impl Transcript {
             sequence: 0,
             cwd: String::new(),
             model: String::new(),
+            route: Default::default(),
             status: Status::Idle,
             archived: false,
             active: None,
             usage: None,
             question: None,
+            received: HashSet::new(),
+            peer_blocks: HashMap::new(),
             question_block: None,
             todo_block: None,
             goal_block: None,
@@ -125,11 +131,52 @@ impl Transcript {
         self.sequence = record.seq;
         let turn = &record.turn_id;
         match &record.event {
-            Event::SessionCreated { cwd, model } => {
+            Event::SessionCreated { cwd, model, route } => {
                 self.cwd.clone_from(cwd);
                 self.model.clone_from(model);
+                self.route = route.clone().unwrap_or_default();
+            }
+            Event::SessionSelection(selection) => {
+                self.model.clone_from(&selection.model);
+                self.route.clone_from(&selection.route);
             }
             Event::SessionStatus { status } => self.status = *status,
+            Event::PeerReceived(msg) => {
+                if !self.received.insert(msg.id.clone()) {
+                    return Ok(());
+                }
+                self.passage = None;
+                self.peer_blocks
+                    .insert(self.blocks.len(), (msg.from.clone(), msg.id.clone()));
+                self.push(Content::Disclosure {
+                    title: format!("{} · {} · {}", msg.from.0, msg.origin, msg.summary),
+                    text: format!(
+                        "{}{}\n{}",
+                        msg.id.0,
+                        msg.reply_to
+                            .as_ref()
+                            .map(|id| format!(" · reply to {}", id.0))
+                            .unwrap_or_default(),
+                        msg.body
+                    ),
+                    open: msg.body.len() < 1024,
+                    tone: Tone::Normal,
+                });
+            }
+            Event::ClaimWarning { owner, path } => {
+                self.passage = None;
+                self.push(Content::Plain {
+                    label: Some("Claim overlap".into()),
+                    text: format!("{} · {}", owner.0, path),
+                    tone: Tone::Normal,
+                });
+            }
+            Event::PeerIncorporated { .. }
+            | Event::ChildPolicy(_)
+            | Event::InputAccepted {
+                source: paper_core::schedule::InputSource::Message { .. },
+                ..
+            } => {}
             Event::UserPrompt { text }
             | Event::PromptAccepted { text, .. }
             | Event::InputAccepted { text, .. } => {
@@ -412,6 +459,7 @@ impl Transcript {
             | Event::SessionMetadata { .. }
             | Event::SessionForked(_)
             | Event::RoundCommitted { .. }
+            | Event::OpenAiReplay { .. }
             | Event::ContextCalibrated { .. }
             | Event::ContextCompacted { .. } => {}
             Event::Usage(usage) => self.usage = Some(usage.clone()),

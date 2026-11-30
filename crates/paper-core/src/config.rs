@@ -1,3 +1,4 @@
+use crate::route::{AuthMode, ProviderId, Route, Selection, TaskClass};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -41,8 +42,36 @@ impl Paths {
 pub struct Config {
     pub defaults: Defaults,
     pub providers: Providers,
+    pub routes: HashMap<TaskClass, String>,
+    pub pricing: HashMap<String, ModelPrice>,
     pub ui: UiConfig,
     pub web: WebConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub as_of: chrono::NaiveDate,
+    pub input_usd_per_million: f64,
+    pub cached_input_usd_per_million: f64,
+    pub output_usd_per_million: f64,
+}
+
+impl ModelPrice {
+    pub fn estimate(&self, usage: &crate::event::Usage) -> crate::event::CostEstimate {
+        let cached = usage
+            .cached_input_tokens
+            .unwrap_or(0)
+            .min(usage.prompt_tokens);
+        let uncached = usage.prompt_tokens - cached;
+        crate::event::CostEstimate {
+            usd: (uncached as f64 * self.input_usd_per_million
+                + cached as f64 * self.cached_input_usd_per_million
+                + usage.completion_tokens as f64 * self.output_usd_per_million)
+                / 1_000_000.0,
+            rates_as_of: self.as_of,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,7 +115,7 @@ impl Default for ContextLimits {
 
 impl ContextLimits {
     pub fn window(&self, model: &str) -> usize {
-        let model_name = model.strip_prefix("deepseek/").unwrap_or(model);
+        let model_name = model.split_once('/').map_or(model, |(_, slug)| slug);
         self.model_context_windows
             .get(model)
             .or_else(|| self.model_context_windows.get(model_name))
@@ -111,6 +140,7 @@ impl ContextLimits {
 #[serde(default)]
 pub struct Providers {
     pub deepseek: DeepSeekConfig,
+    pub openai: OpenAiConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +157,26 @@ impl Default for DeepSeekConfig {
             base_url: "https://api.deepseek.com".into(),
             api_key_env: "DEEPSEEK_API_KEY".into(),
             idle_timeout_secs: 120,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct OpenAiConfig {
+    pub base_url: String,
+    pub api_key_env: String,
+    pub idle_timeout_secs: u64,
+    pub auth: AuthMode,
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            idle_timeout_secs: 120,
+            auth: AuthMode::ApiKey,
         }
     }
 }
@@ -181,23 +231,75 @@ fn read_config<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<
 }
 
 impl Config {
+    pub fn selection(&self) -> Result<Selection> {
+        let provider = ProviderId::parse(&self.defaults.provider)?;
+        let auth = match provider {
+            ProviderId::Deepseek => AuthMode::ApiKey,
+            ProviderId::Openai => self.providers.openai.auth,
+        };
+        let base = Selection {
+            route: Route {
+                provider,
+                auth,
+                account: None,
+            },
+            model: self.defaults.model.clone(),
+        };
+        Selection::resolve(&base, Some(provider.name()), Some(&base.model))
+    }
+
+    pub fn task_routes(&self) -> Result<HashMap<TaskClass, Selection>> {
+        let base = self.selection()?;
+        self.routes
+            .iter()
+            .map(|(&class, model)| {
+                let mut selection = Selection::resolve(&base, None, Some(model))?;
+                if selection.route.provider == ProviderId::Openai {
+                    selection.route.auth = self.providers.openai.auth;
+                }
+                Ok((class, selection))
+            })
+            .collect()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let config: Self = read_config(path)?;
-        ensure!(
-            config.defaults.provider == "deepseek",
-            "Paper supports the deepseek provider"
-        );
+        let default = config.selection()?;
+        for (model, price) in &config.pricing {
+            ensure!(
+                Selection::resolve(&default, None, Some(model))?.model == *model,
+                "Pricing requires a canonical model ID"
+            );
+            ensure!(
+                [
+                    price.input_usd_per_million,
+                    price.cached_input_usd_per_million,
+                    price.output_usd_per_million
+                ]
+                .into_iter()
+                .all(|rate| rate.is_finite() && (0.0..=1_000_000.0).contains(&rate)),
+                "Invalid token pricing"
+            );
+        }
+        config.task_routes()?;
         config.defaults.context.validate()?;
         ensure!(config.defaults.max_steps > 0, "max_steps must be positive");
-        ensure!(
-            config.providers.deepseek.idle_timeout_secs > 0,
-            "idle_timeout_secs must be positive"
-        );
-        let key = &config.providers.deepseek.api_key_env;
-        ensure!(
-            !key.is_empty() && !key.contains(['=', '\0']),
-            "invalid api_key_env"
-        );
+        for (key, timeout) in [
+            (
+                &config.providers.deepseek.api_key_env,
+                config.providers.deepseek.idle_timeout_secs,
+            ),
+            (
+                &config.providers.openai.api_key_env,
+                config.providers.openai.idle_timeout_secs,
+            ),
+        ] {
+            ensure!(timeout > 0, "idle_timeout_secs must be positive");
+            ensure!(
+                !key.is_empty() && !key.contains(['=', '\0']),
+                "invalid api_key_env"
+            );
+        }
         Ok(config)
     }
 }

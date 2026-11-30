@@ -178,7 +178,7 @@ pub async fn run(
                                     "type":"terminal", "session_id":session, "turn_id":turn,
                                     "seq":record.seq, "outcome":terminal.outcome,
                                     "text":text, "usage":usage, "interrupted":terminal.interrupted,
-                                    "message":terminal.message,
+                                    "message":terminal.message, "failure":terminal.failure,
                                 }),
                             )
                             .await?;

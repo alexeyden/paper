@@ -7,21 +7,21 @@ use paper_core::{
 };
 use paper_session::Catalog;
 
-async fn create(env: &Env) -> Value {
+pub(super) async fn create(env: &Env) -> Value {
     let mut client = RpcClient::connect(&env.socket()).await;
     let result = client.call("session.create", json!({"cwd":env.cwd})).await;
     assert!(result["result"]["session_id"].is_string(), "{result}");
     result["result"]["session_id"].clone()
 }
 
-fn journal_path(env: &Env, id: &Value) -> PathBuf {
+pub(super) fn journal_path(env: &Env, id: &Value) -> PathBuf {
     env.paper_state()
         .join("sessions")
         .join(id.as_str().unwrap())
         .join("events.jsonl")
 }
 
-async fn wait_for(env: &Env, id: &Value, predicate: impl Fn(&Record) -> bool) -> Record {
+pub(super) async fn wait_for(env: &Env, id: &Value, predicate: impl Fn(&Record) -> bool) -> Record {
     timeout(DEADLINE, async {
         loop {
             if let Ok(records) = Journal::read_path_after(&journal_path(env, id), 0) {
@@ -36,12 +36,12 @@ async fn wait_for(env: &Env, id: &Value, predicate: impl Fn(&Record) -> bool) ->
     .expect("expected journal record")
 }
 
-async fn kill(daemon: Child) {
+pub(super) async fn kill(daemon: Child) {
     signal(&daemon, libc::SIGKILL);
     assert!(!output(daemon).await.status.success());
 }
 
-fn multi(calls: &[(&str, &str, Value)]) -> String {
+pub(super) fn multi(calls: &[(&str, &str, Value)]) -> String {
     let calls: Vec<_> = calls
         .iter()
         .enumerate()
@@ -53,7 +53,7 @@ fn multi(calls: &[(&str, &str, Value)]) -> String {
     ) + &done("tool_calls")
 }
 
-fn ask(deadline: Option<chrono::DateTime<Utc>>) -> Value {
+pub(super) fn ask(deadline: Option<chrono::DateTime<Utc>>) -> Value {
     json!({"deadline":deadline,"questions":[{"prompt":"Which check should be retried?","kind":"single_choice","choices":["unit","lint"]}]})
 }
 
@@ -713,11 +713,13 @@ impl Provider for BudgetProvider {
                 prompt_tokens: 0,
                 completion_tokens: 6,
                 total_tokens: 6,
+                ..Usage::default()
             })),
             Ok(ProviderEvent::Usage(Usage {
                 prompt_tokens: 0,
                 completion_tokens: 12,
                 total_tokens: 12,
+                ..Usage::default()
             })),
             Ok(ProviderEvent::TextDelta(
                 if summary { "memory" } else { "done" }.into(),

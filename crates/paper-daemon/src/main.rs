@@ -1,8 +1,9 @@
 use anyhow::Result;
 use paper_core::config::{Config, Paths};
+use paper_core::route::ProviderId;
 use paper_daemon::server::Server;
-use paper_providers::DeepSeek;
-use std::{env, sync::Arc};
+use paper_providers::{DeepSeek, OpenAi, Provider};
+use std::{collections::HashMap, env, sync::Arc};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio_util::sync::CancellationToken;
 
@@ -17,10 +18,27 @@ async fn main() {
 async fn run() -> Result<()> {
     let paths = Paths::resolve()?;
     let config = Config::load(&paths.config)?;
-    let key = env::var(&config.providers.deepseek.api_key_env)
-        .ok()
-        .filter(|key| !key.is_empty());
-    let provider = Arc::new(DeepSeek::new(&config.providers.deepseek, key.clone())?);
+    let selection = config.selection()?;
+    let task_routes = config.task_routes()?;
+    let key = |name: &str| env::var(name).ok().filter(|key| !key.is_empty());
+    let deepseek_key = key(&config.providers.deepseek.api_key_env);
+    let openai_key = key(&config.providers.openai.api_key_env);
+    let mut providers: HashMap<_, Arc<dyn Provider>> = HashMap::new();
+    if let Some(key) = &deepseek_key {
+        providers.insert(
+            ProviderId::Deepseek,
+            Arc::new(DeepSeek::new(
+                &config.providers.deepseek,
+                Some(key.clone()),
+            )?),
+        );
+    }
+    if let Some(key) = &openai_key {
+        providers.insert(
+            ProviderId::Openai,
+            Arc::new(OpenAi::new(&config.providers.openai, key.clone())?),
+        );
+    }
     let brave_key = config.web.search.as_ref().and_then(|_| {
         env::var(&config.web.brave.api_key_env)
             .ok()
@@ -45,21 +63,29 @@ async fn run() -> Result<()> {
         None => None,
     };
     let web = paper_tools::WebTools::new(brave)?;
-    let secrets = key
+    let secrets = deepseek_key
         .into_iter()
-        .chain(env::var("DEEPSEEK_API_KEY").ok())
+        .chain(openai_key)
+        .chain(key("DEEPSEEK_API_KEY"))
+        .chain(key("OPENAI_API_KEY"))
         .chain(brave_key)
         .collect();
-    let server = Server::bind_with_context(
+    let server = Server::bind_with_routes(
         &paths.socket,
         paths.state,
-        config.defaults.model,
-        provider,
+        selection,
+        providers,
         config.defaults.max_steps,
         secrets,
         config.defaults.context,
     )?
-    .with_web_tools(web);
+    .with_web_tools(web)
+    .with_task_routes(task_routes)
+    .with_pricing(config.pricing)
+    .with_credentials(
+        paths.config.with_file_name("credentials.json"),
+        config.providers,
+    )?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let stop = CancellationToken::new();

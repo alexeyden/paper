@@ -69,7 +69,7 @@ async fn verify_pty_exit(mut terminal: pty::Pty) {
     replay_veter("cleaned", &terminal.raw);
 }
 
-fn replay_veter(mode: &str, raw: &[u8]) {
+pub(super) fn replay_veter(mode: &str, raw: &[u8]) {
     let Some(executable) = std::env::var_os("PAPER_VETER_REPLAY") else {
         return;
     };
@@ -660,4 +660,53 @@ async fn interactive_attach_picker_and_reconnect_preserve_draft() {
     verify_pty_exit(second).await;
     assert_eq!(fixture.await.unwrap().len(), 1);
     stop(daemon).await;
+}
+
+#[tokio::test]
+async fn interactive_model_picker_enter_keeps_the_exact_pinned_plan_selection() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let plan_a = json!({"model":"openai/gpt-fixture","provider":"openai",
+        "auth":"chatgpt_plan","account":"account-a"});
+    let plan_b = json!({"model":"openai/gpt-fixture","provider":"openai",
+        "auth":"chatgpt_plan","account":"account-b"});
+    let api = json!({"model":"openai/gpt-fixture","provider":"openai","auth":"api_key"});
+    notify_fixture(&mut peer, 2, "session.selection", plan_a.clone()).await;
+    terminal
+        .until("pinned plan", |pty| {
+            pty.screen.text("chrome", "ChatGPT plan")
+        })
+        .await;
+
+    // Select A by its full identity when listed, and retain A when discovery omits it.
+    for models in [
+        json!([api.clone(), plan_b.clone(), plan_a.clone()]),
+        json!([api, plan_b]),
+        json!([]),
+    ] {
+        terminal.send(b"\x0f").await;
+        let list = expect_cli_request(&mut peer, "model.list").await;
+        reply_to_cli(&mut peer, &list, json!({"models":models})).await;
+        terminal
+            .until("model picker open", |pty| {
+                pty.screen.text("chrome", "Enter Apply")
+            })
+            .await;
+        terminal.send(b"\r").await;
+        terminal
+            .until("model picker closed", |pty| {
+                !pty.screen.text("chrome", "Enter Apply")
+            })
+            .await;
+        assert!(
+            timeout(Duration::from_millis(100), peer.fill_buf())
+                .await
+                .is_err(),
+            "confirming the pinned selection must not send a model switch"
+        );
+        assert!(terminal.screen.text("chrome", "ChatGPT plan"));
+    }
+
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
 }

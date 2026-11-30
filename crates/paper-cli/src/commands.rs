@@ -1,6 +1,6 @@
 use crate::{
     client::{rpc_failure, write_json, Client},
-    interactive, Daemon, Operation, Selection,
+    interactive, Auth, AuthMode, Daemon, Operation, Selection,
 };
 use anyhow::{bail, ensure, Context, Result};
 use paper_core::{config::Paths, event::Record, session::SessionMeta};
@@ -19,6 +19,11 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
     }
     let mut client = Client::handshake().await?;
     match operation {
+        Operation::Auth { operation } => auth(&mut client, operation).await?,
+        Operation::Doctor => println!(
+            "{}",
+            serde_json::to_string_pretty(&client.call("daemon.status", json!({})).await?)?
+        ),
         Operation::Ls => {
             let value = client.call("session.list", json!({})).await?;
             for meta in session_list(&value)? {
@@ -78,6 +83,104 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
         Operation::Attach { .. } | Operation::Daemon { .. } => unreachable!(),
     }
     Ok(0)
+}
+
+async fn auth(client: &mut Client, operation: Auth) -> Result<()> {
+    let mode = |provider: &str, mode: Option<AuthMode>| {
+        mode.unwrap_or(if provider == "openai" {
+            AuthMode::ChatgptPlan
+        } else {
+            AuthMode::ApiKey
+        })
+    };
+    let (method, params) = match operation {
+        Auth::Status => ("auth.status", json!({})),
+        Auth::Cancel => (
+            "auth.cancel",
+            json!({"provider":"openai","mode":"chatgpt_plan"}),
+        ),
+        Auth::Login {
+            provider,
+            mode: selected,
+            account,
+        } => {
+            paper_core::route::ProviderId::parse(&provider)?;
+            let chosen = mode(&provider, selected);
+            let key = if matches!(chosen, AuthMode::ApiKey) {
+                Some(read_api_key()?)
+            } else {
+                None
+            };
+            (
+                "auth.login",
+                json!({"provider":provider,"mode":chosen,"account":account,"key":key}),
+            )
+        }
+        Auth::Logout {
+            provider,
+            mode: selected,
+            account,
+        } => {
+            let chosen = mode(&provider, selected);
+            (
+                "auth.logout",
+                json!({"provider":provider,"mode":chosen,"account":account}),
+            )
+        }
+    };
+    let result = client.call(method, params).await?;
+    if let Some(url) = result["authorization_url"].as_str() {
+        println!("{url}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    }
+    Ok(())
+}
+
+fn read_api_key() -> Result<String> {
+    use std::{
+        io::{BufRead, Read, Write},
+        os::fd::AsRawFd,
+    };
+    struct Echo<'a>(&'a std::fs::File, libc::termios);
+    impl Drop for Echo<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the tty is still open and the settings were read from this fd.
+            unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSANOW, &self.1) };
+        }
+    }
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("A terminal is required to enter an API key")?;
+    let mut original = std::mem::MaybeUninit::uninit();
+    // SAFETY: tcgetattr initializes the output on success.
+    ensure!(
+        unsafe { libc::tcgetattr(tty.as_raw_fd(), original.as_mut_ptr()) } == 0,
+        "Could not read terminal settings"
+    );
+    let original = unsafe { original.assume_init() };
+    let mut masked = original;
+    masked.c_lflag &= !(libc::ECHO | libc::ISIG);
+    // SAFETY: the tty settings were read from this fd.
+    ensure!(
+        unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSAFLUSH, &masked) } == 0,
+        "Could not mask API key input"
+    );
+    let echo = Echo(&tty, original);
+    (&tty).write_all(b"API key: ")?;
+    let mut key = String::new();
+    let result = std::io::BufReader::new((&tty).take(4097)).read_line(&mut key);
+    drop(echo);
+    (&tty).write_all(b"\n")?;
+    result?;
+    ensure!(
+        key.ends_with('\n'),
+        "API key input is incomplete or too long"
+    );
+    ensure!(!key.contains('\u{3}'), "API key entry interrupted");
+    Ok(key.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 pub(crate) fn status(meta: &SessionMeta) -> &'static str {

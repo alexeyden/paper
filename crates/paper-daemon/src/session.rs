@@ -1,4 +1,5 @@
 use crate::{redact::Redactor, storage::Stored, turn::Worker};
+use paper_core::route::{AuthMode, ProviderId, Route, Selection, TaskClass};
 use paper_core::{
     config::ContextLimits,
     event::{Event, Outcome, Record, Status, Terminal},
@@ -87,6 +88,7 @@ pub(crate) enum Command {
         answers: Vec<Value>,
         reply: Reply,
     },
+    Drain(TurnId, bool, oneshot::Sender<Result<Vec<String>, RpcError>>),
     CheckWaiting(Reply),
     MonitorEvent {
         event: Event,
@@ -115,7 +117,11 @@ pub(crate) enum Command {
 
 #[derive(Clone)]
 pub(crate) struct Settings {
-    pub provider: Arc<dyn Provider>,
+    pub providers: HashMap<ProviderId, Arc<dyn Provider>>,
+    pub auth: Option<Arc<crate::auth::Auth>>,
+    pub provider_configs: Arc<paper_core::config::Providers>,
+    pub pricing: Arc<HashMap<String, paper_core::config::ModelPrice>>,
+    pub task_routes: HashMap<TaskClass, Selection>,
     pub web: paper_tools::WebTools,
     pub state_lock: Arc<File>,
     pub max_steps: usize,
@@ -124,6 +130,110 @@ pub(crate) struct Settings {
     pub redactor: Arc<Redactor>,
     pub dispatch: Arc<Notify>,
     pub clock: crate::schedule::Clock,
+}
+
+impl Settings {
+    pub(crate) fn shell_path(&self) -> Option<OsString> {
+        self.shell_path
+            .as_ref()
+            .filter(|path| !self.redactor.contains_secret(path.as_encoded_bytes()))
+            .cloned()
+    }
+
+    pub(crate) fn select(
+        &self,
+        base: &Selection,
+        provider: Option<&str>,
+        model: Option<&str>,
+        task_class: Option<TaskClass>,
+        auth: Option<AuthMode>,
+        account: Option<&str>,
+    ) -> anyhow::Result<Selection> {
+        let mut selection = if let (None, None, Some(configured)) = (
+            provider,
+            model,
+            task_class.and_then(|class| self.task_routes.get(&class)),
+        ) {
+            configured.clone()
+        } else {
+            Selection::resolve(base, provider, model)?
+        };
+        if selection.route.provider == ProviderId::Openai
+            && base.route.provider != ProviderId::Openai
+        {
+            selection.route.auth = self.provider_configs.openai.auth;
+        }
+        if let Some(auth) = auth {
+            if selection.route.auth != auth {
+                selection.route.auth = auth;
+                selection.route.account = None;
+            }
+        }
+        if let Some(account) = account {
+            anyhow::ensure!(
+                selection.route.auth == AuthMode::ChatgptPlan,
+                "Account requires ChatGPT plan billing"
+            );
+            selection.route.account = Some(account.into());
+        }
+        if selection.route.auth == AuthMode::ChatgptPlan && selection.route.account.is_none() {
+            if selection.route.provider == base.route.provider
+                && base.route.auth == AuthMode::ChatgptPlan
+            {
+                selection.route.account.clone_from(&base.route.account);
+            }
+            if selection.route.account.is_none() {
+                selection.route.account = self.auth.as_ref().and_then(|auth| auth.active());
+            }
+        }
+        self.provider(&selection.route)?;
+        Ok(selection)
+    }
+
+    pub(crate) fn provider(&self, route: &Route) -> anyhow::Result<Arc<dyn Provider>> {
+        if route.auth == AuthMode::ChatgptPlan {
+            anyhow::ensure!(
+                route.provider == ProviderId::Openai,
+                "ChatGPT plan requires OpenAI"
+            );
+            let auth = self
+                .auth
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("ChatGPT sign-in is unavailable"))?;
+            let account = route
+                .account
+                .as_ref()
+                .filter(|id| auth.available(id))
+                .ok_or_else(|| anyhow::anyhow!("Sign in to the selected ChatGPT plan account"))?;
+            return Ok(Arc::new(crate::auth::PlanProvider {
+                auth: auth.clone(),
+                account: account.clone(),
+                idle_secs: self.provider_configs.openai.idle_timeout_secs,
+            }));
+        }
+        anyhow::ensure!(
+            route.account.is_none(),
+            "Account requires ChatGPT plan billing"
+        );
+        if let Some(key) = self.auth.as_ref().and_then(|auth| auth.key(route.provider)) {
+            return match route.provider {
+                ProviderId::Deepseek => Ok(Arc::new(paper_providers::DeepSeek::new(
+                    &self.provider_configs.deepseek,
+                    Some(key),
+                )?)),
+                ProviderId::Openai => Ok(Arc::new(paper_providers::OpenAi::new(
+                    &self.provider_configs.openai,
+                    key,
+                )?)),
+            };
+        }
+        self.providers.get(&route.provider).cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing {} API key in the daemon environment",
+                route.provider.name()
+            )
+        })
+    }
 }
 
 struct Active {
@@ -147,37 +257,65 @@ impl Session {
         id: SessionId,
         state: &Path,
         cwd: &Path,
-        model: &str,
+        selection: &Selection,
         name: Option<String>,
+        policy: Option<paper_core::peer::ChildPolicy>,
         settings: Settings,
         catalog: Arc<Mutex<Catalog>>,
     ) -> Result<(), RpcError> {
+        let model = &selection.model;
         let cwd = cwd
             .to_str()
             .ok_or_else(|| RpcError::new(-32602, "cwd must be valid UTF-8"))?;
-        if settings.redactor.text(cwd) != cwd || settings.redactor.text(model) != model {
+        if settings.redactor.text(cwd) != cwd || settings.redactor.text(model) != *model {
             return Err(RpcError::new(
                 -32602,
                 "cwd and model must be persistable without credentials",
             ));
         }
-        let mut journal = Journal::create(state, id.clone()).map_err(storage_error)?;
+        let staging = policy
+            .as_ref()
+            .map(|_| state.join(format!(".spawn-{}", uuid::Uuid::new_v4().simple())));
+        let mut journal = Journal::create(staging.as_deref().unwrap_or(state), id.clone())
+            .map_err(storage_error)?;
         let creation = Event::SessionCreated {
             cwd: cwd.into(),
-            model: model.into(),
+            model: model.clone(),
+            route: (selection.route != Route::default()).then(|| selection.route.clone()),
         };
         journal.append(None, creation).map_err(storage_error)?;
         // Keep the legacy two-record creation shape for clients without a name.
         let event = match name {
             Some(name) => Event::SessionMetadata {
                 name: settings.redactor.text(&name),
-                provider: "deepseek".into(),
+                provider: selection.route.provider.name().into(),
             },
             None => Event::SessionStatus {
                 status: Status::Idle,
             },
         };
         journal.append(None, event).map_err(storage_error)?;
+        if let Some(policy) = policy {
+            journal
+                .append(None, Event::ChildPolicy(policy))
+                .map_err(storage_error)?;
+            journal.sync().map_err(storage_error)?;
+            let sessions = state.join("sessions");
+            std::fs::rename(journal.directory(), sessions.join(&id.0)).map_err(storage_error)?;
+            File::open(&sessions)
+                .and_then(|f| f.sync_all())
+                .map_err(storage_error)?;
+            drop(journal);
+            let mut stored = Stored::load(state, id, None).map_err(storage_error)?;
+            stored
+                .index(&mut catalog.lock().expect("catalog"))
+                .map_err(storage_error)?;
+            if let Some(dir) = staging {
+                let _ = std::fs::remove_dir(dir.join("sessions"));
+                let _ = std::fs::remove_dir(dir);
+            }
+            return Ok(());
+        }
         let mut stored = Stored::read(journal).map_err(storage_error)?;
         stored
             .index(&mut catalog.lock().expect("catalog"))
@@ -319,9 +457,12 @@ impl Session {
             } => {
                 let reader = self.stored.journal.reader();
                 let source = self.stored.meta.id.clone();
+                let policy = self.stored.meta.policy.clone();
                 let catalog = self.catalog.clone();
                 background.spawn_blocking(move || {
-                    let _ = reply.send(Self::fork(&reader, source, through, &state, &catalog));
+                    let _ = reply.send(Self::fork(
+                        &reader, source, policy, through, &state, &catalog,
+                    ));
                 });
             }
             Command::Prompt {
@@ -419,6 +560,18 @@ impl Session {
             Command::MonitorEvent { event, reply } => {
                 let _ = reply.send(self.append(None, event).map(|_| json!(null)));
             }
+            Command::Drain(turn, incorporate, reply) => {
+                let cancelled = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.cancel.is_cancelled());
+                let result = if cancelled || shutting_down {
+                    Ok(Vec::new())
+                } else {
+                    self.drain_messages(&turn, incorporate)
+                };
+                let _ = reply.send(result);
+            }
             Command::CheckWaiting(reply) => {
                 let result = sender
                     .upgrade()
@@ -442,6 +595,32 @@ impl Session {
             }
             Command::Persist { id, event, ack } => {
                 let result = if self.matches(&id) {
+                    if let Event::ToolStarted {
+                        name, arguments, ..
+                    } = &event
+                    {
+                        if name.starts_with("fs.")
+                            && self
+                                .stored
+                                .meta
+                                .policy
+                                .as_ref()
+                                .is_none_or(|p| p.tools.contains(name))
+                        {
+                            let write = matches!(name.as_str(), "fs.write" | "fs.edit");
+                            let path = arguments["path"].as_str().or_else(|| {
+                                matches!(name.as_str(), "fs.grep" | "fs.glob" | "fs.list")
+                                    .then_some(".")
+                            });
+                            if let Some(path) = path.filter(|p| !p.is_empty()) {
+                                if let Err(error) =
+                                    self.path_action(path, write.then_some("file"), "write")
+                                {
+                                    eprintln!("paperd: advisory claim check: {}", error.message);
+                                }
+                            }
+                        }
+                    }
                     self.append(Some(id), event)
                         .map(|record| record.seq)
                         .map_err(|_| ())
@@ -540,7 +719,7 @@ impl Session {
                     "Use paged attach for this session history",
                 ));
             }
-            events
+            events.into_iter().map(public_record).collect()
         };
         let preferences = if paged {
             self.catalog
@@ -588,18 +767,31 @@ impl Session {
         let accepted = self.stored.submission(&input.id.0).map_err(storage_error)?;
         let turn = match accepted {
             Some(turn) => Some(turn),
-            None if self.stored.meta.archived
+            None if input.source.display_only()
+                || self.stored.meta.archived
                 || input.source.goal_id().is_some_and(|goal_id| {
                     !self.stored.goal().is_some_and(|goal| {
                         &goal.id == goal_id && goal.status == paper_core::work::GoalStatus::Active
                     })
                 }) =>
             {
+                if matches!(input.source, InputSource::Message { .. }) && !self.stored.meta.archived
+                {
+                    self.display_message(&input, None)?;
+                }
                 None
             }
             None => {
+                if self.active.is_some() || self.stored.waiting().is_some() {
+                    return Err(RpcError::new(-32002, "Session is busy"));
+                }
+                let receipt_turn = match &input.source {
+                    InputSource::Message { id, .. } => Some(TurnId(format!("turn_{}", id.0))),
+                    _ => None,
+                };
+                let text = self.display_message(&input, receipt_turn)?;
                 let result = self.prompt(
-                    input.text.clone(),
+                    text,
                     Some(input.id.0.clone()),
                     Some(input.source.clone()),
                     sender,
@@ -632,6 +824,7 @@ impl Session {
         }
         self.settings.redactor.value(&mut args);
         match method {
+            name if name.starts_with("agent.") => self.peer_operation(method, args, start_seq),
             "shell.monitor" => self.monitor_operation(args, start_seq),
             "schedule.create" | "schedule.delete" => {
                 self.schedule_operation(method, args, start_seq)
@@ -673,10 +866,20 @@ impl Session {
             return Err(RpcError::new(-32602, "Prompt must not be empty"));
         }
         let history = self.stored.history().map_err(storage_error)?;
-        let id = TurnId::fresh();
+        let id = if submission
+            .as_ref()
+            .is_some_and(|s| s == &format!("input_task_{}", self.stored.meta.id.0))
+        {
+            TurnId(format!("turn_task_{}", self.stored.meta.id.0))
+        } else if let Some(InputSource::Message { id, .. }) = &source {
+            TurnId(format!("turn_{}", id.0))
+        } else {
+            TurnId::fresh()
+        };
         let text = self.settings.redactor.text(&text);
         let current = vec![paper_providers::Message::User(text.clone())];
         let goal = source.as_ref().and_then(|source| source.goal_id().cloned());
+        let user_prompt = source.is_none();
         let accepted = match (submission, source) {
             (Some(submission_id), Some(source)) => Event::InputAccepted {
                 submission_id,
@@ -690,6 +893,14 @@ impl Session {
             _ => Event::UserPrompt { text },
         };
         self.append(Some(id.clone()), accepted)?;
+        if user_prompt {
+            self.catalog
+                .lock()
+                .expect("catalog")
+                .reset_exchanges(&self.stored.meta.id)
+                .map_err(storage_error)?;
+        }
+
         self.append(Some(id.clone()), Event::TurnStarted {})?;
         self.append(
             Some(id.clone()),
@@ -720,16 +931,22 @@ impl Session {
             cancel: cancel.clone(),
         });
         Worker {
+            allowed: self.stored.meta.policy.as_ref().map(|p| p.tools.clone()),
             goal,
             resume_pending: std::sync::atomic::AtomicBool::new(self.stored.waiting().is_some()),
             id: id.clone(),
             cwd: self.stored.meta.cwd.clone().into(),
             model: self.stored.meta.model.clone(),
+            selection: self.stored.meta.selection(),
+            price: (self.stored.meta.route.auth == AuthMode::ApiKey)
+                .then(|| self.settings.pricing.get(&self.stored.meta.model))
+                .flatten()
+                .cloned(),
             max_steps: self.settings.max_steps,
             context_window: self.settings.context.window(&self.stored.meta.model),
             compaction_threshold: self.settings.context.compaction_threshold,
-            shell_path: self.settings.shell_path.clone(),
-            provider: self.settings.provider.clone(),
+            shell_path: self.settings.shell_path(),
+            provider: self.settings.provider(&self.stored.meta.route),
             web: self.settings.web.clone(),
             redactor: self.settings.redactor.clone(),
             cancel,
@@ -789,6 +1006,11 @@ impl Session {
                 resolution: proposed.clone(),
             },
         )?;
+        self.catalog
+            .lock()
+            .expect("catalog")
+            .reset_exchanges(&self.stored.meta.id)
+            .map_err(storage_error)?;
         self.check_waiting(sender)?;
         Ok(json!({"question_id":id,"resolution":proposed}))
     }
@@ -872,7 +1094,10 @@ impl Session {
         }
         let barrier = matches!(
             event,
-            Event::UserPrompt { .. }
+            Event::PeerReceived(_)
+                | Event::PeerIncorporated { .. }
+                | Event::ClaimWarning { .. }
+                | Event::UserPrompt { .. }
                 | Event::PromptAccepted { .. }
                 | Event::InputAccepted { .. }
                 | Event::MonitorChanged(_)
@@ -890,6 +1115,7 @@ impl Session {
                 | Event::RoundCommitted { .. }
                 | Event::TurnCompleted(_)
                 | Event::TurnFailed(_)
+                | Event::SessionSelection(_)
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {
                     status: Status::Busy
@@ -898,7 +1124,11 @@ impl Session {
         );
         let index = matches!(
             event,
-            Event::TurnCompleted(_)
+            Event::PeerReceived(_)
+                | Event::PeerIncorporated { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolCompleted { .. }
+                | Event::TurnCompleted(_)
                 | Event::MonitorChanged(_)
                 | Event::GoalChanged(_)
                 | Event::GoalRequestCharged { .. }
@@ -906,6 +1136,7 @@ impl Session {
                 | Event::QuestionResolved { .. }
                 | Event::QuestionContinued {}
                 | Event::TurnFailed(_)
+                | Event::SessionSelection(_)
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {
                     status: Status::Busy
@@ -914,7 +1145,10 @@ impl Session {
         );
         let memory = matches!(event, Event::ContextCompacted { .. });
         let result = (|| {
-            let record = self.stored.journal.append(id.clone(), event)?;
+            let record =
+                self.stored
+                    .journal
+                    .append_at(id.clone(), event, (self.settings.clock)())?;
             if barrier {
                 self.stored.journal.sync()?;
             }
@@ -930,7 +1164,10 @@ impl Session {
         })();
         match result {
             Ok(record) => {
-                self.publish(notification("session.event", json!(record)));
+                self.publish(notification(
+                    "session.event",
+                    json!(public_record(record.clone())),
+                ));
                 Ok(record)
             }
             Err(error) => {
@@ -961,7 +1198,10 @@ impl Session {
                 }
             })
             .map_err(storage_error)?;
-        Ok(json!({"events":events,"through":events.last().map_or(after, |record| record.seq)}))
+        let through = events.last().map_or(after, |record| record.seq);
+        Ok(
+            json!({"events": events.into_iter().map(public_record).collect::<Vec<_>>(), "through": through}),
+        )
     }
 
     fn archive(&mut self, archived: bool) -> Result<(), RpcError> {
@@ -982,6 +1222,7 @@ impl Session {
     fn fork(
         reader: &JournalReader,
         source_id: SessionId,
+        policy: Option<paper_core::peer::ChildPolicy>,
         through: u64,
         state: &Path,
         catalog: &Mutex<Catalog>,
@@ -999,6 +1240,11 @@ impl Session {
         let result = (|| {
             let journal = reader.copy_prefix(&staging, id.clone(), through)?;
             let mut fork = Stored::read(journal)?;
+            if let Some(mut policy) = policy {
+                policy.parent = None;
+                let record = fork.journal.append(None, Event::ChildPolicy(policy))?;
+                fork.record(&record)?;
+            }
             let provenance = Provenance {
                 source_id,
                 through_seq: through,
@@ -1058,4 +1304,9 @@ impl Session {
 
 pub(crate) fn storage_error(error: impl std::fmt::Display) -> RpcError {
     RpcError::new(-32003, format!("Session journal storage error: {error}"))
+}
+
+fn public_record(mut record: paper_core::event::Record) -> paper_core::event::Record {
+    record.hide_provider_state();
+    record
 }

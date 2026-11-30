@@ -324,6 +324,13 @@ enum Response {
 }
 
 async fn mock(responses: Vec<Response>) -> (String, JoinHandle<Vec<Value>>) {
+    mock_at("POST /v1/chat/completions HTTP/1.1\r\n", responses).await
+}
+
+async fn mock_at(
+    request_line: &'static str,
+    responses: Vec<Response>,
+) -> (String, JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -334,7 +341,7 @@ async fn mock(responses: Vec<Response>) -> (String, JoinHandle<Vec<Value>>) {
                 .expect("missing HTTP request")
                 .unwrap();
             let mut socket = BufReader::new(socket);
-            requests.push(read_request(&mut socket).await);
+            requests.push(read_request(&mut socket, request_line).await);
             let socket = socket.get_mut();
             match response {
                 Response::Status(status) => {
@@ -374,10 +381,10 @@ async fn mock(responses: Vec<Response>) -> (String, JoinHandle<Vec<Value>>) {
     (url, task)
 }
 
-async fn read_request(socket: &mut BufReader<TcpStream>) -> Value {
+async fn read_request(socket: &mut BufReader<TcpStream>, request_line: &str) -> Value {
     let mut line = String::new();
     socket.read_line(&mut line).await.unwrap();
-    assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
+    assert_eq!(line, request_line);
     let mut length = None;
     let mut auth = None;
     loop {
@@ -984,3 +991,9 @@ async fn json_interrupt_reports_unknown_daemon_outcome() {
 
 #[path = "support/m3.rs"]
 mod m3;
+
+#[path = "support/m4.rs"]
+mod m4;
+
+#[path = "support/m5.rs"]
+mod m5;

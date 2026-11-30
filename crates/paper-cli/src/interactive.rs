@@ -238,6 +238,9 @@ struct App {
     connecting: bool,
     connected: bool,
     stream_closed: bool,
+    agents: Option<(Vec<Value>, usize)>,
+    send_pending: bool,
+    sending: Option<(String, SessionId)>,
     picker: Option<(Vec<SessionMeta>, usize)>,
     retry: Option<(SessionId, String)>,
     sheet_focus: bool,
@@ -245,6 +248,7 @@ struct App {
     dirty: bool,
     interrupt: Option<Instant>,
     notice: Option<String>,
+    models: Option<(Vec<paper_core::route::Selection>, usize)>,
 }
 
 impl App {
@@ -270,6 +274,9 @@ impl App {
             connecting: false,
             connected: true,
             stream_closed: false,
+            agents: None,
+            send_pending: false,
+            sending: None,
             picker: None,
             retry: None,
             sheet_focus: false,
@@ -277,6 +284,7 @@ impl App {
             dirty: true,
             interrupt: None,
             notice: None,
+            models: None,
         }
     }
 
@@ -296,6 +304,7 @@ impl App {
     }
 
     fn disconnect(&mut self, message: impl Into<String>) {
+        self.send_pending = false;
         self.connected = false;
         self.notice = Some(message.into());
         if let Turn::Pending { deadline, .. } = &mut self.turn {
@@ -359,25 +368,33 @@ impl App {
                     self.notice = Some(error.to_string());
                 }
             }
-            Message::Operation(method, result) => match result {
-                Ok(value) => {
-                    self.notice = None;
-                    if method != "session.answer" {
-                        self.show_operation(method, value);
+            Message::Operation(method, result) => {
+                if method == "agent.send" {
+                    self.send_pending = false;
+                }
+                match result {
+                    Ok(value) => {
+                        self.notice = None;
+                        if method != "session.answer" {
+                            self.show_operation(method, value);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(answer) = &mut self.answer {
+                            answer.pending = false;
+                        }
+                        self.notice = Some(error.to_string());
                     }
                 }
-                Err(error) => {
-                    if let Some(answer) = &mut self.answer {
-                        answer.pending = false;
-                    }
-                    self.notice = Some(error.to_string());
-                }
-            },
+            }
             Message::PreferenceError(error) => self.notice = Some(error.to_string()),
             Message::Open { result, created } => {
                 self.connecting = false;
                 match result {
                     Ok(opened) => {
+                        self.agents = None;
+                        self.send_pending = false;
+                        self.sending = None;
                         self.transcript = opened.transcript;
                         self.composer = Composer::default();
                         self.viewport = Viewport::default();
@@ -576,7 +593,80 @@ impl App {
     }
 
     fn show_operation(&mut self, method: &str, value: Value) {
-        if let Some(items) = value["schedules"].as_array() {
+        if method == "model.list" {
+            match serde_json::from_value::<Vec<paper_core::route::Selection>>(
+                value["models"].clone(),
+            ) {
+                Ok(mut models) if !models.is_empty() || !self.transcript.model.is_empty() => {
+                    let current = paper_core::route::Selection {
+                        model: self.transcript.model.clone(),
+                        route: self.transcript.route.clone(),
+                    };
+                    let selected = models
+                        .iter()
+                        .position(|model| *model == current)
+                        .unwrap_or_else(|| {
+                            if !current.model.is_empty() {
+                                models.insert(0, current);
+                            }
+                            0
+                        });
+                    self.models = Some((models, selected));
+                }
+                _ => {
+                    self.notice = Some(
+                        value["errors"]
+                            .as_array()
+                            .and_then(|errors| errors.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("No configured models")
+                            .into(),
+                    )
+                }
+            }
+        } else if method.starts_with("auth.") {
+            let lines = if let Some(url) = value["authorization_url"].as_str() {
+                let mut lines = vec!["Open this URL in a browser to continue.".into()];
+                lines.extend(layout::hard_wrap(url, usize::from(self.width)));
+                lines
+            } else {
+                serde_json::to_string_pretty(&value)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            };
+            self.info = Some(("Authentication".into(), lines, 0));
+        } else if method == "session.model" {
+            self.notice = Some(format!(
+                "Selected {}",
+                str_field(&value["selection"], "model")
+            ));
+        } else if method == "agent.list" {
+            let rows = value["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["id"] != self.transcript.session.0)
+                .cloned()
+                .collect::<Vec<_>>();
+            if rows.is_empty() {
+                self.notice = Some("No matching peers".into())
+            } else {
+                self.agents = Some((rows, 0))
+            }
+        } else if method == "agent.send" {
+            if let Some((draft, _)) = self.sending.take() {
+                if matches!(value["disposition"].as_str(), Some("queued" | "duplicate")) {
+                    self.composer.accepted(draft);
+                }
+            }
+            self.notice = Some(format!(
+                "Message {} {}",
+                str_field(&value, "disposition"),
+                str_field(&value, "id")
+            ));
+        } else if let Some(items) = value["schedules"].as_array() {
             let mut rows: Vec<_> = items
                 .iter()
                 .map(|item| {
@@ -671,6 +761,57 @@ impl App {
     fn submit(&mut self, live: &Live) -> bool {
         let draft = self.composer.draft.trim().to_owned();
         if self.connected && !self.connecting {
+            if draft == "/model" {
+                if self.dispatch(
+                    live,
+                    Command::Operation {
+                        method: "model.list",
+                        args: json!({}),
+                    },
+                ) {
+                    self.composer.accepted(self.composer.draft.clone());
+                }
+                return false;
+            }
+            if draft == "/agents" || draft.starts_with("/agents ") {
+                let name = draft.strip_prefix("/agents").unwrap_or("").trim();
+                self.dispatch(live, Command::Agents(name.to_owned()));
+                return false;
+            }
+            if let Some(addressed) = draft.strip_prefix("@agent:") {
+                if self.send_pending {
+                    return false;
+                }
+                if let Some((target, body)) = addressed.split_once(char::is_whitespace) {
+                    let (to, reply) = target
+                        .split_once('#')
+                        .map_or((target, None), |(to, id)| (to, Some(id)));
+                    let operation = self
+                        .sending
+                        .as_ref()
+                        .filter(|(old, _)| old == &self.composer.draft)
+                        .map(|(_, id)| id.clone())
+                        .unwrap_or_else(SessionId::fresh);
+                    let paths: Vec<_> = body
+                        .split_whitespace()
+                        .filter_map(|w| w.strip_prefix('@'))
+                        .collect();
+                    let args = json!({"to":to,"replyTo":reply,"summary":body.lines().next().unwrap_or("").chars().take(80).collect::<String>(),"body":body,"operation_id":operation,"paths":paths});
+                    if self.dispatch(
+                        live,
+                        Command::Operation {
+                            method: "agent.send",
+                            args,
+                        },
+                    ) {
+                        self.send_pending = true;
+                        self.sending = Some((self.composer.draft.clone(), operation));
+                    }
+                } else {
+                    self.notice = Some("Add a message after the recipient".into())
+                }
+                return false;
+            }
             match background_command(&draft) {
                 Some(Ok((method, args))) => {
                     if self.dispatch(live, Command::Operation { method, args }) {
@@ -746,6 +887,55 @@ impl App {
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
+            if let Some((models, index)) = &mut self.models {
+                match key {
+                    Key::Escape | Key::Ctrl('c') => self.models = None,
+                    Key::Up => *index = index.saturating_sub(1),
+                    Key::Down => *index = (*index + 1).min(models.len() - 1),
+                    Key::Enter => {
+                        let selection = models[*index].clone();
+                        self.models = None;
+                        if selection.model != self.transcript.model
+                            || selection.route != self.transcript.route
+                        {
+                            self.dispatch(
+                                live,
+                                Command::Operation {
+                                    method: "session.model",
+                                    args: json!({"model":selection.model,"auth":selection.route.auth,"account":selection.route.account}),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if matches!(key, Key::Ctrl('o')) {
+                self.dispatch(
+                    live,
+                    Command::Operation {
+                        method: "model.list",
+                        args: json!({}),
+                    },
+                );
+                continue;
+            }
+            if let Some((rows, index)) = &mut self.agents {
+                match key {
+                    Key::Escape | Key::Ctrl('c') => self.agents = None,
+                    Key::Up => *index = index.saturating_sub(1),
+                    Key::Down => *index = (*index + 1).min(rows.len() - 1),
+                    Key::Enter => {
+                        let id = str_field(&rows[*index], "id").to_owned();
+                        self.composer.address(&id, None);
+                        self.agents = None;
+                        self.sheet_focus = false;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let Some((_, lines, offset)) = &mut self.info {
                 match key {
                     Key::Up => *offset = offset.saturating_sub(1),
@@ -793,6 +983,19 @@ impl App {
                     self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT);
                 }
                 Key::Escape => self.cancel(live),
+                Key::Tab
+                    if !self.sheet_focus
+                        && self.composer.draft.starts_with("@agent")
+                        && !self.composer.draft.contains(char::is_whitespace) =>
+                {
+                    let name = self
+                        .composer
+                        .draft
+                        .trim_start_matches("@agent")
+                        .trim_start_matches(':')
+                        .to_owned();
+                    self.dispatch(live, Command::Agents(name.to_owned()));
+                }
                 Key::Tab
                     if !self.sheet_focus
                         && !self.connecting
@@ -880,6 +1083,15 @@ impl App {
                 for ch in text.chars() {
                     let scroll = self.viewport.scroll();
                     match ch {
+                        'r' => {
+                            if let Some((sender, id)) = self
+                                .selected
+                                .and_then(|i| self.transcript.peer_blocks.get(&i))
+                            {
+                                self.composer.address(&sender.0, Some(&id.0));
+                                self.sheet_focus = false;
+                            }
+                        }
                         'j' => self.scroll(scroll + 1.0),
                         'k' => self.scroll(scroll - 1.0),
                         'g' => self.scroll(0.0),
@@ -1064,8 +1276,112 @@ impl App {
         editor: &[String],
         caret: [usize; 2],
     ) -> Vec<Draw> {
+        if let Some((models, index)) = &self.models {
+            let title = format!(
+                "Model · {} · {}",
+                self.transcript.model,
+                self.transcript.route.auth.label()
+            );
+            return paint_picker(
+                page,
+                rows,
+                self.theme,
+                &title,
+                "↑/↓ Select   Enter Apply   Esc Close",
+                models.len(),
+                *index,
+                |i| {
+                    let selection = &models[i];
+                    PickerRow {
+                        name: selection.model.clone(),
+                        right: selection.route.auth.label().into(),
+                        path: String::new(),
+                        detail: String::new(),
+                        compact: selection.route.auth.label().into(),
+                    }
+                },
+            );
+        }
+        if let Some((agents, index)) = &self.agents {
+            return paint_picker(
+                page,
+                rows,
+                self.theme,
+                "Agents",
+                "↑/↓ Select   Enter Address   Esc Cancel",
+                agents.len(),
+                *index,
+                |i| {
+                    let a = &agents[i];
+                    let cwd = str_field(a, "cwd");
+                    let id = str_field(a, "id");
+                    let name = str_field(a, "name");
+                    let short = short_session_id(id);
+                    let label = if name == id {
+                        directory_name(cwd)
+                    } else {
+                        name
+                    };
+                    let mut metadata = vec![cwd.to_owned()];
+                    if let Some(tool) = a["currentTool"].as_str() {
+                        metadata.push(tool.to_owned());
+                    }
+                    if let Some(parent) = a["parent"].as_str() {
+                        metadata.push(format!("Parent {}", short_session_id(parent)));
+                    }
+                    for claim in a["claims"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["path"].as_str())
+                    {
+                        metadata.push(format!("Claim {claim}"));
+                    }
+                    PickerRow {
+                        name: format!("{label} · {short}"),
+                        right: str_field(a, "status").into(),
+                        path: metadata.join(" · "),
+                        detail: String::new(),
+                        compact: String::new(),
+                    }
+                },
+            );
+        }
         if let Some((sessions, selected)) = &self.picker {
-            return paint_picker(page, rows, self.theme, sessions, *selected);
+            return paint_picker(
+                page,
+                rows,
+                self.theme,
+                "Resume session",
+                "↑/↓ Select   Enter Open   Esc Close",
+                sessions.len(),
+                *selected,
+                |i| {
+                    let meta = &sessions[i];
+                    let status = commands::status(meta);
+                    let model = meta.model.strip_prefix("deepseek/").unwrap_or(&meta.model);
+                    let name = if meta.name == meta.id.0 {
+                        format!(
+                            "{} · {}",
+                            directory_name(&meta.cwd),
+                            short_session_id(&meta.id.0)
+                        )
+                    } else {
+                        meta.name.clone()
+                    };
+                    PickerRow {
+                        name,
+                        right: if page.width >= 40 {
+                            meta.updated_at.format("%Y-%m-%d %H:%M").to_string()
+                        } else {
+                            String::new()
+                        },
+                        path: meta.cwd.clone(),
+                        detail: format!("{model} · {status}"),
+                        compact: format!("{status} · {model}"),
+                    }
+                },
+            );
         }
         if let Some((title, lines, offset)) = &self.info {
             return paint_dialog(
@@ -1164,13 +1480,27 @@ impl App {
             format!("{status} · Press Ctrl+C again to exit")
         } else if let Some(details) = details {
             format!("{status} · {details}")
-        } else if let Some(usage) = &self.transcript.usage {
+        } else if let Some(usage) = self.transcript.usage.as_ref().filter(|usage| {
+            usage.selection.as_ref().is_none_or(|selection| {
+                selection.model == self.transcript.model && selection.route == self.transcript.route
+            })
+        }) {
+            let estimate = usage
+                .cost_estimate
+                .as_ref()
+                .map_or_else(String::new, |cost| format!(" · ≈${:.6}", cost.usd));
             format!(
-                "{status} · {} · {} tokens",
-                self.transcript.model, usage.total_tokens
+                "{status} · {} · {} · {} tokens{estimate}",
+                self.transcript.model,
+                self.transcript.route.auth.label(),
+                usage.total_tokens
             )
         } else if !self.transcript.model.is_empty() {
-            format!("{status} · {}", self.transcript.model)
+            format!(
+                "{status} · {} · {}",
+                self.transcript.model,
+                self.transcript.route.auth.label()
+            )
         } else {
             status.into()
         };
@@ -1218,12 +1548,18 @@ impl App {
                 color: self.theme.accent,
             });
         }
-        let help = if self.sheet_focus {
+        let help = if self.sheet_focus
+            && self
+                .selected
+                .is_some_and(|i| self.transcript.peer_blocks.contains_key(&i))
+        {
+            "Message · r Reply · Enter Expand · c Copy · Tab Prompt"
+        } else if self.sheet_focus {
             "Sheet · ↑/↓ Select · Enter Expand · c Copy · Tab Prompt"
         } else if self.busy() {
             "Prompt · Esc Cancel · Tab Sheet · /quit"
         } else {
-            "Prompt · Ctrl+J Newline · Tab Sheet / @file · /resume · /new · /quit"
+            "Prompt · Ctrl+J Newline · Tab Sheet / @file · /model · /agents · /resume · /new · /quit"
         };
         if f32::from(rows) - top >= 3.0 {
             commands.push(paint::text(
@@ -1255,6 +1591,29 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
     let (command, tail) = draft.split_once(' ').unwrap_or((draft, ""));
     let tail = tail.trim();
     Some(match command {
+        "/auth" => match tail.split_once(' ').unwrap_or((tail, "")) {
+            ("" | "status", "") => Ok(("auth.status", json!({}))),
+            (action @ ("login" | "logout"), account) => Ok((
+                if action == "login" {
+                    "auth.login"
+                } else {
+                    "auth.logout"
+                },
+                json!({"provider":"openai","mode":"chatgpt_plan","account":(!account.trim().is_empty()).then_some(account.trim())}),
+            )),
+            ("cancel", "") => Ok((
+                "auth.cancel",
+                json!({"provider":"openai","mode":"chatgpt_plan"}),
+            )),
+            _ => Err(
+                "Use /auth status, /auth login [ACCOUNT], /auth logout [ACCOUNT] or /auth cancel",
+            ),
+        },
+        "/model" if tail.starts_with("task ") => Ok((
+            "session.model",
+            json!({"task_class":tail[5..].trim().replace('-', "_")}),
+        )),
+        "/model" if !tail.is_empty() => Ok(("session.model", json!({"model":tail}))),
         "/cron" => match tail.split_once(' ').unwrap_or((tail, "")) {
             ("" | "list", "") => Ok(("schedule.list", json!({}))),
             ("delete", id) if !id.is_empty() => Ok(("schedule.delete", json!({"id":id.trim()}))),
@@ -1362,12 +1721,38 @@ fn paint_dialog<'a>(
     draws
 }
 
+fn directory_name(cwd: &str) -> &str {
+    Path::new(cwd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cwd)
+}
+
+fn short_session_id(id: &str) -> String {
+    id.strip_prefix("ses_")
+        .unwrap_or(id)
+        .chars()
+        .take(8)
+        .collect()
+}
+
+struct PickerRow {
+    name: String,
+    right: String,
+    path: String,
+    detail: String,
+    compact: String,
+}
+
 fn paint_picker(
     page: Page,
     rows: u16,
     theme: Theme,
-    sessions: &[SessionMeta],
+    title: &str,
+    footer_text: &str,
+    count: usize,
     selected: usize,
+    row: impl Fn(usize) -> PickerRow,
 ) -> Vec<Draw> {
     let margin = page.x.min(1.0);
     let card_x = page.x - margin;
@@ -1383,7 +1768,7 @@ fn paint_picker(
         },
         paint::text(
             [page.x, 0.25],
-            layout::elide("Resume session", page.width),
+            layout::elide(title, page.width),
             theme.ink,
             false,
         ),
@@ -1403,7 +1788,8 @@ fn paint_picker(
     let visible = usize::from(rows.saturating_sub(top + footer) / row_height);
     let first = selected.saturating_sub(visible.saturating_sub(1));
     let right = page.x + page.width as f32;
-    for (index, meta) in sessions.iter().enumerate().skip(first).take(visible) {
+    for index in (first..count).take(visible) {
+        let item = row(index);
         let y = f32::from(top) + (index - first) as f32 * f32::from(row_height);
         let highlighted = index == selected;
         if highlighted {
@@ -1418,56 +1804,52 @@ fn paint_picker(
                 },
             ]);
         }
-        let name = if meta.name == meta.id.0 {
-            let directory = Path::new(&meta.cwd)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&meta.cwd);
-            let short: String = meta
-                .id
-                .0
-                .strip_prefix("ses_")
-                .unwrap_or(&meta.id.0)
-                .chars()
-                .take(8)
-                .collect();
-            format!("{directory} · {short}")
-        } else {
-            meta.name.clone()
-        };
-        let date = meta.updated_at.format("%Y-%m-%d %H:%M").to_string();
-        let show_date = page.width >= 40;
-        let name_width = if show_date {
-            page.width - date.len() - 2
+        let show_right = !item.right.is_empty() && page.width >= item.right.width() + 6;
+        let name_width = if show_right {
+            page.width - item.right.width() - 2
         } else {
             page.width
         };
         draws.push(paint::text(
             [page.x, y + 0.12],
-            layout::elide(&name, name_width),
+            layout::elide(&item.name, name_width),
             if highlighted { theme.accent } else { theme.ink },
             false,
         ));
-        if show_date {
-            draws.push(paint::text([right, y + 0.12], date, theme.muted, true));
+        if show_right {
+            draws.push(paint::text(
+                [right, y + 0.12],
+                item.right,
+                theme.muted,
+                true,
+            ));
         }
         if spacious {
-            let status = commands::status(meta);
-            let model = meta.model.strip_prefix("deepseek/").unwrap_or(&meta.model);
-            let details = format!("{model} · {status}");
-            let details_width = details.width();
-            if page.width >= details_width + 14 {
+            let details_width = item.detail.width();
+            if item.detail.is_empty() {
                 draws.push(paint::text(
                     [page.x, y + 1.1],
-                    path_tail(&meta.cwd, page.width - details_width - 2),
+                    layout::elide(&item.path, page.width),
                     theme.muted,
                     false,
                 ));
-                draws.push(paint::text([right, y + 1.1], details, theme.muted, true));
+            } else if page.width >= details_width + 14 {
+                draws.push(paint::text(
+                    [page.x, y + 1.1],
+                    path_tail(&item.path, page.width - details_width - 2),
+                    theme.muted,
+                    false,
+                ));
+                draws.push(paint::text(
+                    [right, y + 1.1],
+                    item.detail,
+                    theme.muted,
+                    true,
+                ));
             } else {
                 draws.push(paint::text(
                     [page.x, y + 1.1],
-                    layout::elide(&format!("{status} · {model}"), page.width),
+                    layout::elide(&item.compact, page.width),
                     theme.muted,
                     false,
                 ));
@@ -1482,7 +1864,7 @@ fn paint_picker(
         });
         draws.push(paint::text(
             [page.x, y],
-            layout::elide("↑/↓ Select   Enter Open   Esc Close", page.width),
+            layout::elide(footer_text, page.width),
             theme.muted,
             false,
         ));

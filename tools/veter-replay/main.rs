@@ -55,6 +55,15 @@ fn main() {
     assert_eq!(elements[0].id.as_deref(), Some("foreign.sheet"));
     assert!(images.contains_key("foreign.image"));
     match mode.as_str() {
+        "peers" => {
+            let [_, sheet, chrome] = elements.as_slice() else {
+                panic!("expected the peer sheet and its composer");
+            };
+            assert!(sheet.commands.iter().any(|draw| matches!(draw,
+                DrawCmd::DrawText { text, .. } if text.contains("Peer delivery"))));
+            assert!(chrome.commands.iter().any(|draw| matches!(draw,
+                DrawCmd::DrawText { text, .. } if text.contains("unsent draft"))));
+        }
         "cleaned" => {
             assert_eq!(elements.len(), 1);
             assert_eq!(images.len(), 1);

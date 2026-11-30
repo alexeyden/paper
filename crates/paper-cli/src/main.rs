@@ -41,13 +41,41 @@ struct Selection {
     model: Option<String>,
     #[arg(long)]
     provider: Option<String>,
+    #[arg(long, value_enum)]
+    auth: Option<AuthMode>,
+    #[arg(long)]
+    account: Option<String>,
+    #[arg(long, value_enum, conflicts_with = "resume")]
+    task_class: Option<TaskClass>,
     #[arg(long, conflicts_with = "resume")]
     name: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthMode {
+    ApiKey,
+    ChatgptPlan,
+}
+
+#[derive(Clone, Copy, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskClass {
+    Bulk,
+    Reasoning,
+    PlanningReview,
+    LowCost,
+    LongContext,
 }
 
 #[derive(Subcommand)]
 enum Operation {
     Ls,
+    Doctor,
+    Auth {
+        #[command(subcommand)]
+        operation: Auth,
+    },
     Attach {
         session: String,
     },
@@ -79,6 +107,26 @@ enum Operation {
 }
 
 #[derive(Subcommand)]
+enum Auth {
+    Login {
+        provider: String,
+        #[arg(long, value_enum)]
+        mode: Option<AuthMode>,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Status,
+    Logout {
+        provider: String,
+        #[arg(long, value_enum)]
+        mode: Option<AuthMode>,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Cancel,
+}
+
+#[derive(Subcommand)]
 enum Daemon {
     Start,
     Stop,
@@ -101,7 +149,10 @@ async fn main() -> ExitCode {
         && (args.selection.cwd.is_some()
             || args.selection.model.is_some()
             || args.selection.provider.is_some()
-            || args.selection.name.is_some())
+            || args.selection.name.is_some()
+            || args.selection.task_class.is_some()
+            || args.selection.auth.is_some()
+            || args.selection.account.is_some())
     {
         Args::command()
             .error(

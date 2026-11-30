@@ -12,6 +12,24 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub fn address(&mut self, id: &str, reply: Option<&str>) {
+        let body = if self.draft.trim_start().starts_with("/agents") || self.draft == "@agent" {
+            ""
+        } else if self.draft.starts_with("@agent:") {
+            self.draft
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, body)| body)
+        } else {
+            &self.draft
+        };
+        self.draft = format!(
+            "@agent:{id}{} {body}",
+            reply.map(|id| format!("#{id}")).unwrap_or_default()
+        );
+        self.cursor = self.draft.len();
+        self.completion = None;
+    }
+
     pub fn accepted(&mut self, text: String) {
         let submitted_draft = self.draft == text;
         if self.history.last() != Some(&text) {

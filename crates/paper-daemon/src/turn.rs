@@ -6,7 +6,7 @@ use crate::{
 };
 use futures_util::StreamExt;
 use paper_core::{
-    event::{Event, Outcome, RoundTool, Terminal},
+    event::{Event, FailureKind, Outcome, RoundTool, Terminal},
     ids::{GoalId, QuestionId, ToolCallId, TurnId},
     question::{AskRequest, WaitingQuestion},
     tool::{ToolCall, ToolResult},
@@ -22,16 +22,19 @@ const INSTRUCTIONS: &str = "You are Paper, a local coding assistant. Use the reg
 const MAX_ROUND_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct Worker {
+    pub allowed: Option<Vec<String>>,
     pub id: TurnId,
     pub goal: Option<GoalId>,
     pub resume_pending: std::sync::atomic::AtomicBool,
     pub cwd: PathBuf,
     pub model: String,
+    pub selection: paper_core::route::Selection,
+    pub price: Option<paper_core::config::ModelPrice>,
     pub max_steps: usize,
     pub context_window: usize,
     pub compaction_threshold: f64,
     pub shell_path: Option<OsString>,
-    pub provider: Arc<dyn Provider>,
+    pub provider: anyhow::Result<Arc<dyn Provider>>,
     pub web: paper_tools::WebTools,
     pub redactor: Arc<Redactor>,
     pub cancel: CancellationToken,
@@ -42,9 +45,25 @@ enum End {
     Cancelled,
     Limit,
     Provider(String),
+    ProviderFailure(anyhow::Error),
     Storage,
     Waiting,
     GoalStopped,
+}
+
+impl End {
+    fn rejected_usage(&self) -> Option<u64> {
+        match self {
+            Self::ProviderFailure(error)
+                if error
+                    .downcast_ref::<paper_providers::Failure>()
+                    .is_some_and(paper_providers::Failure::rejected_before_inference) =>
+            {
+                Some(0)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Worker {
@@ -58,6 +77,7 @@ impl Worker {
     ) {
         let terminal = |outcome, message| Terminal {
             interrupted: false,
+            failure: None,
             outcome,
             message,
         };
@@ -81,6 +101,16 @@ impl Worker {
                 Outcome::ProviderFailure,
                 Some(self.redactor.text(&message)),
             )),
+            Err(End::ProviderFailure(error)) => {
+                let mut result = terminal(
+                    Outcome::ProviderFailure,
+                    Some(self.redactor.text(&error.to_string())),
+                );
+                result.failure = error
+                    .downcast_ref::<paper_providers::Failure>()
+                    .map(|error| error.kind);
+                Some(result)
+            }
             Err(End::Storage) => None,
             Err(End::Waiting) => return,
             Err(End::GoalStopped) => Some(terminal(
@@ -129,6 +159,9 @@ impl Worker {
         ratio: &mut Option<f64>,
         continuation: Option<(Waiting, Continuation)>,
     ) -> Result<(), End> {
+        self.provider
+            .as_ref()
+            .map_err(|error| End::Provider(error.to_string()))?;
         let mut first_step = 0;
         if let Some((waiting, mut resumed)) = continuation {
             let question = waiting.question;
@@ -156,16 +189,34 @@ impl Worker {
                     .dispatch_round(question.step, calls, completed, resumed.results)
                     .await?;
                 *current = resumed.messages;
-                current.extend(round(resumed.text, resumed.reasoning, &results));
+                current.extend(round(
+                    resumed.text,
+                    resumed.reasoning,
+                    &results,
+                    resumed.replay,
+                ));
             }
         }
         for step in first_step..self.max_steps {
             self.check_cancel()?;
-            let mut request = self.request(exchanges, memory, current, *ratio).await?;
+            if step > 0 {
+                current.extend(self.drain(true).await?.into_iter().map(Message::User));
+            }
+            let mut request = self
+                .request(exchanges, memory, current, *ratio, self.max_steps - step)
+                .await?;
             let charge = self.begin_request(&mut request).await?;
             let mut usage = None;
             let request_bytes = request_bytes(&request);
-            let mut stream = self.stream(request).await?;
+            let mut stream = match self.stream(request).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.charge_request(charge, error.rejected_usage(), 0)
+                        .await?;
+                    return Err(error);
+                }
+            };
+            let mut replay = None;
             let mut calls = Vec::new();
             let mut text = TranscriptText::default();
             let mut reasoning = TranscriptText::default();
@@ -187,9 +238,10 @@ impl Worker {
                         }
                     }
                     Some(Ok(ProviderEvent::ToolCall(call))) => calls.push(call),
+                    Some(Ok(ProviderEvent::Replay(state))) => replay = Some(state),
                     Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
                     Some(Ok(ProviderEvent::Done(stop))) => break Ok(stop),
-                    Some(Err(e)) => break Err(End::Provider(format!("{e:#}"))),
+                    Some(Err(e)) => break Err(End::ProviderFailure(e)),
                     None => {
                         break Err(End::Provider(
                             "Provider stream ended before completion".into(),
@@ -199,7 +251,9 @@ impl Worker {
             };
             drop(stream);
             let used = usage.as_ref().map(|usage| usage.total_tokens);
-            if let Some(usage) = usage {
+            if let Some(mut usage) = usage {
+                usage.selection = Some(self.selection.clone());
+                usage.cost_estimate = self.price.as_ref().map(|price| price.estimate(&usage));
                 if usage.prompt_tokens > 0 {
                     let observed =
                         (usage.prompt_tokens as f64 / request_bytes.max(1) as f64).clamp(0.05, 2.0);
@@ -222,8 +276,17 @@ impl Worker {
             self.flush(&mut reasoning, true).await?;
             let stop = finish?;
             self.check_cancel()?;
+            if let Some(state) = &mut replay {
+                state.account.clone_from(&self.selection.route.account);
+                let mut items = Value::Array(std::mem::take(&mut state.items));
+                self.redactor.value(&mut items);
+                state.items = items.as_array_mut().map(std::mem::take).unwrap_or_default();
+            }
             match stop {
                 StopReason::Stop if calls.is_empty() => {
+                    if replay.is_some() {
+                        self.store(Event::OpenAiReplay { replay }).await?;
+                    }
                     self.store(Event::RoundCommitted {
                         version: 1,
                         tools: Vec::new(),
@@ -269,10 +332,25 @@ impl Worker {
                 }
                 prepared.push((call, normalized));
             }
+            if let Some(state) = &mut replay {
+                for (item, (_, normalized)) in state
+                    .items
+                    .iter_mut()
+                    .filter(|item| item["type"] == "function_call")
+                    .zip(&prepared)
+                {
+                    item["call_id"] = serde_json::json!(normalized.id);
+                    item["arguments"] = serde_json::json!(normalized.arguments);
+                }
+                self.store(Event::OpenAiReplay {
+                    replay: replay.clone(),
+                })
+                .await?;
+            }
             let results = self
                 .dispatch_round(step, prepared, Vec::new(), Vec::new())
                 .await?;
-            current.extend(round(text.safe, reasoning.safe, &results));
+            current.extend(round(text.safe, reasoning.safe, &results, replay));
             self.check_cancel()?;
         }
         self.check_cancel()?;
@@ -291,12 +369,12 @@ impl Worker {
             if self.cancel.is_cancelled() {
                 break;
             }
-            if paper_tools::is_read_only(&call.name) {
+            if self.permits(&call.name) && paper_tools::is_read_only(&call.name) {
                 let mut batch = vec![(call, normalized)];
                 while batch.len() < 4
-                    && calls
-                        .peek()
-                        .is_some_and(|(next, _)| paper_tools::is_read_only(&next.name))
+                    && calls.peek().is_some_and(|(next, _)| {
+                        self.permits(&next.name) && paper_tools::is_read_only(&next.name)
+                    })
                 {
                     batch.extend(calls.next());
                 }
@@ -318,11 +396,18 @@ impl Worker {
                     });
                     results.push((normalized, result));
                 }
+                self.drain(false).await?;
                 continue;
             }
             let start_seq = self.start_tool(&normalized).await?;
             self.check_cancel()?;
-            let result = if call.name == "ask_user" {
+            let result = if !self.permits(&call.name) {
+                ToolResult::failure(
+                    "permission_denied",
+                    "Tool is outside the session grant",
+                    None,
+                )
+            } else if call.name == "ask_user" {
                 match serde_json::from_str::<AskRequest>(&normalized.arguments)
                     .map_err(anyhow::Error::from)
                     .and_then(|request| {
@@ -373,6 +458,7 @@ impl Worker {
                 call: normalized.clone(),
             });
             results.push((normalized, result));
+            self.drain(false).await?;
         }
         if !committed.is_empty() {
             self.store(Event::RoundCommitted {
@@ -382,6 +468,22 @@ impl Worker {
             .await?;
         }
         Ok(results)
+    }
+
+    fn permits(&self, name: &str) -> bool {
+        self.allowed
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|t| t == name))
+    }
+    async fn drain(&self, incorporate: bool) -> Result<Vec<String>, End> {
+        let (tx, rx) = oneshot::channel();
+        self.session
+            .send(Command::Drain(self.id.clone(), incorporate, tx))
+            .await
+            .map_err(|_| End::Storage)?;
+        rx.await
+            .map_err(|_| End::Storage)?
+            .map_err(|_| End::Storage)
     }
 
     async fn start_tool(&self, call: &ToolCall) -> Result<u64, End> {
@@ -502,7 +604,7 @@ impl Worker {
 
     async fn stream(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> Result<paper_providers::EventStream, End> {
         if self
             .resume_pending
@@ -510,11 +612,31 @@ impl Worker {
         {
             self.store(Event::QuestionContinued {}).await?;
         }
+        for message in &mut request.history {
+            if let Message::Assistant { replay, .. } = message {
+                if replay
+                    .as_ref()
+                    .is_some_and(|state| state.account != self.selection.route.account)
+                {
+                    *replay = None;
+                }
+            }
+        }
+        let provider = self
+            .provider
+            .as_ref()
+            .map_err(|error| End::Provider(error.to_string()))?;
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(End::Cancelled),
-            stream = self.provider.stream(request, self.cancel.clone()) =>
-                stream.map_err(|error| End::Provider(format!("{error:#}"))),
+            stream = provider.stream(request, self.cancel.clone()) =>
+                stream.map_err(|error| {
+                    if error.downcast_ref::<paper_providers::Failure>().is_some_and(|failure| matches!(failure.kind, FailureKind::Cancelled)) {
+                        End::Cancelled
+                    } else {
+                        End::ProviderFailure(error)
+                    }
+                }),
         }
     }
 
@@ -524,6 +646,7 @@ impl Worker {
         memory: &mut Option<Memory>,
         current: &[Message],
         ratio: Option<f64>,
+        remaining: usize,
     ) -> Result<CompletionRequest, End> {
         let ratio = ratio.unwrap_or(0.25);
         let estimate =
@@ -544,9 +667,20 @@ impl Worker {
             );
             history.extend_from_slice(current);
             CompletionRequest {
-                instructions: INSTRUCTIONS.into(),
+                instructions: if self.allowed.is_some() {
+                    if remaining == 1 {
+                        format!("{INSTRUCTIONS} Final round: give your report now, including any unfinished work.")
+                    } else {
+                        format!("{INSTRUCTIONS} You have {remaining} rounds remaining, including this one. Reserve a round for your final report.")
+                    }
+                } else {
+                    INSTRUCTIONS.into()
+                },
                 history,
-                tools: paper_tools::definitions(),
+                tools: paper_tools::definitions()
+                    .into_iter()
+                    .filter(|t| self.permits(t.name))
+                    .collect(),
                 model: self.model.clone(),
             }
         };
@@ -613,7 +747,26 @@ impl Worker {
                             "Context cannot fit after summary failure: {message}"
                         )));
                     }
-                    Err(End::Provider(_)) => break,
+                    Err(End::ProviderFailure(error))
+                        if error
+                            .downcast_ref::<paper_providers::Failure>()
+                            .is_some_and(|failure| {
+                                matches!(
+                                    failure.kind,
+                                    FailureKind::Quota
+                                        | FailureKind::Authentication
+                                        | FailureKind::PlanLimit
+                                )
+                            }) =>
+                    {
+                        return Err(End::ProviderFailure(error))
+                    }
+                    Err(End::ProviderFailure(error))
+                        if estimate(&request) > self.context_window =>
+                    {
+                        return Err(End::ProviderFailure(error))
+                    }
+                    Err(End::Provider(_) | End::ProviderFailure(_)) => break,
                     Err(error) => return Err(error),
                 }
             } else {
@@ -637,7 +790,8 @@ impl Worker {
         let mut stream = match self.stream(request).await {
             Ok(stream) => stream,
             Err(error) => {
-                self.charge_request(charge, None, 0).await?;
+                self.charge_request(charge, error.rejected_usage(), 0)
+                    .await?;
                 return Err(error);
             }
         };
@@ -660,7 +814,8 @@ impl Worker {
                     break Ok(self.redactor.text(&summary));
                 }
                 Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
-                Some(Ok(ProviderEvent::ReasoningDelta(_))) => {}
+                Some(Ok(ProviderEvent::ReasoningDelta(_) | ProviderEvent::Replay(_))) => {}
+                Some(Err(error)) => break Err(End::ProviderFailure(error)),
                 _ => {
                     break Err(End::Provider(
                         "Provider did not finish the context summary".into(),
@@ -669,7 +824,9 @@ impl Worker {
             }
         };
         let used = usage.as_ref().map(|usage| usage.total_tokens);
-        if let Some(usage) = usage {
+        if let Some(mut usage) = usage {
+            usage.selection = Some(self.selection.clone());
+            usage.cost_estimate = self.price.as_ref().map(|price| price.estimate(&usage));
             self.store(Event::Usage(usage)).await?;
         }
         self.charge_request(charge, used, summary.len()).await?;

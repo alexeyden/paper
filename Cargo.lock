@@ -1139,7 +1139,9 @@ name = "paper-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "libc",
@@ -1148,6 +1150,7 @@ dependencies = [
  "paper-session",
  "paper-tools",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

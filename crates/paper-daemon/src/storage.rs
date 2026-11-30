@@ -24,6 +24,10 @@ pub(crate) struct Stored {
 
 #[derive(Serialize, Deserialize)]
 struct Recovery {
+    #[serde(default)]
+    finished: Option<paper_core::peer::FinishedTask>,
+    #[serde(default)]
+    displayed: Option<paper_core::ids::MessageId>,
     active: Option<OpenTurn>,
     #[serde(default)]
     todos: Vec<TodoItem>,
@@ -33,6 +37,8 @@ struct Recovery {
     goal: Option<Goal>,
     #[serde(default)]
     usage: Option<Usage>,
+    #[serde(default)]
+    usage_by_selection: Option<Vec<Usage>>,
     memory: Option<Memory>,
     prompt_ratio: Option<f64>,
     #[serde(default = "SessionId::fresh")]
@@ -42,11 +48,14 @@ struct Recovery {
 impl Default for Recovery {
     fn default() -> Self {
         Self {
+            finished: None,
+            displayed: Default::default(),
             active: None,
             todos: Vec::new(),
             monitors: HashMap::new(),
             goal: None,
             usage: Some(Usage::default()),
+            usage_by_selection: Some(Vec::new()),
             memory: None,
             prompt_ratio: None,
             cursor_token: SessionId::fresh(),
@@ -56,8 +65,14 @@ impl Default for Recovery {
 
 #[derive(Default, Serialize, Deserialize)]
 struct OpenTurn {
+    #[serde(default)]
+    final_text: String,
+    #[serde(default)]
+    submission: Option<String>,
     id: Option<TurnId>,
     tools: HashSet<ToolCallId>,
+    #[serde(default)]
+    tool_names: Vec<(ToolCallId, String)>,
     #[serde(default)]
     waiting: Option<Waiting>,
     #[serde(default)]
@@ -87,6 +102,9 @@ pub(crate) struct Waiting {
 }
 
 impl Stored {
+    pub fn displayed(&self, id: &paper_core::ids::MessageId) -> bool {
+        self.recovery.displayed.as_ref() == Some(id)
+    }
     pub fn monitors(&self) -> &HashMap<MonitorId, Monitor> {
         &self.recovery.monitors
     }
@@ -113,6 +131,13 @@ impl Stored {
     pub fn todos(&self) -> &[TodoItem] {
         &self.recovery.todos
     }
+    pub fn usage_by_selection(&self) -> &[Usage] {
+        self.recovery
+            .usage_by_selection
+            .as_deref()
+            .unwrap_or_default()
+    }
+
     pub fn usage(&self) -> &Usage {
         self.recovery
             .usage
@@ -170,6 +195,7 @@ impl Stored {
         let index = index.filter(|index| index.meta.id == id).and_then(|index| {
             let recovery: Recovery = serde_json::from_value(index.recovery).ok()?;
             recovery.usage.as_ref()?;
+            recovery.usage_by_selection.as_ref()?;
             let seq = index.journal.seq;
             Some((index.journal, (index.meta, recovery, seq)))
         });
@@ -193,7 +219,7 @@ impl Stored {
         };
         while after < journal.watermark() {
             for record in journal.page(after, journal.watermark(), LEGACY_RECORD_BYTES)? {
-                if let Event::SessionCreated { cwd, model } = &record.event {
+                if let Event::SessionCreated { cwd, model, route } = &record.event {
                     if record.seq != 1 {
                         return Err(io::Error::other("unexpected session.created record"));
                     }
@@ -202,11 +228,20 @@ impl Stored {
                         name: record.session_id.0.clone(),
                         cwd: cwd.clone(),
                         model: model.clone(),
-                        provider: "deepseek".into(),
+                        provider: route
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or_default()
+                            .provider
+                            .name()
+                            .into(),
+                        route: route.clone().unwrap_or_default(),
                         status: Status::Idle,
                         archived: false,
                         created_at: record.at,
                         updated_at: record.at,
+                        policy: None,
+                        current_tool: None,
                         provenance: None,
                     });
                 }
@@ -214,7 +249,7 @@ impl Stored {
                     .as_mut()
                     .ok_or_else(|| io::Error::other("missing session.created record"))?;
                 project(meta, &record);
-                recovery.apply(&journal, &record)?;
+                recovery.apply(&journal, &record, meta)?;
                 after = record.seq;
             }
         }
@@ -232,7 +267,7 @@ impl Stored {
 
     pub fn record(&mut self, record: &Record) -> io::Result<()> {
         project(&mut self.meta, record);
-        self.recovery.apply(&self.journal, record)
+        self.recovery.apply(&self.journal, record, &self.meta)
     }
 
     pub fn recover(&mut self, reason: &str, preserve_wait: bool) -> io::Result<()> {
@@ -292,6 +327,7 @@ impl Stored {
             let record = self.journal.append(
                 turn.id.clone(),
                 Event::TurnFailed(Terminal {
+                    failure: None,
                     outcome: Outcome::Interrupted,
                     interrupted: true,
                     message: Some(message),
@@ -306,6 +342,12 @@ impl Stored {
 
     pub fn index(&mut self, catalog: &mut Catalog) -> io::Result<()> {
         self.journal.sync()?;
+        self.meta.current_tool = self
+            .recovery
+            .active
+            .as_ref()
+            .and_then(|t| t.tool_names.last())
+            .map(|(_, name)| name.clone());
         catalog.index(
             &self.journal,
             &self.meta,
@@ -330,6 +372,17 @@ impl Stored {
                     .map(|goal| &goal.id),
             )
             .map_err(io::Error::other)?;
+        if let Some(task) = &self.recovery.finished {
+            catalog
+                .finish_peer(&self.meta.id, task)
+                .map_err(io::Error::other)?;
+        }
+        self.recovery.finished = None;
+        if self.meta.archived {
+            catalog
+                .finish_archived_child(&self.meta)
+                .map_err(io::Error::other)?;
+        }
         self.rebuild = false;
         Ok(())
     }
@@ -367,7 +420,7 @@ impl Stored {
             let first = after;
             while after < through {
                 for record in self.journal.page(after, through, LEGACY_RECORD_BYTES)? {
-                    if matches!(&record.event, Event::PromptAccepted { submission_id, .. } | Event::InputAccepted { submission_id, .. } if submission_id == id)
+                    if matches!(&record.event, Event::PromptAccepted { submission_id, .. } | Event::PeerIncorporated { submission_id, .. } | Event::InputAccepted { submission_id, .. } if submission_id == id)
                     {
                         return Ok(record.turn_id);
                     }
@@ -381,12 +434,27 @@ impl Stored {
 }
 
 impl Recovery {
-    fn apply(&mut self, journal: &Journal, record: &Record) -> io::Result<()> {
+    fn apply(&mut self, journal: &Journal, record: &Record, meta: &SessionMeta) -> io::Result<()> {
         match &record.event {
+            Event::PeerReceived(msg) => {
+                self.displayed = Some(msg.id.clone());
+            }
+            Event::PeerIncorporated { .. } => self.displayed = None,
             Event::UserPrompt { .. }
             | Event::PromptAccepted { .. }
             | Event::InputAccepted { .. } => {
+                if let Event::InputAccepted {
+                    source: paper_core::schedule::InputSource::Message { .. },
+                    ..
+                } = &record.event
+                {
+                    self.displayed = None;
+                }
                 self.active = Some(OpenTurn {
+                    submission: match &record.event {
+                        Event::InputAccepted { submission_id, .. } => Some(submission_id.clone()),
+                        _ => None,
+                    },
                     id: record.turn_id.clone(),
                     goal_id: match &record.event {
                         Event::InputAccepted { source, .. } => source.goal_id().cloned(),
@@ -401,13 +469,32 @@ impl Recovery {
                     ..OpenTurn::default()
                 });
             }
-            Event::TurnCompleted(_) | Event::TurnFailed(_)
+            Event::TextDelta { text } => {
+                if let Some(turn) = &mut self.active {
+                    let n = 8192usize
+                        .saturating_sub(turn.final_text.len())
+                        .min(text.len());
+                    turn.final_text
+                        .push_str(&text[..text.floor_char_boundary(n)]);
+                }
+            }
+            Event::TurnCompleted(terminal) | Event::TurnFailed(terminal)
                 if self
                     .active
                     .as_ref()
                     .is_some_and(|turn| turn.id == record.turn_id) =>
             {
-                self.active = None;
+                if let Some(turn) = self.active.take() {
+                    if let Some(id) = turn.id {
+                        self.finished = Some(paper_core::peer::FinishedTask {
+                            turn: id,
+                            submission: turn.submission,
+                            outcome: terminal.outcome.clone(),
+                            text: terminal.message.clone().unwrap_or(turn.final_text),
+                            at: record.at,
+                        });
+                    }
+                }
             }
             Event::ToolStarted { call_id, name, .. } => {
                 if let Some(turn) = self
@@ -428,6 +515,7 @@ impl Recovery {
                             turn.waiting = None;
                         }
                     }
+                    turn.tool_names.push((call_id.clone(), name.clone()));
                     turn.tools.insert(call_id.clone());
                 }
             }
@@ -437,6 +525,7 @@ impl Recovery {
                     .as_mut()
                     .filter(|turn| turn.id == record.turn_id)
                 {
+                    turn.tool_names.retain(|(id, _)| id != call_id);
                     turn.tools.remove(call_id);
                     if let Some(waiting) = &mut turn.waiting {
                         if waiting.question.asking.call.id == *call_id {
@@ -465,7 +554,18 @@ impl Recovery {
                 }
             }
             Event::Usage(usage) => {
-                self.usage.get_or_insert_with(Usage::default).add(usage);
+                let mut usage = usage.clone();
+                usage.selection.get_or_insert_with(|| meta.selection());
+                self.usage.get_or_insert_with(Usage::default).add(&usage);
+                let per_selection = self.usage_by_selection.get_or_insert_with(Vec::new);
+                if let Some(previous) = per_selection
+                    .iter_mut()
+                    .find(|previous| previous.selection == usage.selection)
+                {
+                    previous.add(&usage);
+                } else {
+                    per_selection.push(usage.clone());
+                }
                 if let Some(request) = self
                     .active
                     .as_mut()
@@ -522,7 +622,12 @@ impl Recovery {
                     waiting.resolution = Some(resolution.clone());
                 }
             }
-            Event::RoundCommitted { .. } => {
+            Event::RoundCommitted { tools, .. } => {
+                if !tools.is_empty() {
+                    if let Some(turn) = &mut self.active {
+                        turn.final_text.clear();
+                    }
+                }
                 if let Some(waiting) = self
                     .active
                     .as_mut()
@@ -562,6 +667,7 @@ impl Recovery {
                     });
                 }
             }
+            Event::SessionSelection(_) => self.prompt_ratio = None,
             Event::ContextCalibrated { tokens_per_byte }
                 if (0.05..=2.0).contains(tokens_per_byte) =>
             {
@@ -580,12 +686,26 @@ fn project(meta: &mut SessionMeta, record: &Record) {
             meta.name.clone_from(name);
             meta.provider.clone_from(provider);
         }
+        Event::SessionSelection(selection) => {
+            meta.model.clone_from(&selection.model);
+            meta.route.clone_from(&selection.route);
+            meta.provider = selection.route.provider.name().into();
+        }
         Event::SessionArchive { archived } => meta.archived = *archived,
-        Event::SessionForked(provenance) => meta.provenance = Some(provenance.clone()),
+        Event::SessionForked(provenance) => {
+            meta.provenance = Some(provenance.clone());
+            if let Some(policy) = &mut meta.policy {
+                policy.parent = None;
+            }
+        }
+        Event::ChildPolicy(policy) => meta.policy = Some(policy.clone()),
         Event::SessionStatus { status } => meta.status = *status,
         Event::QuestionWaiting(_) => meta.status = Status::Waiting,
         Event::QuestionResolved { .. } => meta.status = Status::Busy,
-        Event::TurnCompleted(_) | Event::TurnFailed(_) => meta.status = Status::Idle,
+        Event::TurnCompleted(_) | Event::TurnFailed(_) => {
+            meta.status = Status::Idle;
+            meta.current_tool = None;
+        }
         _ => {}
     }
 }

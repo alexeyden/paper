@@ -63,6 +63,8 @@ Build a durable input queue shared by schedules and later peer messages. Key eac
 
 ## M4 Peer sessions and MVP
 
+Use the [M4 code-level implementation handoff](m4-implementation.md) for inbox delivery, child sessions, idle notifications, claims and the MVP acceptance scenario.
+
 Implement filtered session discovery, durable inboxes, reply IDs and delivery at safe turn boundaries. Idle recipients wake once, busy recipients receive messages between tool calls, and recipients waiting for a user retain queued messages. Apply §12.6 size, queue, deduplication and rate limits before accepting a message. Carry message identity through replay.
 
 Add child sessions with independent cwd, model and tool subset, optional sibling messaging, one-shot idle notifications and child completion delivered to the parent. Register waits against current status and turn identity so a completion racing with subscription is observed. Add directory and file claims, including automatic write/edit claims, overlap warnings, expiry and release. Expose discovery, claims, agent messages and mentions in the CLI.
@@ -70,6 +72,8 @@ Add child sessions with independent cwd, model and tool subset, optional sibling
 **MVP acceptance.** Give a parent a budgeted goal and spawn a child in the same repository. Exercise overlapping claims and a queued reply while the parent is busy. Detach both clients, restart the daemon after the result is queued, then reconnect. Verify the result appears once, the parent can finish, claims expire, and the goal stops waking. Run the scenario with two independent root sessions for peer discovery and reply routing as well.
 
 ## M5 Provider expansion
+
+Use the [M5 code-level implementation handoff](m5-implementation.md) for provider selection, Responses streaming, ChatGPT sign-in, billing controls and release checks.
 
 Implement OpenAI Responses API-key streaming against the existing normalized event contract. Exercise fragmented arguments, reasoning, usage, cancellation, idle timeouts and transient failures with local SSE fixtures. Apply bounded jittered retries to eligible errors and prevent replay of executed tools after partial responses.
 

@@ -1,3 +1,4 @@
+mod auth;
 mod history;
 mod redact;
 mod session;
@@ -7,5 +8,6 @@ mod turn;
 pub mod server;
 
 mod monitor;
+mod peer;
 mod schedule;
 mod work;

@@ -54,6 +54,15 @@ impl Journal {
     }
 
     pub fn append(&mut self, turn_id: Option<TurnId>, event: Event) -> io::Result<Record> {
+        self.append_at(turn_id, event, Utc::now())
+    }
+
+    pub fn append_at(
+        &mut self,
+        turn_id: Option<TurnId>,
+        event: Event,
+        at: chrono::DateTime<Utc>,
+    ) -> io::Result<Record> {
         if self.failed {
             return Err(io::Error::other("journal previously failed"));
         }
@@ -61,7 +70,7 @@ impl Journal {
             v: 1,
             session_id: self.id.clone(),
             seq: self.seq + 1,
-            at: Utc::now(),
+            at,
             turn_id,
             event,
         };

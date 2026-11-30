@@ -310,22 +310,80 @@ impl Catalog {
 
     pub fn pending_inputs(&self) -> anyhow::Result<Vec<PendingInput>> {
         let mut stmt = self.0.prepare(
-            "SELECT p.payload FROM pending_inputs p
+            "SELECT p.id,p.session_id,CAST(p.payload AS BLOB) FROM pending_inputs p
              JOIN sessions s ON s.id=p.session_id AND s.archived=0 AND s.status='idle'
              WHERE p.state='queued' AND p.position=(
                  SELECT position FROM pending_inputs WHERE session_id=p.session_id AND state='queued' ORDER BY position LIMIT 1
              ) ORDER BY p.position LIMIT 32",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut inputs = Vec::new();
+        for (id, owner, payload) in rows {
+            if let Some(input) = self.decode_input(id, owner, payload)? {
+                inputs.push(input)
+            }
+        }
+        Ok(inputs)
     }
 
     pub fn queued_head(&self, session: &SessionId) -> anyhow::Result<Option<PendingInput>> {
-        let row: Option<String> = self.0.query_row(
-            "SELECT payload FROM pending_inputs WHERE session_id=?1 AND state='queued' ORDER BY position LIMIT 1",
-            [&session.0], |row| row.get(0),
+        let row = self.0.query_row(
+            "SELECT id,CAST(payload AS BLOB) FROM pending_inputs WHERE session_id=?1 AND state='queued' ORDER BY position LIMIT 1",
+            [&session.0], |r| Ok((r.get(0)?,r.get(1)?)),
         ).optional()?;
-        row.map(|row| Ok(serde_json::from_str(&row)?)).transpose()
+        match row {
+            Some((id, payload)) => self.decode_input(id, session.0.clone(), payload),
+            None => Ok(None),
+        }
+    }
+
+    fn decode_input(
+        &self,
+        id: String,
+        owner: String,
+        payload: Vec<u8>,
+    ) -> anyhow::Result<Option<PendingInput>> {
+        let decoded = (|| -> anyhow::Result<PendingInput> {
+            let input: PendingInput = serde_json::from_slice(&payload)?;
+            ensure!(
+                input.id.0 == id && input.session_id.0 == owner,
+                "Input identity mismatch"
+            );
+            validate_input(&input)?;
+            if let InputSource::Message { id: message, .. } = &input.source {
+                ensure!(
+                    input.id.0 == format!("input_{}", message.0),
+                    "Message reference mismatch"
+                );
+                let stored = self.message(message)?;
+                ensure!(
+                    stored.id == *message && stored.to.0 == owner,
+                    "Message envelope identity mismatch"
+                );
+            }
+            Ok(input)
+        })();
+        match decoded {
+            Ok(input) => Ok(Some(input)),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(..))
+                ) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                eprintln!("paperd: settling damaged input {id}: {error}");
+                self.0.execute(
+                    "UPDATE pending_inputs SET state='settled' WHERE id=? AND state='queued'",
+                    [id],
+                )?;
+                Ok(None)
+            }
+        }
     }
 
     /// Enqueue a durable input with a caller-supplied, stable idempotency key.
@@ -394,7 +452,7 @@ fn validate_input(input: &PendingInput) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn insert_input(tx: &Transaction<'_>, input: &PendingInput) -> anyhow::Result<()> {
+pub(crate) fn insert_input(tx: &Transaction<'_>, input: &PendingInput) -> anyhow::Result<()> {
     validate_input(input)?;
     let (schedule_id, intended_at) = match &input.source {
         InputSource::Schedule {
@@ -402,7 +460,9 @@ fn insert_input(tx: &Transaction<'_>, input: &PendingInput) -> anyhow::Result<()
             intended_at,
             ..
         } => (Some(&schedule_id.0), intended_at),
-        InputSource::Session { intended_at, .. } => (None, intended_at),
+        InputSource::Session { intended_at, .. } | InputSource::Message { intended_at, .. } => {
+            (None, intended_at)
+        }
     };
     let archived: bool = tx.query_row(
         "SELECT archived FROM sessions WHERE id=?1",

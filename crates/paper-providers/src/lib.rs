@@ -1,7 +1,17 @@
 mod deepseek;
+mod http;
+mod openai;
+mod sse;
+
+pub use openai::OpenAi;
 mod schema;
 
 pub use deepseek::DeepSeek;
+
+/// The tool name exposed in DeepSeek requests.
+pub fn deepseek_tool_name(name: &str) -> String {
+    schema::wire_name(name)
+}
 
 use futures_util::Stream;
 use paper_core::{
@@ -18,6 +28,8 @@ pub enum Message {
         text: String,
         reasoning: String,
         calls: Vec<ToolCall>,
+        #[serde(skip)]
+        replay: Option<paper_core::event::OpenAiReplay>,
     },
     Tool {
         call: ToolCall,
@@ -48,6 +60,7 @@ pub enum ProviderEvent {
     ReasoningDelta(String),
     ToolCall(ToolCall),
     Usage(Usage),
+    Replay(paper_core::event::OpenAiReplay),
     Done(StopReason),
 }
 
@@ -55,9 +68,60 @@ pub type EventStream = Pin<Box<dyn Stream<Item = anyhow::Result<ProviderEvent>> 
 
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
+    async fn models(&self) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     async fn stream(
         &self,
         request: CompletionRequest,
         cancel: CancellationToken,
     ) -> anyhow::Result<EventStream>;
 }
+
+pub use paper_core::event::FailureKind;
+
+#[derive(Debug)]
+pub struct Failure {
+    pub kind: FailureKind,
+    message: String,
+    before_inference: bool,
+}
+
+impl Failure {
+    pub fn rejected_before_inference(&self) -> bool {
+        self.before_inference
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+fn failure(kind: FailureKind, message: impl Into<String>) -> anyhow::Error {
+    Failure {
+        kind,
+        message: message.into(),
+        before_inference: false,
+    }
+    .into()
+}
+
+fn rejection(kind: FailureKind, message: impl Into<String>) -> anyhow::Error {
+    Failure {
+        kind,
+        message: message.into(),
+        before_inference: true,
+    }
+    .into()
+}
+
+/// A single credential renewal after an authentication rejection.
+pub type RefreshCredential = Box<
+    dyn FnOnce(String) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>
+        + Send,
+>;

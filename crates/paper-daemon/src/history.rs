@@ -1,5 +1,5 @@
 use paper_core::{
-    event::{Event, Outcome, Record},
+    event::{Event, OpenAiReplay, Outcome, Record},
     ids::{ToolCallId, TurnId},
     tool::{ToolCall, ToolResult},
 };
@@ -28,6 +28,7 @@ struct Exchange {
     text: String,
     reasoning: String,
     tools_seen: bool,
+    replay: Option<OpenAiReplay>,
     results: HashMap<u64, (ToolCallId, String, ToolResult)>,
     committed: bool,
 }
@@ -36,10 +37,12 @@ pub(crate) fn round(
     text: String,
     reasoning: String,
     tools: &[(ToolCall, ToolResult)],
+    replay: Option<OpenAiReplay>,
 ) -> Vec<Message> {
     let mut messages = vec![Message::Assistant {
         text,
         reasoning,
+        replay,
         calls: tools.iter().map(|(call, _)| call.clone()).collect(),
     }];
     messages.extend(tools.iter().map(|(call, result)| Message::Tool {
@@ -72,6 +75,7 @@ impl History {
             text: exchange.text,
             reasoning: exchange.reasoning,
             results,
+            replay: exchange.replay,
         })
     }
 
@@ -105,6 +109,9 @@ impl History {
             return;
         };
         match &record.event {
+            Event::PeerIncorporated { text, .. } => {
+                exchange.messages.push(Message::User(text.clone()))
+            }
             Event::TextDelta { text } => exchange.text.push_str(text),
             Event::ReasoningDelta { text } => exchange.reasoning.push_str(text),
             Event::ToolStarted { call_id, name, .. } => {
@@ -122,6 +129,7 @@ impl History {
                         .insert(start, (call_id.clone(), name, result.clone()));
                 }
             }
+            Event::OpenAiReplay { replay } => exchange.replay.clone_from(replay),
             Event::RoundCommitted { version: 1, tools } => {
                 let resolved: Option<Vec<_>> = tools
                     .iter()
@@ -141,6 +149,7 @@ impl History {
                         std::mem::take(&mut exchange.text),
                         std::mem::take(&mut exchange.reasoning),
                         &resolved,
+                        exchange.replay.take(),
                     ));
                     exchange.committed = true;
                     exchange.tools_seen =
@@ -153,9 +162,12 @@ impl History {
                     && !exchange.tools_seen
                     && terminal.outcome == Outcome::Success
                 {
-                    exchange
-                        .messages
-                        .extend(round(exchange.text, exchange.reasoning, &[]));
+                    exchange.messages.extend(round(
+                        exchange.text,
+                        exchange.reasoning,
+                        &[],
+                        exchange.replay,
+                    ));
                 } else if terminal.outcome != Outcome::Success || exchange.tools_seen {
                     let mut note = format!(
                         "Paper observation: {}",
@@ -196,4 +208,5 @@ pub(crate) struct Continuation {
     pub text: String,
     pub reasoning: String,
     pub results: Vec<(ToolCall, ToolResult)>,
+    pub replay: Option<OpenAiReplay>,
 }

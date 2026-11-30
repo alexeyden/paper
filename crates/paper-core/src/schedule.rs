@@ -46,6 +46,14 @@ pub enum InputSource {
         next_due: Option<DateTime<Utc>>,
         goal_id: Option<GoalId>,
     },
+    Message {
+        #[serde(default)]
+        display_only: bool,
+        #[serde(default)]
+        goal_id: Option<GoalId>,
+        id: crate::ids::MessageId,
+        intended_at: DateTime<Utc>,
+    },
     Session {
         origin: SessionId,
         intended_at: DateTime<Utc>,
@@ -53,9 +61,19 @@ pub enum InputSource {
 }
 
 impl InputSource {
+    pub fn display_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                display_only: true,
+                ..
+            }
+        )
+    }
+
     pub fn goal_id(&self) -> Option<&GoalId> {
         match self {
-            Self::Schedule { goal_id, .. } => goal_id.as_ref(),
+            Self::Schedule { goal_id, .. } | Self::Message { goal_id, .. } => goal_id.as_ref(),
             Self::Session { .. } => None,
         }
     }

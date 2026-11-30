@@ -20,6 +20,7 @@ fn journal(env: &Env, id: &str) -> Journal {
             Event::SessionCreated {
                 cwd: env.cwd.to_str().unwrap().into(),
                 model: "deepseek-flash".into(),
+                route: None,
             },
         )
         .unwrap();
@@ -46,7 +47,11 @@ fn completed(text: &str) -> Response {
     Response::Stream(choice(json!({"content":text}), None) + &done("stop"))
 }
 
-async fn read_paged(client: &mut RpcClient, id: &Value, after: u64) -> (Value, Vec<Value>) {
+pub(super) async fn read_paged(
+    client: &mut RpcClient,
+    id: &Value,
+    after: u64,
+) -> (Value, Vec<Value>) {
     let attached = client
         .call(
             "session.attach",
@@ -601,6 +606,7 @@ async fn reader_replays_more_than_a_frame_and_missing_ready_never_stalls_the_wri
         .append(
             turn,
             Event::TurnCompleted(Terminal {
+                failure: None,
                 outcome: Outcome::Success,
                 interrupted: false,
                 message: None,

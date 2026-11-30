@@ -6,6 +6,7 @@ use crate::{
     storage::Stored,
 };
 use anyhow::{ensure, Context, Result};
+use paper_core::route::{AuthMode, ProviderId, Route, Selection, TaskClass};
 use paper_core::{
     config::ContextLimits,
     ids::{SessionId, TurnId},
@@ -58,11 +59,11 @@ impl Drop for Socket {
 pub(crate) struct State {
     pub(crate) monitors: crate::monitor::Monitors,
     sessions: Arc<SessionRegistry>,
-    state_dir: PathBuf,
+    pub(super) state_dir: PathBuf,
     catalog: Arc<Mutex<Catalog>>,
     damaged: HashMap<SessionId, String>,
     stop: CancellationToken,
-    model: String,
+    selection: Selection,
     settings: Settings,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -93,6 +94,29 @@ impl Server {
         state_dir: PathBuf,
         model: String,
         provider: Arc<dyn Provider>,
+        max_steps: usize,
+        secrets: Vec<String>,
+        context: ContextLimits,
+    ) -> Result<Self> {
+        Self::bind_with_routes(
+            socket,
+            state_dir,
+            Selection {
+                model,
+                route: Route::default(),
+            },
+            HashMap::from([(ProviderId::Deepseek, provider)]),
+            max_steps,
+            secrets,
+            context,
+        )
+    }
+
+    pub fn bind_with_routes(
+        socket: &Path,
+        state_dir: PathBuf,
+        selection: Selection,
+        providers: HashMap<ProviderId, Arc<dyn Provider>>,
         max_steps: usize,
         secrets: Vec<String>,
         context: ContextLimits,
@@ -190,9 +214,13 @@ impl Server {
                 catalog: Arc::new(Mutex::new(catalog)),
                 damaged,
                 stop: CancellationToken::new(),
-                model,
+                selection,
                 settings: Settings {
-                    provider,
+                    providers,
+                    auth: None,
+                    provider_configs: Arc::default(),
+                    pricing: Arc::default(),
+                    task_routes: HashMap::new(),
                     web: paper_tools::WebTools::new(None)?,
                     clock: Arc::new(chrono::Utc::now),
                     dispatch: Arc::new(Notify::new()),
@@ -216,6 +244,41 @@ impl Server {
         self
     }
 
+    pub fn with_credentials(
+        mut self,
+        file: PathBuf,
+        configs: paper_core::config::Providers,
+    ) -> Result<Self> {
+        let settings = &mut Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings;
+        settings.auth = Some(Arc::new(crate::auth::Auth::load(
+            file,
+            settings.redactor.clone(),
+        )?));
+        settings.provider_configs = Arc::new(configs);
+        Ok(self)
+    }
+
+    pub fn with_pricing(
+        mut self,
+        pricing: HashMap<String, paper_core::config::ModelPrice>,
+    ) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .pricing = Arc::new(pricing);
+        self
+    }
+
+    pub fn with_task_routes(mut self, routes: HashMap<TaskClass, Selection>) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .task_routes = routes;
+        self
+    }
+
     pub fn with_clock(
         mut self,
         clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
@@ -229,7 +292,22 @@ impl Server {
 
     pub async fn serve(self, stop: CancellationToken) -> Result<()> {
         let state = self.state.clone();
+        let startup_spawns = state.catalog.lock().expect("catalog").pending_spawns()?;
+        for spawn in startup_spawns {
+            if let Err(error) = state.initialize_child(&spawn) {
+                state
+                    .catalog
+                    .lock()
+                    .expect("catalog")
+                    .fail_spawn(&spawn.child, &error.message)?;
+            }
+        }
         let startup = (state.settings.clock)();
+        state
+            .catalog
+            .lock()
+            .expect("catalog")
+            .expire_claims(startup)?;
         state
             .catalog
             .lock()
@@ -503,6 +581,14 @@ impl Connection {
             }
         };
         let id = body.get("id").cloned();
+        if request.method != "agent.send" && frame.len() > 1024 * 1024 {
+            return id.map(|id| {
+                rpc::response(
+                    id,
+                    Err(RpcError::new(-32602, "RPC request exceeds frame limit")),
+                )
+            });
+        }
         if id.is_none() && request.method != "initialized" {
             return None;
         }
@@ -546,7 +632,133 @@ impl Connection {
             _ => {}
         }
         match request.method.as_str() {
-            "daemon.status" => Ok(json!({"pid": std::process::id()})),
+            "daemon.status" | "auth.status" => {
+                let configured = |provider| {
+                    state
+                        .settings
+                        .provider(&Route {
+                            provider,
+                            ..Route::default()
+                        })
+                        .is_ok()
+                };
+                Ok(json!({
+                    "pid": std::process::id(),
+                    "default_selection": state.selection,
+                    "providers": [
+                        {"id": "deepseek", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Deepseek)},
+                        {"id": "openai", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Openai)},
+                    ],
+                    "chatgpt": state.settings.auth.as_ref().map(|auth| auth.status()),
+                }))
+            }
+            "auth.login" | "auth.logout" | "auth.cancel" => {
+                #[derive(Deserialize)]
+                struct AuthRequest {
+                    provider: String,
+                    mode: AuthMode,
+                    account: Option<String>,
+                    key: Option<String>,
+                }
+                let AuthRequest {
+                    provider,
+                    mode,
+                    account,
+                    key,
+                } = params(request.params)?;
+                let provider = ProviderId::parse(&provider).map_err(selection_error)?;
+                let auth =
+                    state.settings.auth.as_ref().ok_or_else(|| {
+                        RpcError::new(-32008, "Credential updates are unavailable")
+                    })?;
+                let result = match (request.method.as_str(), mode, provider) {
+                    ("auth.login", AuthMode::ApiKey, _) => {
+                        let key = key.ok_or_else(|| RpcError::new(-32602, "Provide an API key"))?;
+                        auth.set_key(provider, Some(key)).map(|()| json!({"configured":true}))
+                    }
+                    ("auth.logout", AuthMode::ApiKey, _) => auth.set_key(provider, None)
+                        .map(|()| json!({"removed_saved_key":true,"environment_key_configured":state.settings.providers.contains_key(&provider)})),
+                    ("auth.login", AuthMode::ChatgptPlan, ProviderId::Openai) => auth.begin(account.as_deref()).await,
+                    ("auth.logout", AuthMode::ChatgptPlan, ProviderId::Openai) => auth.logout(account.as_deref()).await,
+                    ("auth.cancel", AuthMode::ChatgptPlan, ProviderId::Openai) => {
+                        auth.cancel();
+                        Ok(json!({"cancelled":true}))
+                    }
+                    _ => Err(anyhow::anyhow!("Unsupported authentication operation")),
+                };
+                result.map_err(selection_error)
+            }
+            "model.list" => {
+                let mut routes = vec![
+                    Route::default(),
+                    Route {
+                        provider: ProviderId::Openai,
+                        ..Route::default()
+                    },
+                ];
+                if let Some(account) = state.settings.auth.as_ref().and_then(|auth| auth.active()) {
+                    routes.push(Route {
+                        provider: ProviderId::Openai,
+                        auth: AuthMode::ChatgptPlan,
+                        account: Some(account),
+                    });
+                }
+                let catalogs =
+                    futures_util::future::join_all(routes.into_iter().map(|route| async move {
+                        let Ok(adapter) = state.settings.provider(&route) else {
+                            return (Vec::new(), None);
+                        };
+                        let provider = route.provider;
+                        let base = Selection {
+                            route,
+                            model: String::new(),
+                        };
+                        match adapter.models().await {
+                            Ok(models) => (
+                                models
+                                    .into_iter()
+                                    .filter_map(|model| {
+                                        Selection::resolve(
+                                            &base,
+                                            Some(provider.name()),
+                                            Some(&model),
+                                        )
+                                        .ok()
+                                    })
+                                    .filter(|selection| {
+                                        state.settings.redactor.text(&selection.model)
+                                            == selection.model
+                                    })
+                                    .collect(),
+                                None,
+                            ),
+                            Err(error) => {
+                                (Vec::new(), Some(format!("{}: {error}", provider.name())))
+                            }
+                        }
+                    }))
+                    .await;
+                let mut models = Vec::new();
+                let mut errors = Vec::new();
+                for (entries, error) in catalogs {
+                    models.extend(entries);
+                    errors.extend(error);
+                }
+                if let Ok(selection) =
+                    state
+                        .settings
+                        .select(&state.selection, None, None, None, None, None)
+                {
+                    models.push(selection);
+                }
+                models.sort_by(|left, right| {
+                    left.model
+                        .cmp(&right.model)
+                        .then_with(|| left.route.auth.label().cmp(right.route.auth.label()))
+                });
+                models.dedup();
+                Ok(json!({"models":models,"errors":errors}))
+            }
             "daemon.stop" => {
                 self.stop_after_reply = true;
                 Ok(json!({"stopping": true}))
@@ -565,25 +777,22 @@ impl Connection {
                     cwd,
                     model,
                     provider,
+                    auth,
+                    account,
                 } = params(request.params)?;
                 let meta = state.resolve(&session_id.0)?;
-                if provider
-                    .as_deref()
-                    .is_some_and(|provider| provider != "deepseek")
-                {
-                    return Err(RpcError::new(
-                        -32008,
-                        "Unsupported provider; expected deepseek",
-                    ));
-                }
+                let selected =
+                    Selection::resolve(&meta.selection(), provider.as_deref(), model.as_deref())
+                        .map_err(selection_error)?;
                 let cwd = cwd
                     .map(fs::canonicalize)
                     .transpose()
                     .map_err(|error| RpcError::new(-32602, format!("Invalid cwd: {error}")))?;
                 if cwd.is_some_and(|cwd| cwd != Path::new(&meta.cwd))
-                    || model
-                        .is_some_and(|model| deepseek_model(&model) != deepseek_model(&meta.model))
-                    || provider.is_some_and(|provider| provider != meta.provider)
+                    || selected.slug() != meta.selection().slug()
+                    || selected.route != meta.route
+                    || auth.is_some_and(|auth| auth != meta.route.auth)
+                    || account.is_some_and(|account| Some(account) != meta.route.account)
                 {
                     return Err(RpcError::new(
                         -32602,
@@ -636,16 +845,10 @@ impl Connection {
                     model,
                     name,
                     provider,
+                    task_class,
+                    auth,
+                    account,
                 } = params(request.params)?;
-                if provider
-                    .as_deref()
-                    .is_some_and(|provider| provider != "deepseek")
-                {
-                    return Err(RpcError::new(
-                        -32008,
-                        "Unsupported provider; expected deepseek",
-                    ));
-                }
                 if name
                     .as_ref()
                     .is_some_and(|name| name.trim().is_empty() || name.len() > 256)
@@ -663,22 +866,25 @@ impl Connection {
                 }
                 let cwd = fs::canonicalize(cwd)
                     .map_err(|error| RpcError::new(-32602, format!("Invalid cwd: {error}")))?;
-                let model = model.unwrap_or_else(|| state.model.clone());
-                if deepseek_model(&model).is_empty()
-                    || model.len() > 256
-                    || model
-                        .chars()
-                        .any(|ch| ch.is_whitespace() || ch.is_control())
-                {
-                    return Err(RpcError::new(-32602, "Invalid DeepSeek model name"));
-                }
+                let selection = state
+                    .settings
+                    .select(
+                        &state.selection,
+                        provider.as_deref(),
+                        model.as_deref(),
+                        task_class,
+                        auth,
+                        account.as_deref(),
+                    )
+                    .map_err(selection_error)?;
                 let id = SessionId::fresh();
                 Session::create(
                     id.clone(),
                     &state.state_dir,
                     &cwd,
-                    &model,
+                    &selection,
                     name,
+                    None,
                     state.settings.clone(),
                     state.catalog.clone(),
                 )?;
@@ -776,8 +982,10 @@ impl Connection {
                 }
                 Ok(json!({"detached": true}))
             }
-            "schedule.list" | "schedule.create" | "schedule.delete" | "schedule.wake"
-            | "session.info" | "session.goal" | "shell.monitor" => {
+            "agent.list" | "agent.send" | "agent.claim" | "agent.release" | "agent.spawn"
+            | "agent.wait" | "schedule.list" | "schedule.create" | "schedule.delete"
+            | "schedule.wake" | "session.info" | "session.model" | "session.goal"
+            | "shell.monitor" => {
                 let mut args = request.params;
                 let id = args
                     .as_object_mut()
@@ -785,7 +993,14 @@ impl Connection {
                     .ok_or_else(|| RpcError::new(-32602, "Expected session_id"))?;
                 let session_id: SessionId = params(id)?;
                 let meta = state.resolve(&session_id.0)?;
-                if request.method == "schedule.list" {
+                if request.method == "agent.list" {
+                    state
+                        .catalog
+                        .lock()
+                        .expect("catalog")
+                        .peer_list(&args, (state.settings.clock)())
+                        .map_err(storage_error)
+                } else if request.method == "schedule.list" {
                     let listing = state
                         .catalog
                         .lock()
@@ -820,6 +1035,9 @@ impl Connection {
                     text,
                     submission_id,
                 } = params(request.params)?;
+                if text.len() > 1024 * 1024 {
+                    return Err(RpcError::new(-32602, "Prompt exceeds size limit"));
+                }
                 if submission_id.as_ref().is_some_and(|id| {
                     id.starts_with("input_")
                         || id.is_empty()
@@ -889,6 +1107,9 @@ impl State {
             let now = (self.settings.clock)();
             let (firing, inputs, waiting, next) = {
                 let mut catalog = self.catalog.lock().expect("catalog");
+                if let Err(error) = catalog.dispatch_notices() {
+                    eprintln!("paperd: completion delivery: {error}");
+                }
                 (
                     catalog.fire_due(now),
                     catalog.pending_inputs(),
@@ -1045,8 +1266,8 @@ pub(crate) async fn forward(
     result.await.map_err(|_| stopped())?
 }
 
-fn deepseek_model(model: &str) -> &str {
-    model.strip_prefix("deepseek/").unwrap_or(model)
+fn selection_error(error: anyhow::Error) -> RpcError {
+    RpcError::new(-32602, error.to_string())
 }
 
 fn valid_request(request: &Request) -> bool {
@@ -1085,6 +1306,9 @@ struct Create {
     model: Option<String>,
     name: Option<String>,
     provider: Option<String>,
+    task_class: Option<TaskClass>,
+    auth: Option<AuthMode>,
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1121,6 +1345,8 @@ struct CreateOrResume {
     cwd: Option<PathBuf>,
     model: Option<String>,
     provider: Option<String>,
+    auth: Option<AuthMode>,
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1147,4 +1373,38 @@ struct Page {
 struct Submission {
     session_id: SessionId,
     submission_id: String,
+}
+
+impl State {
+    pub(super) fn initialize_child(&self, spawn: &paper_core::peer::Spawn) -> Result<(), RpcError> {
+        if self
+            .catalog
+            .lock()
+            .expect("catalog")
+            .lookup(&spawn.child.0)
+            .map_err(storage_error)?
+            .is_empty()
+        {
+            Session::create(
+                spawn.child.clone(),
+                &self.state_dir,
+                Path::new(&spawn.cwd),
+                &Selection {
+                    model: spawn.model.clone(),
+                    route: spawn.route.clone(),
+                },
+                None,
+                Some(spawn.policy.clone()),
+                self.settings.clone(),
+                self.catalog.clone(),
+            )?;
+        }
+        self.catalog
+            .lock()
+            .expect("catalog")
+            .start_child(spawn)
+            .map_err(storage_error)?;
+        self.settings.dispatch.notify_one();
+        Ok(())
+    }
 }

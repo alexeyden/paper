@@ -104,12 +104,54 @@ impl Session {
                 self.append(turn, Event::TodoChanged { version: 1, items })?;
                 Ok(json!({"items":self.stored.todos()}))
             }
+            "session.model" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Model {
+                    model: Option<String>,
+                    task_class: Option<paper_core::route::TaskClass>,
+                    auth: Option<paper_core::route::AuthMode>,
+                    account: Option<String>,
+                }
+                if self.active_id().is_some() || self.stored.waiting().is_some() {
+                    return Err(invalid("Model changes require an idle session"));
+                }
+                let Model {
+                    model,
+                    task_class,
+                    auth,
+                    account,
+                } = serde_json::from_value(args).map_err(invalid)?;
+                let base = self.stored.meta.selection();
+                if model.is_none() && task_class.is_none() && auth.is_none() && account.is_none() {
+                    return Err(invalid("Specify a model or task class"));
+                }
+                let selection = self
+                    .settings
+                    .select(
+                        &base,
+                        None,
+                        model.as_deref(),
+                        task_class,
+                        auth,
+                        account.as_deref(),
+                    )
+                    .map_err(invalid)?;
+                if self.settings.redactor.text(&selection.model) != selection.model {
+                    return Err(invalid("Model contains credentials"));
+                }
+                if selection != base {
+                    self.append(None, Event::SessionSelection(selection.clone()))?;
+                }
+                Ok(json!({"selection": selection}))
+            }
             "session.info" => {
                 let goal = self.stored.goal();
                 Ok(json!({
                     "session": self.stored.meta,
                     "goal": goal,
                     "usage": self.stored.usage(),
+                    "usage_by_selection": self.stored.usage_by_selection(),
                     "remaining_goal_tokens": goal.and_then(Goal::remaining),
                     "goal_overrun_tokens": goal.map(Goal::overrun),
                 }))

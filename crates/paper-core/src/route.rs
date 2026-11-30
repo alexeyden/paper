@@ -1,0 +1,116 @@
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderId {
+    #[default]
+    Deepseek,
+    Openai,
+}
+
+impl ProviderId {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "deepseek" => Ok(Self::Deepseek),
+            "openai" => Ok(Self::Openai),
+            _ => anyhow::bail!("Unsupported provider"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Deepseek => "deepseek",
+            Self::Openai => "openai",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    ApiKey,
+    ChatgptPlan,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Route {
+    pub provider: ProviderId,
+    pub auth: AuthMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskClass {
+    Bulk,
+    Reasoning,
+    PlanningReview,
+    LowCost,
+    LongContext,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Selection {
+    #[serde(flatten)]
+    pub route: Route,
+    pub model: String,
+}
+
+impl AuthMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ApiKey => "API key",
+            Self::ChatgptPlan => "ChatGPT plan",
+        }
+    }
+}
+
+impl Selection {
+    pub fn resolve(base: &Self, provider: Option<&str>, model: Option<&str>) -> Result<Self> {
+        let model_provider = model
+            .and_then(|model| model.split_once('/'))
+            .map(|(prefix, _)| ProviderId::parse(prefix))
+            .transpose()?;
+        let provider = provider.map(ProviderId::parse).transpose()?;
+        ensure!(
+            provider.zip(model_provider).is_none_or(|(a, b)| a == b),
+            "Model and provider conflict"
+        );
+        let selected = provider.or(model_provider).unwrap_or(base.route.provider);
+        let route = if selected == base.route.provider {
+            base.route.clone()
+        } else {
+            Route {
+                provider: selected,
+                ..Route::default()
+            }
+        };
+        let model = model
+            .or_else(|| (selected == base.route.provider).then_some(base.model.as_str()))
+            .or_else(|| (selected == ProviderId::Deepseek).then_some("deepseek-flash"))
+            .context("Specify a model for the selected provider")?;
+        let slug = model.split_once('/').map_or(model, |(_, slug)| slug);
+        ensure!(
+            !slug.is_empty()
+                && slug.len() <= 240
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')),
+            "Invalid model name"
+        );
+        Ok(Self {
+            route,
+            model: format!("{}/{}", selected.name(), slug),
+        })
+    }
+
+    pub fn slug(&self) -> &str {
+        self.model
+            .split_once('/')
+            .map_or(&self.model, |(_, slug)| slug)
+    }
+}

@@ -137,7 +137,7 @@ impl Session {
                 jobs.insert(id, (session.clone(), cancel.clone()));
                 let state = owner.clone();
                 let cwd = self.stored.meta.cwd.clone();
-                let path = self.settings.shell_path.clone();
+                let path = self.settings.shell_path();
                 let redactor = self.settings.redactor.clone();
                 let started = json!(monitor);
                 let monitor_id = monitor.id.clone();

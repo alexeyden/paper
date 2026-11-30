@@ -25,6 +25,7 @@ pub enum Command {
     Preference { block: String, collapsed: bool },
     New,
     List,
+    Agents(String),
     Resume(String),
 }
 
@@ -143,6 +144,33 @@ async fn project(client: &mut Client, baseline: &Baseline) -> Result<Transcript>
     Ok(transcript)
 }
 
+async fn list_agents(session: &SessionId, name: &str) -> Result<Value> {
+    let mut client = Client::handshake().await?;
+    let mut agents = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = client
+            .call(
+                "agent.list",
+                json!({"session_id":session,"name":name,"after":after,"limit":100}),
+            )
+            .await?;
+        agents.extend(
+            page["agents"]
+                .as_array()
+                .context("Invalid discovery page")?
+                .iter()
+                .cloned(),
+        );
+        let Some(next) = page["next"].as_str() else {
+            break;
+        };
+        anyhow::ensure!(next > after.as_str(), "Discovery cursor did not advance");
+        after = next.into();
+    }
+    Ok(json!({"agents":agents}))
+}
+
 async fn run(
     mut client: Client,
     mut session: SessionId,
@@ -217,6 +245,11 @@ async fn run(
                         pending.insert(id, Pending::Preference);
                     }
                     continue;
+                }
+                Some(Command::Agents(name)) => {
+                    let result = timeout(Duration::from_secs(5), list_agents(&session,&name))
+                        .await.unwrap_or_else(|error|Err(error.into()));
+                    Message::Operation("agent.list",result)
                 }
                 Some(Command::List) => {
                     let list = timeout(Duration::from_secs(3), async {

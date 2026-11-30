@@ -58,6 +58,12 @@ enum Operation {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Resolve a waiting question with a JSON array of answers.
+    Answer {
+        session: String,
+        question_id: String,
+        answers: String,
+    },
     Kill {
         session: String,
     },

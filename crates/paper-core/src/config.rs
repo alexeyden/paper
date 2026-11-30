@@ -42,6 +42,7 @@ pub struct Config {
     pub defaults: Defaults,
     pub providers: Providers,
     pub ui: UiConfig,
+    pub web: WebConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,5 +199,34 @@ impl Config {
             "invalid api_key_env"
         );
         Ok(config)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub search: Option<SearchBackend>,
+    pub brave: BraveConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchBackend {
+    Brave,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct BraveConfig {
+    pub endpoint: String,
+    pub api_key_env: String,
+}
+
+impl Default for BraveConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "https://api.search.brave.com/res/v1/web/search".into(),
+            api_key_env: "BRAVE_SEARCH_API_KEY".into(),
+        }
     }
 }

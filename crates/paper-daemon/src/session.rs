@@ -2,8 +2,10 @@ use crate::{redact::Redactor, storage::Stored, turn::Worker};
 use paper_core::{
     config::ContextLimits,
     event::{Event, Outcome, Record, Status, Terminal},
-    ids::{SessionId, TurnId},
+    ids::{QuestionId, SessionId, TurnId},
+    question::{Resolution, WaitingQuestion},
     rpc::{notification, RpcError, MAX_RESPONSE_BYTES},
+    schedule::{InputSource, PendingInput},
     session::Provenance,
 };
 use paper_providers::Provider;
@@ -68,6 +70,34 @@ pub(crate) enum Command {
         submission: Option<String>,
         reply: Reply,
     },
+    Input(PendingInput, Reply),
+    Suspend {
+        id: TurnId,
+        question: WaitingQuestion,
+        ack: oneshot::Sender<Result<(), ()>>,
+    },
+    GoalRequest {
+        turn: TurnId,
+        goal: paper_core::ids::GoalId,
+        estimate: u64,
+        reply: Reply,
+    },
+    Answer {
+        id: QuestionId,
+        answers: Vec<Value>,
+        reply: Reply,
+    },
+    CheckWaiting(Reply),
+    MonitorEvent {
+        event: Event,
+        reply: Reply,
+    },
+    Operation {
+        method: String,
+        args: Value,
+        start_seq: Option<u64>,
+        reply: Reply,
+    },
     Cancel {
         id: TurnId,
         reply: Reply,
@@ -86,11 +116,14 @@ pub(crate) enum Command {
 #[derive(Clone)]
 pub(crate) struct Settings {
     pub provider: Arc<dyn Provider>,
+    pub web: paper_tools::WebTools,
     pub state_lock: Arc<File>,
     pub max_steps: usize,
     pub context: ContextLimits,
     pub shell_path: Option<OsString>,
     pub redactor: Arc<Redactor>,
+    pub dispatch: Arc<Notify>,
+    pub clock: crate::schedule::Clock,
 }
 
 struct Active {
@@ -99,9 +132,10 @@ struct Active {
 }
 
 pub(crate) struct Session {
-    stored: Stored,
-    settings: Settings,
-    catalog: Arc<Mutex<Catalog>>,
+    pub(super) stored: Stored,
+    pub(super) owner: Weak<crate::server::State>,
+    pub(super) settings: Settings,
+    pub(super) catalog: Arc<Mutex<Catalog>>,
     subscribers: Vec<Subscriber>,
     active: Option<Active>,
     close: Vec<Reply>,
@@ -151,9 +185,15 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn new(stored: Stored, settings: Settings, catalog: Arc<Mutex<Catalog>>) -> Self {
+    pub(crate) fn new(
+        stored: Stored,
+        settings: Settings,
+        catalog: Arc<Mutex<Catalog>>,
+        owner: Weak<crate::server::State>,
+    ) -> Self {
         Self {
             stored,
+            owner,
             settings,
             catalog,
             subscribers: Vec::new(),
@@ -268,7 +308,8 @@ impl Session {
                     self.close.push(reply);
                     active.cancel.cancel();
                 } else {
-                    let _ = reply.send(self.archive(true).map(|()| json!(self.stored.meta)));
+                    let result = self.cancel_waiting().and_then(|_| self.archive(true));
+                    let _ = reply.send(result.map(|()| json!(self.stored.meta)));
                 }
             }
             Command::Fork {
@@ -292,15 +333,112 @@ impl Session {
                     .upgrade()
                     .filter(|_| !shutting_down)
                     .ok_or_else(|| RpcError::new(-32005, "Daemon is stopping"))
-                    .and_then(|sender| self.prompt(text, submission, sender));
+                    .and_then(|sender| self.prompt(text, submission, None, sender));
                 let _ = reply.send(result);
+            }
+            Command::Input(input, reply) => {
+                let result = sender
+                    .upgrade()
+                    .filter(|_| !shutting_down)
+                    .ok_or_else(|| RpcError::new(-32005, "Daemon is stopping"))
+                    .and_then(|sender| self.deliver(input, sender));
+                let _ = reply.send(result);
+            }
+            Command::Operation {
+                method,
+                args,
+                start_seq,
+                reply,
+            } => {
+                let result = if self.failed || shutting_down {
+                    Err(storage_error("Session unavailable"))
+                } else {
+                    self.operation(&method, args, start_seq)
+                };
+                let _ = reply.send(result);
+            }
+            Command::Suspend { id, question, ack } => {
+                let result = if !shutting_down
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == id && !active.cancel.is_cancelled())
+                    && self.close.is_empty()
+                {
+                    self.append(Some(id), Event::QuestionWaiting(question))
+                        .map(|_| {
+                            self.active = None;
+                            self.settings.dispatch.notify_one();
+                        })
+                        .map_err(|_| ())
+                } else {
+                    Err(())
+                };
+                let _ = ack.send(result);
+            }
+            Command::GoalRequest {
+                turn,
+                goal,
+                estimate,
+                reply,
+            } => {
+                let result = if self.matches(&turn) && !shutting_down {
+                    match self
+                        .stored
+                        .goal()
+                        .filter(|current| {
+                            current.id == goal
+                                && current.status == paper_core::work::GoalStatus::Active
+                        })
+                        .cloned()
+                    {
+                        Some(current) => self
+                            .append(
+                                Some(turn),
+                                Event::GoalRequestStarted {
+                                    goal_id: goal,
+                                    estimate,
+                                },
+                            )
+                            .map(|record| json!({"seq":record.seq,"goal":current})),
+                        None => Ok(Value::Null),
+                    }
+                } else {
+                    Err(storage_error("Turn unavailable"))
+                };
+                let _ = reply.send(result);
+            }
+            Command::Answer { id, answers, reply } => {
+                let result = sender
+                    .upgrade()
+                    .filter(|_| !shutting_down)
+                    .ok_or_else(|| RpcError::new(-32005, "Daemon is stopping"))
+                    .and_then(|sender| self.answer(&id, answers, sender));
+                let _ = reply.send(result);
+            }
+            Command::MonitorEvent { event, reply } => {
+                let _ = reply.send(self.append(None, event).map(|_| json!(null)));
+            }
+            Command::CheckWaiting(reply) => {
+                let result = sender
+                    .upgrade()
+                    .filter(|_| !shutting_down)
+                    .ok_or_else(|| RpcError::new(-32005, "Daemon is stopping"))
+                    .and_then(|sender| self.check_waiting(sender));
+                let _ = reply.send(result.map(|()| json!(null)));
             }
             Command::Cancel { id, reply } => {
                 let cancelled = self.matches(&id);
                 if let Some(active) = self.active.as_ref().filter(|_| cancelled) {
                     active.cancel.cancel();
                 }
-                let _ = reply.send(Ok(json!({"cancelled":cancelled})));
+                let result =
+                    if !cancelled && self.stored.waiting().is_some_and(|(turn, _)| *turn == id) {
+                        self.cancel_waiting().map(|()| json!({"cancelled":true}))
+                    } else {
+                        Ok(json!({"cancelled":cancelled}))
+                    };
+                let _ = reply.send(result);
             }
             Command::Persist { id, event, ack } => {
                 let result = if self.matches(&id) {
@@ -317,6 +455,9 @@ impl Session {
                     .active
                     .take()
                     .is_some_and(|active| active.cancel.is_cancelled());
+                if let Some(charge) = self.stored.unfinished_charge() {
+                    let _ = self.append(Some(id.clone()), charge);
+                }
                 if let Some(mut terminal) = terminal {
                     if interrupted && terminal.outcome != Outcome::Cancelled {
                         terminal = Terminal::cancelled();
@@ -338,6 +479,7 @@ impl Session {
                         let _ = self.append(Some(id), terminal);
                     }
                 }
+                self.settings.dispatch.notify_one();
                 if !self.close.is_empty() {
                     let result = self.archive(true);
                     for reply in self.close.drain(..) {
@@ -347,6 +489,10 @@ impl Session {
             }
             Command::Finished { .. } => {}
         }
+    }
+
+    pub(super) fn active_id(&self) -> Option<&TurnId> {
+        self.active.as_ref().map(|active| &active.id)
     }
 
     fn matches(&self, id: &TurnId) -> bool {
@@ -408,9 +554,9 @@ impl Session {
         let result = json!({
             "session_id":self.stored.meta.id, "watermark":watermark, "after":after,
             "cursor_token": self.stored.cursor_token(), "reset": reset,
-            "active_turn_id": self.active.as_ref().map(|active| &active.id),
+            "active_turn_id": self.active.as_ref().map(|active| &active.id).or_else(|| self.stored.waiting().map(|(turn, _)| turn)),
             "metadata": self.stored.meta, "preferences": preferences,
-            "status": if self.active.is_some() { Status::Busy } else { Status::Idle },
+            "status": self.stored.meta.status,
             "events":events
         });
         if serde_json::to_vec(&result).map_err(storage_error)?.len() > MAX_RESPONSE_BYTES - 1024 {
@@ -425,10 +571,80 @@ impl Session {
         Ok(result)
     }
 
+    fn deliver(
+        &mut self,
+        input: PendingInput,
+        sender: mpsc::Sender<Command>,
+    ) -> Result<Value, RpcError> {
+        if !self
+            .catalog
+            .lock()
+            .expect("catalog")
+            .input_queued(&input)
+            .map_err(storage_error)?
+        {
+            return Ok(json!({"state":"settled"}));
+        }
+        let accepted = self.stored.submission(&input.id.0).map_err(storage_error)?;
+        let turn = match accepted {
+            Some(turn) => Some(turn),
+            None if self.stored.meta.archived
+                || input.source.goal_id().is_some_and(|goal_id| {
+                    !self.stored.goal().is_some_and(|goal| {
+                        &goal.id == goal_id && goal.status == paper_core::work::GoalStatus::Active
+                    })
+                }) =>
+            {
+                None
+            }
+            None => {
+                let result = self.prompt(
+                    input.text.clone(),
+                    Some(input.id.0.clone()),
+                    Some(input.source.clone()),
+                    sender,
+                )?;
+                Some(serde_json::from_value(result["turn_id"].clone()).map_err(storage_error)?)
+            }
+        };
+        self.catalog
+            .lock()
+            .expect("catalog")
+            .acknowledge_input(&input, turn.as_ref())
+            .map_err(storage_error)?;
+        Ok(json!({"state": if turn.is_some() { "accepted" } else { "settled" }, "turn_id":turn}))
+    }
+
+    fn operation(
+        &mut self,
+        method: &str,
+        mut args: Value,
+        start_seq: Option<u64>,
+    ) -> Result<Value, RpcError> {
+        if method == "schedule.list" {
+            return self
+                .catalog
+                .lock()
+                .expect("catalog")
+                .schedule_listing(&self.stored.meta.id)
+                .map(|listing| json!(listing))
+                .map_err(storage_error);
+        }
+        self.settings.redactor.value(&mut args);
+        match method {
+            "shell.monitor" => self.monitor_operation(args, start_seq),
+            "schedule.create" | "schedule.delete" => {
+                self.schedule_operation(method, args, start_seq)
+            }
+            _ => self.work_operation(method, args, start_seq),
+        }
+    }
+
     fn prompt(
         &mut self,
         text: String,
         submission: Option<String>,
+        source: Option<InputSource>,
         sender: mpsc::Sender<Command>,
     ) -> Result<Value, RpcError> {
         if let Some(submission) = &submission {
@@ -445,10 +661,13 @@ impl Session {
         if self.failed {
             return Err(storage_error("previous write failed"));
         }
-        if let Some(active) = &self.active {
-            return Err(
-                RpcError::new(-32002, "Session is busy").with_data(json!({"turn_id":active.id}))
-            );
+        if self.active.is_some() || self.stored.waiting().is_some() {
+            let turn = self
+                .active
+                .as_ref()
+                .map(|active| &active.id)
+                .or_else(|| self.stored.waiting().map(|(id, _)| id));
+            return Err(RpcError::new(-32002, "Session is busy").with_data(json!({"turn_id":turn})));
         }
         if text.trim().is_empty() {
             return Err(RpcError::new(-32602, "Prompt must not be empty"));
@@ -457,12 +676,18 @@ impl Session {
         let id = TurnId::fresh();
         let text = self.settings.redactor.text(&text);
         let current = vec![paper_providers::Message::User(text.clone())];
-        let accepted = match submission {
-            Some(submission_id) => Event::PromptAccepted {
+        let goal = source.as_ref().and_then(|source| source.goal_id().cloned());
+        let accepted = match (submission, source) {
+            (Some(submission_id), Some(source)) => Event::InputAccepted {
+                submission_id,
+                text,
+                source,
+            },
+            (Some(submission_id), None) => Event::PromptAccepted {
                 submission_id,
                 text,
             },
-            None => Event::UserPrompt { text },
+            _ => Event::UserPrompt { text },
         };
         self.append(Some(id.clone()), accepted)?;
         self.append(Some(id.clone()), Event::TurnStarted {})?;
@@ -472,12 +697,31 @@ impl Session {
                 status: Status::Busy,
             },
         )?;
+        let worker = self.worker(id.clone(), goal, sender);
+        tokio::spawn(worker.run(
+            history.exchanges,
+            history.memory,
+            current,
+            history.prompt_ratio,
+            None,
+        ));
+        Ok(json!({"turn_id":id}))
+    }
+
+    fn worker(
+        &mut self,
+        id: TurnId,
+        goal: Option<paper_core::ids::GoalId>,
+        sender: mpsc::Sender<Command>,
+    ) -> Worker {
         let cancel = CancellationToken::new();
         self.active = Some(Active {
             id: id.clone(),
             cancel: cancel.clone(),
         });
-        let worker = Worker {
+        Worker {
+            goal,
+            resume_pending: std::sync::atomic::AtomicBool::new(self.stored.waiting().is_some()),
             id: id.clone(),
             cwd: self.stored.meta.cwd.clone().into(),
             model: self.stored.meta.model.clone(),
@@ -486,20 +730,143 @@ impl Session {
             compaction_threshold: self.settings.context.compaction_threshold,
             shell_path: self.settings.shell_path.clone(),
             provider: self.settings.provider.clone(),
+            web: self.settings.web.clone(),
             redactor: self.settings.redactor.clone(),
             cancel,
             session: sender,
+        }
+    }
+
+    fn answer(
+        &mut self,
+        id: &QuestionId,
+        answers: Vec<Value>,
+        sender: mpsc::Sender<Command>,
+    ) -> Result<Value, RpcError> {
+        let mut redacted = Value::Array(answers.clone());
+        self.settings.redactor.value(&mut redacted);
+        let canonical = redacted.as_array_mut().expect("array");
+        for answer in canonical.iter_mut() {
+            if let Some(choices) = answer.as_array_mut() {
+                choices.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            }
+        }
+        let proposed = Resolution::Answered {
+            answers: redacted.as_array().expect("array").clone(),
         };
+        if let Some(known) = self.stored.resolution(id).map_err(storage_error)? {
+            return if known == proposed {
+                Ok(json!({"question_id":id,"resolution":known}))
+            } else {
+                Err(RpcError::new(-32010, "Question already resolved").with_data(json!(known)))
+            };
+        }
+        let (turn, waiting) = self
+            .stored
+            .waiting()
+            .ok_or_else(|| RpcError::new(-32011, "No pending question"))?;
+        if &waiting.question.id != id {
+            return Err(RpcError::new(-32011, "No pending question with that ID"));
+        }
+        waiting
+            .question
+            .validate(&answers)
+            .map_err(crate::schedule::invalid)?;
+        if waiting
+            .question
+            .deadline
+            .is_some_and(|at| at <= (self.settings.clock)())
+        {
+            self.check_waiting(sender)?;
+            return Err(
+                RpcError::new(-32010, "Question timed out").with_data(json!(Resolution::TimedOut))
+            );
+        }
+        self.append(
+            Some(turn.clone()),
+            Event::QuestionResolved {
+                id: id.clone(),
+                resolution: proposed.clone(),
+            },
+        )?;
+        self.check_waiting(sender)?;
+        Ok(json!({"question_id":id,"resolution":proposed}))
+    }
+
+    fn check_waiting(&mut self, sender: mpsc::Sender<Command>) -> Result<(), RpcError> {
+        if self.active.is_some() || self.failed || self.stored.meta.archived {
+            return Ok(());
+        }
+        let Some((turn, waiting)) = self.stored.waiting() else {
+            return Ok(());
+        };
+        let turn = turn.clone();
+        let mut waiting = waiting.clone();
+        if waiting.resolution.is_none() {
+            if !waiting
+                .question
+                .deadline
+                .is_some_and(|at| at <= (self.settings.clock)())
+            {
+                return Ok(());
+            }
+            self.append(
+                Some(turn.clone()),
+                Event::QuestionResolved {
+                    id: waiting.question.id.clone(),
+                    resolution: Resolution::TimedOut,
+                },
+            )?;
+            waiting.resolution = Some(Resolution::TimedOut);
+        }
+        let mut tools = Vec::new();
+        if !waiting.round_committed {
+            tools.clone_from(&waiting.question.completed);
+            if waiting.ask_completed {
+                tools.push(waiting.question.asking.clone());
+            }
+            tools.extend(waiting.resumed_tools.iter().cloned());
+        }
+        let mut history = self.stored.history().map_err(storage_error)?;
+        let continuation = history.continuation(&tools).map_err(storage_error)?;
+        let worker = self.worker(turn, self.stored.turn_goal().cloned(), sender);
         tokio::spawn(worker.run(
             history.exchanges,
             history.memory,
-            current,
+            Vec::new(),
             history.prompt_ratio,
+            Some((waiting, continuation)),
         ));
-        Ok(json!({"turn_id":id}))
+        Ok(())
     }
 
-    fn append(&mut self, id: Option<TurnId>, event: Event) -> Result<Record, RpcError> {
+    fn cancel_waiting(&mut self) -> Result<(), RpcError> {
+        if let Some((turn, waiting)) = self.stored.waiting() {
+            let turn = turn.clone();
+            let waiting = waiting.clone();
+            if waiting.resolution.is_none() {
+                self.append(
+                    Some(turn.clone()),
+                    Event::QuestionResolved {
+                        id: waiting.question.id,
+                        resolution: Resolution::Cancelled,
+                    },
+                )?;
+                self.append(
+                    Some(turn.clone()),
+                    Event::ToolCompleted {
+                        call_id: waiting.question.asking.call.id,
+                        name: waiting.question.asking.call.name,
+                        result: Resolution::Cancelled.result(),
+                    },
+                )?;
+            }
+            self.append(Some(turn), Event::TurnFailed(Terminal::cancelled()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, id: Option<TurnId>, event: Event) -> Result<Record, RpcError> {
         if self.failed {
             return Err(storage_error("previous write failed"));
         }
@@ -507,6 +874,17 @@ impl Session {
             event,
             Event::UserPrompt { .. }
                 | Event::PromptAccepted { .. }
+                | Event::InputAccepted { .. }
+                | Event::MonitorChanged(_)
+                | Event::MonitorOutput { .. }
+                | Event::ScheduleChanged { .. }
+                | Event::TodoChanged { .. }
+                | Event::GoalChanged(_)
+                | Event::GoalRequestStarted { .. }
+                | Event::GoalRequestCharged { .. }
+                | Event::QuestionWaiting(_)
+                | Event::QuestionResolved { .. }
+                | Event::QuestionContinued {}
                 | Event::ToolStarted { .. }
                 | Event::ToolCompleted { .. }
                 | Event::RoundCommitted { .. }
@@ -521,6 +899,12 @@ impl Session {
         let index = matches!(
             event,
             Event::TurnCompleted(_)
+                | Event::MonitorChanged(_)
+                | Event::GoalChanged(_)
+                | Event::GoalRequestCharged { .. }
+                | Event::QuestionWaiting(_)
+                | Event::QuestionResolved { .. }
+                | Event::QuestionContinued {}
                 | Event::TurnFailed(_)
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {
@@ -586,6 +970,11 @@ impl Session {
         }
         if self.stored.meta.archived != archived {
             self.append(None, Event::SessionArchive { archived })?;
+            if archived {
+                if let Some(owner) = self.owner.upgrade() {
+                    owner.monitors.cancel_session(&self.stored.meta.id);
+                }
+            }
         }
         Ok(())
     }
@@ -630,7 +1019,8 @@ impl Session {
                 },
             )?;
             fork.record(&record)?;
-            fork.recover("This fork ends inside the original turn.")?;
+            fork.recover("This fork ends inside the original turn.", false)?;
+            fork.interrupt_monitors()?;
             fork.journal.sync()?;
             fork.write_memory()?;
             std::fs::File::open(fork.journal.directory())?.sync_all()?;

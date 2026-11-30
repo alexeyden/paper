@@ -478,6 +478,11 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
     let env = Env::new();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = Arc::new(SummarizingProvider { seen: seen.clone() });
+    let registry_tokens = serde_json::to_vec(&paper_tools::definitions())
+        .unwrap()
+        .len()
+        / 4;
+    let context_window = registry_tokens + 2200;
     let start = || {
         let server = Server::bind_with_context(
             &env.socket(),
@@ -487,7 +492,10 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
             10,
             vec![],
             paper_core::config::ContextLimits {
-                context_window: 2600,
+                // Reserve room for the current registry while retaining the original
+                // fixture's compaction pressure from the two large exchanges.
+                context_window,
+                compaction_threshold: (registry_tokens + 1200) as f64 / context_window as f64,
                 ..Default::default()
             },
         )
@@ -930,6 +938,8 @@ fn journal_handles(pid: u32) -> Vec<PathBuf> {
 
 #[tokio::test]
 async fn closed_readers_release_journal_handles_and_live_readers_keep_their_task() {
+    // Keep a cold CLI build outside the provider fixture's request deadline.
+    cli_binary();
     let env = Env::new();
     for index in 0..48 {
         journal(&env, &format!("stored_{index}")).sync().unwrap();

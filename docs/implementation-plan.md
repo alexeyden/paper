@@ -53,6 +53,8 @@ Introduce model-aware token accounting and compaction at the configurable thresh
 
 ## M3 Tools and scheduling
 
+Use the [M3 code-level implementation handoff](m3-implementation.md) for durable input delivery, restartable questions, monitor supervision and goal budgets.
+
 Complete the static file registry, parallel safe reads, structured tool failures, configurable web search and capped Markdown fetch. Add named shell monitors with bounded line/output storage, backoff and cancellation. Record monitor interruption on daemon loss. Persist todos and pending questions, with multiple-choice, multi-select, free text and timeout handling across detach. Wire tool cards and the question modal to those events.
 
 Build a durable input queue shared by schedules and later peer messages. Key each firing by schedule and intended time. Commit the firing and queued input in one SQLite transaction, consuming a one-shot in that transaction. Link the input ID to its session event so recovery can reconcile delivery. Add five-field cron, timezone overrides, the 50-schedule limit, list/delete and self-paced wakeups. Implement goal state, token budgets and completion checks before starting another turn.

@@ -36,25 +36,7 @@ pub(super) async fn run(
     if cancel.is_cancelled() {
         return cancelled();
     }
-    let mut command = Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(args.command)
-        .current_dir(cwd)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-    command
-        .env(
-            "PATH",
-            shell_path
-                .filter(|path| !path.is_empty())
-                .unwrap_or_else(|| OsStr::new("/usr/local/bin:/usr/bin:/bin")),
-        )
-        .env("LANG", "C.UTF-8");
+    let mut command = command(cwd, &args.command, shell_path);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return ToolResult::failure("spawn_error", e.to_string(), None),
@@ -125,4 +107,27 @@ impl Capture {
         self.truncated |= text.len() < decoded.len();
         text
     }
+}
+
+pub(super) fn command(cwd: &Path, script: &str, shell_path: Option<&OsStr>) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    command
+        .env(
+            "PATH",
+            shell_path
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| OsStr::new("/usr/local/bin:/usr/bin:/bin")),
+        )
+        .env("LANG", "C.UTF-8");
+    command
 }

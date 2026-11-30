@@ -55,7 +55,8 @@ impl Drop for Socket {
     }
 }
 
-struct State {
+pub(crate) struct State {
+    pub(crate) monitors: crate::monitor::Monitors,
     sessions: Arc<SessionRegistry>,
     state_dir: PathBuf,
     catalog: Arc<Mutex<Catalog>>,
@@ -184,6 +185,7 @@ impl Server {
             socket: guard,
             state: Arc::new(State {
                 sessions: Arc::default(),
+                monitors: crate::monitor::Monitors::default(),
                 state_dir,
                 catalog: Arc::new(Mutex::new(catalog)),
                 damaged,
@@ -191,6 +193,9 @@ impl Server {
                 model,
                 settings: Settings {
                     provider,
+                    web: paper_tools::WebTools::new(None)?,
+                    clock: Arc::new(chrono::Utc::now),
+                    dispatch: Arc::new(Notify::new()),
                     state_lock: Arc::new(ownership),
                     max_steps,
                     context,
@@ -203,7 +208,37 @@ impl Server {
         })
     }
 
+    pub fn with_web_tools(mut self, web: paper_tools::WebTools) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .web = web;
+        self
+    }
+
+    pub fn with_clock(
+        mut self,
+        clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
+    ) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .clock = Arc::new(clock);
+        self
+    }
+
     pub async fn serve(self, stop: CancellationToken) -> Result<()> {
+        let state = self.state.clone();
+        let startup = (state.settings.clock)();
+        state
+            .catalog
+            .lock()
+            .expect("catalog")
+            .mark_startup_overdue(startup)
+            .context("Mark overdue schedules at startup")?;
+        self.state.tasks.spawn(async move {
+            state.dispatch_inputs().await;
+        });
         let mut next_id = 0;
         let result = loop {
             let stream = tokio::select! {
@@ -227,6 +262,7 @@ impl Server {
             self.state.tasks.spawn(connection(stream, state, next_id));
         };
         drop(self.listener);
+        self.state.monitors.shutdown().await;
         self.state.shutdown.cancel();
         self.state.tasks.close();
         self.state.tasks.wait().await;
@@ -269,7 +305,18 @@ fn discover(root: &Path, catalog: &mut Catalog) -> Result<HashMap<SessionId, Str
                 }
             };
             let mut stored = Stored::load(root, id.clone(), index)?;
-            stored.recover("The daemon stopped before recording a terminal outcome.")?;
+            stored.recover(
+                "The daemon stopped before recording a terminal outcome.",
+                true,
+            )?;
+            stored.interrupt_monitors()?;
+            if let Some(input) = catalog.queued_head(&id).map_err(io::Error::other)? {
+                if let Some(turn) = stored.submission(&input.id.0)? {
+                    catalog
+                        .acknowledge_input(&input, Some(&turn))
+                        .map_err(io::Error::other)?;
+                }
+            }
             stored.write_memory()?;
             stored.index(catalog)
         })();
@@ -436,7 +483,7 @@ impl Connection {
         None
     }
 
-    async fn request(&mut self, state: &State, frame: &[u8]) -> Option<Value> {
+    async fn request(&mut self, state: &Arc<State>, frame: &[u8]) -> Option<Value> {
         let body: Value = match serde_json::from_slice(frame) {
             Ok(value) => value,
             Err(_) => {
@@ -465,7 +512,7 @@ impl Connection {
 
     async fn dispatch(
         &mut self,
-        state: &State,
+        state: &Arc<State>,
         request: Request,
         has_id: bool,
     ) -> Result<Value, RpcError> {
@@ -729,6 +776,33 @@ impl Connection {
                 }
                 Ok(json!({"detached": true}))
             }
+            "schedule.list" | "schedule.create" | "schedule.delete" | "schedule.wake"
+            | "session.info" | "session.goal" | "shell.monitor" => {
+                let mut args = request.params;
+                let id = args
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("session_id"))
+                    .ok_or_else(|| RpcError::new(-32602, "Expected session_id"))?;
+                let session_id: SessionId = params(id)?;
+                let meta = state.resolve(&session_id.0)?;
+                if request.method == "schedule.list" {
+                    let listing = state
+                        .catalog
+                        .lock()
+                        .expect("catalog")
+                        .schedule_listing(&meta.id)
+                        .map_err(storage_error)?;
+                    Ok(json!(listing))
+                } else {
+                    forward(&state.session(&meta.id)?, |reply| Command::Operation {
+                        method: request.method,
+                        args,
+                        start_seq: None,
+                        reply,
+                    })
+                    .await
+                }
+            }
             "session.submission" => {
                 let Submission {
                     session_id,
@@ -747,7 +821,8 @@ impl Connection {
                     submission_id,
                 } = params(request.params)?;
                 if submission_id.as_ref().is_some_and(|id| {
-                    id.is_empty()
+                    id.starts_with("input_")
+                        || id.is_empty()
                         || id.len() > 128
                         || !id
                             .bytes()
@@ -758,6 +833,26 @@ impl Connection {
                 forward(&state.session(&session_id)?, |reply| Command::Prompt {
                     text,
                     submission: submission_id,
+                    reply,
+                })
+                .await
+            }
+            "session.answer" => {
+                #[derive(Deserialize)]
+                struct Answer {
+                    session_id: SessionId,
+                    question_id: paper_core::ids::QuestionId,
+                    answers: Vec<Value>,
+                }
+                let Answer {
+                    session_id,
+                    question_id,
+                    answers,
+                } = params(request.params)?;
+                let meta = state.resolve(&session_id.0)?;
+                forward(&state.session(&meta.id)?, |reply| Command::Answer {
+                    id: question_id,
+                    answers,
                     reply,
                 })
                 .await
@@ -788,6 +883,94 @@ impl Connection {
 }
 
 impl State {
+    async fn dispatch_inputs(self: &Arc<Self>) {
+        let mut waiting_after = String::new();
+        while !self.shutdown.is_cancelled() {
+            let now = (self.settings.clock)();
+            let (firing, inputs, waiting, next) = {
+                let mut catalog = self.catalog.lock().expect("catalog");
+                (
+                    catalog.fire_due(now),
+                    catalog.pending_inputs(),
+                    catalog.waiting_due(now, &waiting_after),
+                    catalog.next_due(),
+                )
+            };
+            let mut progressed = match &firing {
+                Ok(batch) => {
+                    for failure in &batch.failures {
+                        eprintln!(
+                            "paperd: schedule {} (session {}): {}",
+                            failure.id.0, failure.session_id.0, failure.error
+                        );
+                    }
+                    batch.scanned == 32
+                }
+                Err(error) => {
+                    eprintln!("paperd: schedule scan: {error:#}");
+                    false
+                }
+            };
+            match waiting {
+                Ok(waiting) => {
+                    if waiting.len() == 32 {
+                        waiting_after.clone_from(&waiting.last().expect("full page").0);
+                        progressed = true;
+                    } else {
+                        waiting_after.clear();
+                    }
+                    for id in waiting {
+                        if self.shutdown.is_cancelled() {
+                            return;
+                        }
+                        if let Ok(sender) = self.session(&id) {
+                            let _ = forward(&sender, Command::CheckWaiting).await;
+                        }
+                    }
+                }
+                Err(error) => eprintln!("paperd: question deadline scan: {error}"),
+            }
+            match inputs {
+                Ok(inputs) => {
+                    for input in inputs {
+                        if self.shutdown.is_cancelled() {
+                            return;
+                        }
+                        match self.session(&input.session_id) {
+                            Ok(sender) => {
+                                let result =
+                                    forward(&sender, |reply| Command::Input(input, reply)).await;
+                                progressed |= result.is_ok();
+                            }
+                            Err(error) => eprintln!("paperd: input dispatch: {}", error.message),
+                        }
+                    }
+                }
+                Err(error) => eprintln!("paperd: input queue scan: {error:#}"),
+            }
+            if progressed {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let delay = match next {
+                Ok(Some(at)) if firing.is_ok() => (at - (self.settings.clock)())
+                    .to_std()
+                    .unwrap_or_default()
+                    .min(Duration::from_secs(1)),
+                Ok(_) => Duration::from_secs(1),
+                Err(error) => {
+                    eprintln!("paperd: next schedule deadline: {error}");
+                    Duration::from_secs(1)
+                }
+            };
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = self.settings.dispatch.notified() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        }
+    }
+
     fn resolve(&self, query: &str) -> Result<paper_core::session::SessionMeta, RpcError> {
         if let Some(error) = self.damaged.get(&SessionId(query.into())) {
             return Err(storage_error(error));
@@ -815,7 +998,10 @@ impl State {
         .with_data(json!({"candidates":ids})))
     }
 
-    fn session(&self, id: &SessionId) -> Result<mpsc::Sender<Command>, RpcError> {
+    pub(crate) fn session(
+        self: &Arc<Self>,
+        id: &SessionId,
+    ) -> Result<mpsc::Sender<Command>, RpcError> {
         let mut sessions = self.sessions.lock().expect("session registry");
         match sessions.get(id) {
             Some(SessionEntry::Running(sender)) => return Ok(sender.clone()),
@@ -833,7 +1019,12 @@ impl State {
             .indexed(id)
             .map_err(storage_error)?;
         let stored = Stored::load(&self.state_dir, id.clone(), index).map_err(storage_error)?;
-        let session = Session::new(stored, self.settings.clone(), self.catalog.clone());
+        let session = Session::new(
+            stored,
+            self.settings.clone(),
+            self.catalog.clone(),
+            Arc::downgrade(self),
+        );
         let sender = session.spawn(
             &self.tasks,
             self.shutdown.clone(),
@@ -844,7 +1035,7 @@ impl State {
     }
 }
 
-async fn forward(
+pub(crate) async fn forward(
     sender: &mpsc::Sender<Command>,
     command: impl FnOnce(Reply) -> Command,
 ) -> Result<Value, RpcError> {

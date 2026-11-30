@@ -21,6 +21,7 @@ use tokio::{
 pub enum Command {
     Prompt { text: String, submission: SessionId },
     Cancel(TurnId),
+    Operation { method: &'static str, args: Value },
     Preference { block: String, collapsed: bool },
     New,
     List,
@@ -31,6 +32,7 @@ pub enum Message {
     Prompt(Result<Option<TurnId>>),
     Cancel(Result<bool>),
     PreferenceError(anyhow::Error),
+    Operation(&'static str, Result<Value>),
     Open {
         result: Result<Opened>,
         created: bool,
@@ -53,6 +55,7 @@ enum Pending {
     Prompt(SessionId, tokio::time::Instant),
     Cancel,
     Preference,
+    Operation(&'static str),
 }
 
 pub struct Live {
@@ -195,6 +198,12 @@ async fn run(
                         }
                     }
                 }
+                Some(Command::Operation { method, mut args }) => {
+                    args["session_id"] = json!(session);
+                    let id = client.start_call(method, args).await?;
+                    pending.insert(id, Pending::Operation(method));
+                    continue;
+                }
                 Some(Command::Cancel(turn)) => {
                     let id = client.start_call("session.cancel", json!({"session_id":session,"turn_id":turn})).await?;
                     pending.insert(id, Pending::Cancel);
@@ -268,6 +277,7 @@ async fn run(
                         Pending::Cancel => Message::Cancel(result.and_then(|value| {
                             value["cancelled"].as_bool().context("Missing cancellation result")
                         })),
+                        Pending::Operation(method) => Message::Operation(method, result.cloned()),
                         Pending::Preference => match result {
                             Ok(_) => continue,
                             Err(error) => Message::PreferenceError(error),

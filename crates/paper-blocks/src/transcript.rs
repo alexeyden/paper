@@ -1,6 +1,6 @@
 use paper_core::{
     event::{Event, Outcome, Record, Status, Usage},
-    ids::{SessionId, ToolCallId, TurnId},
+    ids::{MonitorId, ScheduleId, SessionId, ToolCallId, TurnId},
     rpc::Attached,
     tool::ToolResult,
 };
@@ -48,6 +48,13 @@ pub struct Transcript {
     pub archived: bool,
     pub active: Option<TurnId>,
     pub usage: Option<Usage>,
+    pub question: Option<paper_core::question::WaitingQuestion>,
+    question_block: Option<usize>,
+    todo_block: Option<usize>,
+    goal_block: Option<usize>,
+    goal: Option<paper_core::work::Goal>,
+    monitors: HashMap<MonitorId, usize>,
+    schedules: HashMap<ScheduleId, usize>,
     blocks: Vec<Block>,
     changed: Vec<usize>,
     prompts: HashSet<TurnId>,
@@ -66,6 +73,13 @@ impl Transcript {
             archived: false,
             active: None,
             usage: None,
+            question: None,
+            question_block: None,
+            todo_block: None,
+            goal_block: None,
+            goal: None,
+            monitors: HashMap::new(),
+            schedules: HashMap::new(),
             blocks: Vec::new(),
             changed: Vec::new(),
             prompts: HashSet::new(),
@@ -116,17 +130,244 @@ impl Transcript {
                 self.model.clone_from(model);
             }
             Event::SessionStatus { status } => self.status = *status,
-            Event::UserPrompt { text } | Event::PromptAccepted { text, .. } => {
+            Event::UserPrompt { text }
+            | Event::PromptAccepted { text, .. }
+            | Event::InputAccepted { text, .. } => {
+                if let Event::InputAccepted {
+                    source:
+                        paper_core::schedule::InputSource::Schedule {
+                            schedule_id,
+                            intended_at,
+                            next_due,
+                            ..
+                        },
+                    ..
+                } = &record.event
+                {
+                    if let Some(&index) = self.schedules.get(schedule_id) {
+                        self.replace(
+                            index,
+                            Content::Disclosure {
+                                title: if next_due.is_some() {
+                                    "Schedule fired"
+                                } else {
+                                    "One-shot fired"
+                                }
+                                .into(),
+                                text: format!(
+                                    "{}\nFired {}{}\n{text}",
+                                    schedule_id.0,
+                                    intended_at.to_rfc3339(),
+                                    next_due.as_ref().map_or_else(String::new, |time| format!(
+                                        "\nNext {}",
+                                        time.to_rfc3339()
+                                    ))
+                                ),
+                                tone: Tone::Normal,
+                                open: false,
+                            },
+                        );
+                    }
+                }
                 if turn
                     .as_ref()
                     .is_none_or(|turn| self.prompts.insert(turn.clone()))
                 {
                     self.passage = None;
                     self.push(Content::Plain {
-                        label: Some("You".into()),
+                        label: Some(match &record.event {
+                            Event::InputAccepted {
+                                source:
+                                    paper_core::schedule::InputSource::Schedule { intended_at, .. },
+                                ..
+                            } => {
+                                format!("Scheduled · {}", intended_at.to_rfc3339())
+                            }
+                            Event::InputAccepted {
+                                source: paper_core::schedule::InputSource::Session { origin, .. },
+                                ..
+                            } => format!("Session {}", origin.0),
+                            _ => "You".into(),
+                        }),
                         text: text.clone(),
                         tone: Tone::Normal,
                     });
+                }
+            }
+            Event::TodoChanged { version: 1, items } => {
+                self.passage = None;
+                let text = items
+                    .iter()
+                    .map(|item| {
+                        use paper_core::work::TodoStatus::*;
+                        let mark = match item.status {
+                            Pending => "○",
+                            InProgress => "◐",
+                            Completed => "●",
+                        };
+                        format!("{mark} {}", item.text)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let content = Content::Disclosure {
+                    title: "Checklist".into(),
+                    text,
+                    tone: Tone::Normal,
+                    open: true,
+                };
+                if let Some(index) = self.todo_block {
+                    self.replace(index, content);
+                } else {
+                    self.todo_block = Some(self.push(content));
+                }
+            }
+            Event::GoalChanged(goal) => {
+                self.goal = Some(goal.clone());
+                self.show_goal();
+            }
+            Event::GoalRequestCharged {
+                goal_id,
+                tokens,
+                estimated,
+                ..
+            } => {
+                if let Some(goal) = self.goal.as_mut().filter(|goal| &goal.id == goal_id) {
+                    goal.charge(*tokens, *estimated);
+                    self.show_goal();
+                }
+            }
+            Event::ScheduleChanged { id, schedule } => {
+                self.passage = None;
+                let content = Content::Disclosure {
+                    title: if schedule.is_some() {
+                        "Schedule created"
+                    } else {
+                        "Schedule deleted"
+                    }
+                    .into(),
+                    text: schedule.as_ref().map_or_else(
+                        || id.0.clone(),
+                        |schedule| {
+                            format!(
+                                "{}\n{} · {}\n{}",
+                                id.0,
+                                schedule.next_due.to_rfc3339(),
+                                schedule.timezone,
+                                schedule.prompt
+                            )
+                        },
+                    ),
+                    tone: Tone::Normal,
+                    open: false,
+                };
+                if let Some(&index) = self.schedules.get(id) {
+                    self.replace(index, content);
+                } else {
+                    let index = self.push(content);
+                    self.schedules.insert(id.clone(), index);
+                }
+            }
+            Event::MonitorChanged(monitor) => {
+                use paper_core::monitor::MonitorStatus::*;
+                self.passage = None;
+                let state = match monitor.status {
+                    Running => "Running",
+                    Exited => "Exited",
+                    Failed => "Failed",
+                    Interrupted => "Interrupted",
+                    Cancelled => "Cancelled",
+                };
+                let title = format!("{} · {state}", monitor.name);
+                let mut details = String::new();
+                if monitor.dropped_bytes > 0 || monitor.dropped_lines > 0 {
+                    details = format!(
+                        "\nOutput truncated ({} bytes, {} lines omitted)",
+                        monitor.dropped_bytes, monitor.dropped_lines
+                    );
+                }
+                if let Some(code) = monitor.exit_code {
+                    details.push_str(&format!("\nExit code {code}"));
+                }
+                if let Some(detail) = &monitor.detail {
+                    details.push_str(&format!("\n{detail}"));
+                }
+                if let Some(&index) = self.monitors.get(&monitor.id) {
+                    if let Content::Disclosure {
+                        title: existing,
+                        text,
+                        ..
+                    } = &mut self.blocks[index].content
+                    {
+                        *existing = title;
+                        text.push_str(&details);
+                    }
+                    self.touch(index);
+                } else {
+                    let index = self.push(Content::Disclosure {
+                        title,
+                        text: format!("{}{}", monitor.id.0, details),
+                        tone: Tone::Normal,
+                        open: false,
+                    });
+                    self.monitors.insert(monitor.id.clone(), index);
+                }
+            }
+            Event::MonitorOutput { id, lines } => {
+                if let Some(&index) = self.monitors.get(id) {
+                    if let Content::Disclosure { text, .. } = &mut self.blocks[index].content {
+                        for line in lines {
+                            text.push_str(&format!(
+                                "\n[{}] {}{}",
+                                line.stream,
+                                line.text,
+                                if line.truncated { " …" } else { "" }
+                            ));
+                        }
+                    }
+                    self.touch(index);
+                }
+            }
+            Event::QuestionWaiting(question) => {
+                self.status = Status::Waiting;
+                self.question = Some(question.clone());
+                self.passage = None;
+                let text = question
+                    .questions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| {
+                        format!(
+                            "{}. {}{}",
+                            i + 1,
+                            q.prompt,
+                            if q.choices.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n   {}", q.choices.join(" / "))
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.question_block = Some(self.push(Content::Plain {
+                    label: Some("Waiting for your answer".into()),
+                    text,
+                    tone: Tone::Normal,
+                }));
+            }
+            Event::QuestionResolved { id, resolution } => {
+                if self
+                    .question
+                    .as_ref()
+                    .is_some_and(|question| question.id == *id)
+                {
+                    let label = match resolution {
+                        paper_core::question::Resolution::Answered { .. } => "Answered",
+                        paper_core::question::Resolution::TimedOut => "Question timed out",
+                        paper_core::question::Resolution::Cancelled => "Question cancelled",
+                    };
+                    self.close_question(label);
+                    self.status = Status::Busy;
                 }
             }
             Event::TurnStarted {} => {
@@ -165,7 +406,10 @@ impl Transcript {
                 }
             }
             Event::SessionArchive { archived } => self.archived = *archived,
-            Event::SessionMetadata { .. }
+            Event::TodoChanged { .. }
+            | Event::GoalRequestStarted { .. }
+            | Event::QuestionContinued {}
+            | Event::SessionMetadata { .. }
             | Event::SessionForked(_)
             | Event::RoundCommitted { .. }
             | Event::ContextCalibrated { .. }
@@ -173,6 +417,7 @@ impl Transcript {
             Event::Usage(usage) => self.usage = Some(usage.clone()),
             Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {
                 if &self.active == turn {
+                    self.close_question("Question closed");
                     self.active = None;
                     self.passage = None;
                 }
@@ -213,6 +458,50 @@ impl Transcript {
             }
         }
         Ok(())
+    }
+
+    fn show_goal(&mut self) {
+        use paper_core::work::GoalStatus::*;
+        self.passage = None;
+        let goal = self.goal.as_ref().expect("current goal");
+        let status = match goal.status {
+            Active => "Active",
+            Completed => "Completed",
+            Cleared => "Cleared",
+            BudgetExhausted => "Budget exhausted",
+        };
+        let budget = goal
+            .token_budget
+            .map_or(String::new(), |limit| format!(" / {limit}"));
+        let overrun = if goal.overrun() > 0 {
+            format!("\n{} tokens over budget", goal.overrun())
+        } else {
+            String::new()
+        };
+        let content = Content::Disclosure {
+            title: format!("Goal · {status}"),
+            text: format!(
+                "{}\n{}{} tokens used ({} estimated){overrun}",
+                goal.text, goal.tokens_used, budget, goal.estimated_tokens
+            ),
+            tone: Tone::Normal,
+            open: true,
+        };
+        if let Some(index) = self.goal_block {
+            self.replace(index, content);
+        } else {
+            self.goal_block = Some(self.push(content));
+        }
+    }
+
+    fn close_question(&mut self, title: &str) {
+        self.question = None;
+        if let Some(index) = self.question_block.take() {
+            if let Content::Plain { label, .. } = &mut self.blocks[index].content {
+                *label = Some(title.into());
+            }
+            self.touch(index);
+        }
     }
 
     fn push(&mut self, content: Content) -> usize {

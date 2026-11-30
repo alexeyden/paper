@@ -12,3 +12,5 @@ serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
 uuid.workspace = true
+chrono-tz = "0.10"
+iana-time-zone = "0.1"

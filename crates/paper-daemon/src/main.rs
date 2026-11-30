@@ -21,9 +21,34 @@ async fn run() -> Result<()> {
         .ok()
         .filter(|key| !key.is_empty());
     let provider = Arc::new(DeepSeek::new(&config.providers.deepseek, key.clone())?);
+    let brave_key = config.web.search.as_ref().and_then(|_| {
+        env::var(&config.web.brave.api_key_env)
+            .ok()
+            .filter(|key| !key.is_empty())
+    });
+    let brave = match config.web.search {
+        Some(paper_core::config::SearchBackend::Brave) => {
+            let endpoint = reqwest::Url::parse(&config.web.brave.endpoint)?;
+            anyhow::ensure!(
+                endpoint.username().is_empty()
+                    && endpoint.password().is_none()
+                    && (endpoint.scheme() == "https"
+                        || (endpoint.scheme() == "http"
+                            && matches!(
+                                endpoint.host_str(),
+                                Some("127.0.0.1" | "localhost" | "[::1]")
+                            ))),
+                "Brave endpoint must use HTTPS or loopback HTTP"
+            );
+            Some((endpoint, brave_key.clone()))
+        }
+        None => None,
+    };
+    let web = paper_tools::WebTools::new(brave)?;
     let secrets = key
         .into_iter()
         .chain(env::var("DEEPSEEK_API_KEY").ok())
+        .chain(brave_key)
         .collect();
     let server = Server::bind_with_context(
         &paths.socket,
@@ -33,7 +58,8 @@ async fn run() -> Result<()> {
         config.defaults.max_steps,
         secrets,
         config.defaults.context,
-    )?;
+    )?
+    .with_web_tools(web);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let stop = CancellationToken::new();

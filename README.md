@@ -39,11 +39,23 @@ paper daemon status
 paper daemon stop
 ```
 
-Set a name with `--name` at creation. `paper logs` emits sequenced JSONL records. Headless turns accept `text`, `json`, and `stream-json` output formats. Set `--cwd`, `--model`, or `--provider` when creating a session. Resume inherits those settings. `paper kill` cancels the turn and archives the session. An explicit resume reopens it. A daemon restart marks unfinished turns interrupted and displays any unfinished tool as outcome unknown.
+Set a name with `--name` at creation. `paper logs` emits sequenced JSONL records. Headless turns accept `text`, `json`, and `stream-json` output formats. Set `--cwd`, `--model`, or `--provider` when creating a session. Resume inherits those settings. `paper kill` cancels the turn and archives the session. An explicit resume reopens it. A daemon restart restores waiting questions and marks unfinished dispatched tools as outcome unknown.
 
 Set `context_window` and `compaction_threshold` under `[defaults]` to adjust when Paper summarizes older exchanges. Use `[defaults.model_context_windows]` for per-model window overrides. Summaries live in `memory.md` alongside the original journal.
 
 Run `cargo test --locked --workspace` for the credential-free suite. The credential-free suite drives both CLI modes against a loopback DeepSeek-compatible fixture. See the [M2 validation notes](docs/m2-validation.md) for crash, replay, and Veter coverage.
+
+## Background work
+
+In a sheet, use `/cron once 2027-01-15T15:00:00Z Check the repository` for a one-shot or `/cron add 0 9 * * 1-5 --tz=Europe/Berlin | Check the repository` for a recurring prompt. Use `/cron list` and `/cron delete ID` to manage schedules. Add `--catch-up` to a recurring schedule to run one missed occurrence after a daemon restart.
+
+Use `/goal set --budget=10000 Audit the repository` to set a token budget for the goal’s autonomous turns. The model can use `schedule.wake` to arrange the next wake. Use `/goal get`, `/goal complete`, or `/goal clear` to manage the current goal.
+
+Start a shell monitor with `/monitor start NAME | command` or a WebSocket monitor with `/monitor ws NAME | ws://host/path`. Use `/monitor list` and `/monitor cancel ID` to manage them. The daemon keeps running schedules and monitors after you detach. Questions appear when you next attach and support answers from another sheet or `paper answer SESSION QUESTION_ID '["answer"]'`. Headless `stream-json` emits the `question.waiting` record with the question ID.
+
+To enable Brave search, set `search = "brave"` under `[web]` in `config.toml` and supply `BRAVE_SEARCH_API_KEY` to paperd. Override the credential variable with `api_key_env` under `[web.brave]`.
+
+See the [M3 validation notes](docs/m3-validation.md) for clock behavior, recovery boundaries, and resource limits.
 
 ## Planned shape
 

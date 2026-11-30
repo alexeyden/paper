@@ -12,6 +12,11 @@ macro_rules! id {
 id!(SessionId);
 id!(TurnId);
 id!(ToolCallId);
+id!(ScheduleId);
+id!(InputId);
+id!(QuestionId);
+id!(GoalId);
+id!(MonitorId);
 
 impl SessionId {
     pub fn fresh() -> Self {

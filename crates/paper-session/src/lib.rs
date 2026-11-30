@@ -5,3 +5,7 @@ mod catalog;
 
 pub use catalog::{Catalog, IndexedSession};
 pub use journal::{atomic_write, JournalIndex, JournalReader, LEGACY_RECORD_BYTES};
+
+mod schedule;
+
+pub use schedule::{FiringBatch, ScheduleFailure, ScheduleListing};

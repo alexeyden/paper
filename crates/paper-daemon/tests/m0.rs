@@ -981,3 +981,6 @@ async fn json_interrupt_reports_unknown_daemon_outcome() {
         check("json", "disconnect", "unconfirmed"),
     );
 }
+
+#[path = "support/m3.rs"]
+mod m3;

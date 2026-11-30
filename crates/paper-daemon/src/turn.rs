@@ -1,12 +1,16 @@
 use crate::{
-    history::{round, Memory},
+    history::{round, Continuation, Memory},
     redact::Redactor,
     session::Command,
+    storage::Waiting,
 };
 use futures_util::StreamExt;
 use paper_core::{
     event::{Event, Outcome, RoundTool, Terminal},
-    ids::{ToolCallId, TurnId},
+    ids::{GoalId, QuestionId, ToolCallId, TurnId},
+    question::{AskRequest, WaitingQuestion},
+    tool::{ToolCall, ToolResult},
+    work::Goal,
 };
 use paper_providers::{CompletionRequest, Message, Provider, ProviderEvent, StopReason};
 use serde_json::Value;
@@ -19,6 +23,8 @@ const MAX_ROUND_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct Worker {
     pub id: TurnId,
+    pub goal: Option<GoalId>,
+    pub resume_pending: std::sync::atomic::AtomicBool,
     pub cwd: PathBuf,
     pub model: String,
     pub max_steps: usize,
@@ -26,6 +32,7 @@ pub(crate) struct Worker {
     pub compaction_threshold: f64,
     pub shell_path: Option<OsString>,
     pub provider: Arc<dyn Provider>,
+    pub web: paper_tools::WebTools,
     pub redactor: Arc<Redactor>,
     pub cancel: CancellationToken,
     pub session: mpsc::Sender<Command>,
@@ -36,6 +43,8 @@ enum End {
     Limit,
     Provider(String),
     Storage,
+    Waiting,
+    GoalStopped,
 }
 
 impl Worker {
@@ -45,6 +54,7 @@ impl Worker {
         mut memory: Option<Memory>,
         mut current: Vec<Message>,
         mut ratio: Option<f64>,
+        continuation: Option<(Waiting, Continuation)>,
     ) {
         let terminal = |outcome, message| Terminal {
             interrupted: false,
@@ -52,7 +62,13 @@ impl Worker {
             message,
         };
         let terminal = match self
-            .complete(&exchanges, &mut memory, &mut current, &mut ratio)
+            .complete(
+                &exchanges,
+                &mut memory,
+                &mut current,
+                &mut ratio,
+                continuation,
+            )
             .await
         {
             Ok(()) => Some(terminal(Outcome::Success, None)),
@@ -66,6 +82,11 @@ impl Worker {
                 Some(self.redactor.text(&message)),
             )),
             Err(End::Storage) => None,
+            Err(End::Waiting) => return,
+            Err(End::GoalStopped) => Some(terminal(
+                Outcome::GoalStopped,
+                Some("Goal ended or reached its token budget".into()),
+            )),
         };
         let _ = self
             .session
@@ -106,10 +127,43 @@ impl Worker {
         memory: &mut Option<Memory>,
         current: &mut Vec<Message>,
         ratio: &mut Option<f64>,
+        continuation: Option<(Waiting, Continuation)>,
     ) -> Result<(), End> {
-        for _ in 0..self.max_steps {
+        let mut first_step = 0;
+        if let Some((waiting, mut resumed)) = continuation {
+            let question = waiting.question;
+            first_step = question.step + 1;
+            if waiting.round_committed {
+                *current = resumed.messages;
+            } else {
+                let mut completed = question.completed;
+                if !waiting.ask_completed {
+                    let result = waiting.resolution.ok_or(End::Storage)?.result();
+                    self.complete_tool(&question.asking.call, result.clone())
+                        .await?;
+                    resumed.results.push((question.asking.call.clone(), result));
+                }
+                completed.push(question.asking);
+                let resumed_count = waiting.resumed_tools.len();
+                completed.extend(waiting.resumed_tools);
+                let calls = question
+                    .remaining
+                    .into_iter()
+                    .skip(resumed_count)
+                    .map(|call| (call.clone(), call))
+                    .collect();
+                let results = self
+                    .dispatch_round(question.step, calls, completed, resumed.results)
+                    .await?;
+                *current = resumed.messages;
+                current.extend(round(resumed.text, resumed.reasoning, &results));
+            }
+        }
+        for step in first_step..self.max_steps {
             self.check_cancel()?;
-            let request = self.request(exchanges, memory, current, *ratio).await?;
+            let mut request = self.request(exchanges, memory, current, *ratio).await?;
+            let charge = self.begin_request(&mut request).await?;
+            let mut usage = None;
             let request_bytes = request_bytes(&request);
             let mut stream = self.stream(request).await?;
             let mut calls = Vec::new();
@@ -133,21 +187,7 @@ impl Worker {
                         }
                     }
                     Some(Ok(ProviderEvent::ToolCall(call))) => calls.push(call),
-                    Some(Ok(ProviderEvent::Usage(usage))) => {
-                        if usage.prompt_tokens > 0 {
-                            let observed = (usage.prompt_tokens as f64
-                                / request_bytes.max(1) as f64)
-                                .clamp(0.05, 2.0);
-                            let calibrated =
-                                ratio.map_or(observed, |old| old * 0.75 + observed * 0.25);
-                            *ratio = Some(calibrated);
-                            self.store(Event::ContextCalibrated {
-                                tokens_per_byte: calibrated,
-                            })
-                            .await?;
-                        }
-                        self.store(Event::Usage(usage)).await?;
-                    }
+                    Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
                     Some(Ok(ProviderEvent::Done(stop))) => break Ok(stop),
                     Some(Err(e)) => break Err(End::Provider(format!("{e:#}"))),
                     None => {
@@ -158,6 +198,26 @@ impl Worker {
                 }
             };
             drop(stream);
+            let used = usage.as_ref().map(|usage| usage.total_tokens);
+            if let Some(usage) = usage {
+                if usage.prompt_tokens > 0 {
+                    let observed =
+                        (usage.prompt_tokens as f64 / request_bytes.max(1) as f64).clamp(0.05, 2.0);
+                    let calibrated = ratio.map_or(observed, |old| old * 0.75 + observed * 0.25);
+                    *ratio = Some(calibrated);
+                    self.store(Event::ContextCalibrated {
+                        tokens_per_byte: calibrated,
+                    })
+                    .await?;
+                }
+                self.store(Event::Usage(usage)).await?;
+            }
+            self.charge_request(
+                charge,
+                used,
+                text.received.saturating_add(reasoning.received),
+            )
+            .await?;
             self.flush(&mut text, false).await?;
             self.flush(&mut reasoning, true).await?;
             let stop = finish?;
@@ -175,10 +235,9 @@ impl Worker {
                 _ => return Err(End::Provider(format!("Provider ended with {stop:?}"))),
             }
 
-            let mut committed = Vec::new();
-            let mut results = Vec::new();
             let mut prepared = Vec::new();
             let mut encoded_bytes = 0;
+            let mut call_ids = std::collections::HashSet::new();
             for call in calls {
                 let parsed = serde_json::from_str(&call.arguments);
                 let mut arguments = parsed
@@ -195,6 +254,11 @@ impl Worker {
                         self.redactor.text(&call.arguments)
                     },
                 };
+                if !call_ids.insert(normalized.id.clone()) {
+                    return Err(End::Provider(
+                        "Provider reused a tool call ID in one round".into(),
+                    ));
+                }
                 encoded_bytes += serde_json::to_vec(&normalized)
                     .map_err(|error| End::Provider(error.to_string()))?
                     .len();
@@ -203,57 +267,193 @@ impl Worker {
                         "Provider tool calls exceed the round size limit".into(),
                     ));
                 }
-                prepared.push((call, normalized, arguments));
+                prepared.push((call, normalized));
             }
-            for (call, normalized, arguments) in prepared {
-                if self.cancel.is_cancelled() {
-                    break;
-                }
-                let start_seq = self
-                    .store(Event::ToolStarted {
-                        call_id: normalized.id.clone(),
-                        name: normalized.name.clone(),
-                        arguments,
-                    })
-                    .await?;
-                self.check_cancel()?;
-                let mut result = paper_tools::dispatch(
-                    &call,
-                    &self.cwd,
-                    &self.cancel,
-                    self.shell_path.as_deref(),
-                )
-                .await;
-                if let Some(data) = &mut result.data {
-                    self.redactor.value(data);
-                }
-                if let Some(error) = &mut result.error {
-                    error.message = self.redactor.text(&error.message);
-                }
-                self.store(Event::ToolCompleted {
-                    call_id: normalized.id.clone(),
-                    name: normalized.name.clone(),
-                    result: result.clone(),
-                })
+            let results = self
+                .dispatch_round(step, prepared, Vec::new(), Vec::new())
                 .await?;
-                committed.push(RoundTool {
-                    start_seq,
-                    call: normalized.clone(),
-                });
-                results.push((normalized, result));
-            }
-            if !committed.is_empty() {
-                self.store(Event::RoundCommitted {
-                    version: 1,
-                    tools: committed,
-                })
-                .await?;
-                current.extend(round(text.safe, reasoning.safe, &results));
-            }
+            current.extend(round(text.safe, reasoning.safe, &results));
             self.check_cancel()?;
         }
         self.check_cancel()?;
         Err(End::Limit)
+    }
+
+    async fn dispatch_round(
+        &self,
+        step: usize,
+        calls: Vec<(ToolCall, ToolCall)>,
+        mut committed: Vec<RoundTool>,
+        mut results: Vec<(ToolCall, ToolResult)>,
+    ) -> Result<Vec<(ToolCall, ToolResult)>, End> {
+        let mut calls = calls.into_iter().peekable();
+        while let Some((call, normalized)) = calls.next() {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            if paper_tools::is_read_only(&call.name) {
+                let mut batch = vec![(call, normalized)];
+                while batch.len() < 4
+                    && calls
+                        .peek()
+                        .is_some_and(|(next, _)| paper_tools::is_read_only(&next.name))
+                {
+                    batch.extend(calls.next());
+                }
+                let mut starts = Vec::with_capacity(batch.len());
+                for (_, normalized) in &batch {
+                    starts.push(self.start_tool(normalized).await?);
+                }
+                let outputs = futures_util::future::join_all(
+                    batch.iter().map(|(call, _)| self.external_tool(call)),
+                )
+                .await;
+                for (((_, normalized), start_seq), result) in
+                    batch.into_iter().zip(starts).zip(outputs)
+                {
+                    let result = self.complete_tool(&normalized, result).await?;
+                    committed.push(RoundTool {
+                        start_seq,
+                        call: normalized.clone(),
+                    });
+                    results.push((normalized, result));
+                }
+                continue;
+            }
+            let start_seq = self.start_tool(&normalized).await?;
+            self.check_cancel()?;
+            let result = if call.name == "ask_user" {
+                match serde_json::from_str::<AskRequest>(&normalized.arguments)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|request| {
+                        request.validate()?;
+                        Ok(request)
+                    }) {
+                    Ok(request) => {
+                        let (ack, written) = oneshot::channel();
+                        let question = WaitingQuestion {
+                            version: 1,
+                            id: QuestionId(format!("question_{}_{}", self.id.0, start_seq)),
+                            questions: request.questions,
+                            deadline: request.deadline,
+                            step,
+                            completed: committed,
+                            asking: RoundTool {
+                                start_seq,
+                                call: normalized,
+                            },
+                            remaining: calls.map(|(_, call)| call).collect(),
+                        };
+                        self.session
+                            .send(Command::Suspend {
+                                id: self.id.clone(),
+                                question,
+                                ack,
+                            })
+                            .await
+                            .map_err(|_| End::Storage)?;
+                        match written.await.map_err(|_| End::Storage)? {
+                            Ok(()) => return Err(End::Waiting),
+                            Err(()) => {
+                                self.check_cancel()?;
+                                return Err(End::Storage);
+                            }
+                        }
+                    }
+                    Err(error) => ToolResult::failure("invalid_arguments", error.to_string(), None),
+                }
+            } else if paper_tools::is_session_tool(&call.name) {
+                self.actor_tool(&normalized, start_seq).await?
+            } else {
+                self.external_tool(&call).await
+            };
+            let result = self.complete_tool(&normalized, result).await?;
+            committed.push(RoundTool {
+                start_seq,
+                call: normalized.clone(),
+            });
+            results.push((normalized, result));
+        }
+        if !committed.is_empty() {
+            self.store(Event::RoundCommitted {
+                version: 1,
+                tools: committed,
+            })
+            .await?;
+        }
+        Ok(results)
+    }
+
+    async fn start_tool(&self, call: &ToolCall) -> Result<u64, End> {
+        let arguments = serde_json::from_str(&call.arguments)
+            .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+        self.store(Event::ToolStarted {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments,
+        })
+        .await
+    }
+
+    async fn external_tool(&self, call: &ToolCall) -> ToolResult {
+        match call.name.as_str() {
+            "web.fetch" | "web.search" => {
+                self.web
+                    .dispatch(&call.name, &call.arguments, &self.cancel)
+                    .await
+            }
+            _ => {
+                paper_tools::dispatch(call, &self.cwd, &self.cancel, self.shell_path.as_deref())
+                    .await
+            }
+        }
+    }
+
+    async fn actor_tool(&self, call: &ToolCall, start_seq: u64) -> Result<ToolResult, End> {
+        let args: Value = match serde_json::from_str(&call.arguments) {
+            Ok(Value::Object(args)) => Value::Object(args),
+            _ => {
+                return Ok(ToolResult::failure(
+                    "invalid_arguments",
+                    "Expected a JSON object",
+                    None,
+                ))
+            }
+        };
+        let (reply, result) = oneshot::channel();
+        self.session
+            .send(Command::Operation {
+                method: call.name.clone(),
+                args,
+                start_seq: Some(start_seq),
+                reply,
+            })
+            .await
+            .map_err(|_| End::Storage)?;
+        Ok(match result.await.map_err(|_| End::Storage)? {
+            Ok(value) => ToolResult::success(value),
+            Err(error) => ToolResult::failure("operation_failed", error.message, error.data),
+        })
+    }
+
+    async fn complete_tool(
+        &self,
+        call: &ToolCall,
+        mut result: ToolResult,
+    ) -> Result<ToolResult, End> {
+        if let Some(data) = &mut result.data {
+            self.redactor.value(data);
+        }
+        if let Some(error) = &mut result.error {
+            error.message = self.redactor.text(&error.message);
+        }
+        self.store(Event::ToolCompleted {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            result: result.clone(),
+        })
+        .await?;
+        Ok(result)
     }
 
     async fn delta(
@@ -304,6 +504,12 @@ impl Worker {
         &self,
         request: CompletionRequest,
     ) -> Result<paper_providers::EventStream, End> {
+        if self
+            .resume_pending
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.store(Event::QuestionContinued {}).await?;
+        }
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(End::Cancelled),
@@ -424,35 +630,104 @@ impl Worker {
 
     async fn summarize(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         max_tokens: usize,
     ) -> Result<String, End> {
-        let mut stream = self.stream(request).await?;
+        let charge = self.begin_request(&mut request).await?;
+        let mut stream = match self.stream(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.charge_request(charge, None, 0).await?;
+                return Err(error);
+            }
+        };
         let mut summary = String::new();
-        loop {
+        let mut usage = None;
+        let result = loop {
             let event = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Err(End::Cancelled),
+                _ = self.cancel.cancelled() => break Err(End::Cancelled),
                 event = stream.next() => event,
             };
             match event {
                 Some(Ok(ProviderEvent::TextDelta(text))) => {
                     if summary.len().saturating_add(text.len()) > max_tokens * 4 {
-                        return Err(End::Provider("Summary exceeded its size limit".into()));
+                        break Err(End::Provider("Summary exceeded its size limit".into()));
                     }
                     summary.push_str(&text);
                 }
                 Some(Ok(ProviderEvent::Done(StopReason::Stop))) if !summary.trim().is_empty() => {
-                    return Ok(self.redactor.text(&summary));
+                    break Ok(self.redactor.text(&summary));
                 }
-                Some(Ok(ProviderEvent::Usage(_) | ProviderEvent::ReasoningDelta(_))) => {}
+                Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
+                Some(Ok(ProviderEvent::ReasoningDelta(_))) => {}
                 _ => {
-                    return Err(End::Provider(
+                    break Err(End::Provider(
                         "Provider did not finish the context summary".into(),
                     ))
                 }
             }
+        };
+        let used = usage.as_ref().map(|usage| usage.total_tokens);
+        if let Some(usage) = usage {
+            self.store(Event::Usage(usage)).await?;
         }
+        self.charge_request(charge, used, summary.len()).await?;
+        result
+    }
+
+    async fn begin_request(
+        &self,
+        request: &mut CompletionRequest,
+    ) -> Result<Option<(u64, u64)>, End> {
+        let Some(goal) = &self.goal else {
+            return Ok(None);
+        };
+        let estimate = request_bytes(request) as u64 + 4096;
+        let (reply, result) = oneshot::channel();
+        self.session
+            .send(Command::GoalRequest {
+                turn: self.id.clone(),
+                goal: goal.clone(),
+                estimate,
+                reply,
+            })
+            .await
+            .map_err(|_| End::Storage)?;
+        let value = result
+            .await
+            .map_err(|_| End::Storage)?
+            .map_err(|_| End::Storage)?;
+        if value.is_null() {
+            return Err(End::GoalStopped);
+        }
+        let goal: Goal = serde_json::from_value(value["goal"].clone()).map_err(|_| End::Storage)?;
+        let remaining = goal
+            .remaining()
+            .map_or("unlimited".into(), |left| left.to_string());
+        request.instructions.push_str(&format!(
+            "\nCurrent goal: {}\nRemaining goal tokens: {remaining}",
+            goal.text
+        ));
+        Ok(Some((value["seq"].as_u64().ok_or(End::Storage)?, estimate)))
+    }
+
+    async fn charge_request(
+        &self,
+        charge: Option<(u64, u64)>,
+        used: Option<u64>,
+        output_bytes: usize,
+    ) -> Result<(), End> {
+        if let (Some((request_seq, estimate)), Some(goal_id)) = (charge, &self.goal) {
+            self.store(Event::GoalRequestCharged {
+                request_seq,
+                goal_id: goal_id.clone(),
+                tokens: used.unwrap_or_else(|| estimate.saturating_add(output_bytes as u64)),
+                estimated: used.is_none(),
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 

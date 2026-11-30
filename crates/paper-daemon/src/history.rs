@@ -50,9 +50,36 @@ pub(crate) fn round(
 }
 
 impl History {
+    pub fn continuation(
+        &mut self,
+        tools: &[paper_core::event::RoundTool],
+    ) -> std::io::Result<Continuation> {
+        let exchange = self
+            .current
+            .take()
+            .ok_or_else(|| std::io::Error::other("Missing waiting exchange"))?;
+        let mut results = Vec::new();
+        for tool in tools {
+            let (_, _, result) = exchange
+                .results
+                .get(&tool.start_seq)
+                .filter(|(id, name, _)| *id == tool.call.id && *name == tool.call.name)
+                .ok_or_else(|| std::io::Error::other("Missing completed tool result"))?;
+            results.push((tool.call.clone(), result.clone()));
+        }
+        Ok(Continuation {
+            messages: exchange.messages,
+            text: exchange.text,
+            reasoning: exchange.reasoning,
+            results,
+        })
+    }
+
     pub fn apply(&mut self, record: &Record) {
         match &record.event {
-            Event::UserPrompt { text } | Event::PromptAccepted { text, .. } => {
+            Event::UserPrompt { text }
+            | Event::PromptAccepted { text, .. }
+            | Event::InputAccepted { text, .. } => {
                 self.current = Some(Exchange {
                     id: record.turn_id.clone(),
                     messages: vec![Message::User(text.clone())],
@@ -162,4 +189,11 @@ impl History {
             _ => {}
         }
     }
+}
+
+pub(crate) struct Continuation {
+    pub messages: Vec<Message>,
+    pub text: String,
+    pub reasoning: String,
+    pub results: Vec<(ToolCall, ToolResult)>,
 }

@@ -1,0 +1,271 @@
+use crate::shell;
+use futures_util::StreamExt;
+use paper_core::monitor::{Monitor, MonitorLine, MonitorStatus};
+use std::{ffi::OsStr, io, path::Path, time::Duration};
+use tokio::{io::AsyncReadExt, sync::mpsc};
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+use tokio_util::sync::CancellationToken;
+
+const MAX_LINE: usize = 4096;
+const MAX_RETAINED: usize = 128 * 1024;
+const MAX_LINES: usize = 512;
+
+pub enum Source {
+    Shell(String),
+    WebSocket(String),
+}
+
+pub async fn run(
+    mut monitor: Monitor,
+    source: Source,
+    cwd: &Path,
+    path: Option<&OsStr>,
+    retry: bool,
+    cancel: CancellationToken,
+    output: mpsc::Sender<MonitorLine>,
+) -> Monitor {
+    let mut capture = Capture {
+        output,
+        bytes: 0,
+        lines: 0,
+        dropped_lines: 0,
+        dropped_bytes: 0,
+        notice_sent: false,
+    };
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let result = match &source {
+            Source::Shell(script) => command(cwd, path, script, &cancel, &mut capture).await,
+            Source::WebSocket(url) => websocket(url, &cancel, &mut capture).await,
+        };
+        match result {
+            _ if cancel.is_cancelled() => {
+                monitor.status = MonitorStatus::Cancelled;
+                break;
+            }
+            Ok(Some(0)) | Ok(None) => {
+                monitor.status = MonitorStatus::Exited;
+                monitor.exit_code = result.ok().flatten();
+                break;
+            }
+            Ok(code) => {
+                monitor.status = MonitorStatus::Failed;
+                monitor.exit_code = code;
+            }
+            Err(error) => {
+                monitor.status = MonitorStatus::Failed;
+                monitor.detail = Some(error.to_string());
+            }
+        }
+        if !retry {
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => { monitor.status = MonitorStatus::Cancelled; break; }
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+        monitor.exit_code = None;
+        monitor.detail = None;
+    }
+    monitor.dropped_bytes = capture.dropped_bytes;
+    monitor.dropped_lines = capture.dropped_lines;
+    monitor
+}
+
+struct Capture {
+    output: mpsc::Sender<MonitorLine>,
+    bytes: usize,
+    lines: usize,
+    dropped_lines: u64,
+    dropped_bytes: u64,
+    notice_sent: bool,
+}
+
+impl Capture {
+    fn push(&mut self, stream: &str, bytes: &[u8], omitted: u64) {
+        self.notice();
+        let text = String::from_utf8_lossy(bytes);
+        let mut end = text.len().min(MAX_LINE);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let omitted = omitted.saturating_add((text.len() - end) as u64);
+        let text = &text[..end];
+        if self.lines < MAX_LINES - 1 && self.bytes + text.len() <= MAX_RETAINED - 64 {
+            let line = MonitorLine {
+                stream: stream.into(),
+                text: text.to_owned(),
+                truncated: omitted > 0,
+            };
+            let len = line.text.len();
+            if self.output.try_send(line).is_ok() {
+                self.bytes += len;
+                self.lines += 1;
+                self.dropped_bytes = self.dropped_bytes.saturating_add(omitted);
+                return;
+            }
+        }
+        self.dropped_bytes = self
+            .dropped_bytes
+            .saturating_add(bytes.len() as u64 + omitted);
+        self.dropped_lines = self.dropped_lines.saturating_add(1);
+        self.notice();
+    }
+
+    fn notice(&mut self) {
+        if !self.notice_sent && (self.dropped_lines > 0 || self.dropped_bytes > 0) {
+            self.notice_sent = self
+                .output
+                .try_send(MonitorLine {
+                    stream: "monitor".into(),
+                    text: "Output truncated. Monitoring continues.".into(),
+                    truncated: false,
+                })
+                .is_ok();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Line {
+    bytes: Vec<u8>,
+    omitted: u64,
+}
+
+impl Line {
+    fn feed(&mut self, stream: &str, chunk: &[u8], capture: &mut Capture) {
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let line = part.strip_suffix(b"\n").unwrap_or(part);
+            let take = line.len().min(MAX_LINE - self.bytes.len());
+            self.bytes.extend_from_slice(&line[..take]);
+            self.omitted = self.omitted.saturating_add((line.len() - take) as u64);
+            if part.ends_with(b"\n") {
+                capture.push(
+                    stream,
+                    self.bytes.strip_suffix(b"\r").unwrap_or(&self.bytes),
+                    self.omitted,
+                );
+                self.bytes.clear();
+                self.omitted = 0;
+            }
+        }
+    }
+
+    fn finish(self, stream: &str, capture: &mut Capture) {
+        if !self.bytes.is_empty() || self.omitted > 0 {
+            capture.push(stream, &self.bytes, self.omitted);
+        }
+    }
+}
+
+async fn command(
+    cwd: &Path,
+    path: Option<&OsStr>,
+    script: &str,
+    cancel: &CancellationToken,
+    capture: &mut Capture,
+) -> io::Result<Option<i32>> {
+    let mut command = shell::command(cwd, script, path);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: only async-signal-safe syscalls run in the child before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let mut child = command.spawn()?;
+    let group = child.id().expect("spawned child PID") as libc::pid_t;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut out = Line::default();
+    let mut err = Line::default();
+    let mut out_buffer = [0; 8192];
+    let mut err_buffer = [0; 8192];
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Monitor cancelled")),
+        result = async {
+            let (mut more_out, mut more_err) = (true, true);
+            while more_out || more_err {
+                tokio::select! {
+                    read = stdout.read(&mut out_buffer), if more_out => {
+                        let size = read?;
+                        more_out = size > 0;
+                        out.feed("stdout", &out_buffer[..size], capture);
+                    }
+                    read = stderr.read(&mut err_buffer), if more_err => {
+                        let size = read?;
+                        more_err = size > 0;
+                        err.feed("stderr", &err_buffer[..size], capture);
+                    }
+                }
+            }
+            let status = child.wait().await?;
+            Ok(Some(status.code().unwrap_or(-1)))
+        } => result,
+    };
+    if result.is_err() {
+        // SAFETY: the unreaped child still owns this process group.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        let _ = child.wait().await;
+    }
+    out.finish("stdout", capture);
+    err.finish("stderr", capture);
+    result
+}
+
+async fn websocket(
+    url: &str,
+    cancel: &CancellationToken,
+    capture: &mut Capture,
+) -> io::Result<Option<i32>> {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(64 * 1024);
+    config.max_frame_size = Some(64 * 1024);
+    let mut socket = tokio::select! {
+        _ = cancel.cancelled() => return Ok(None),
+        result = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_with_config(url, Some(config), false)) =>
+            result.map_err(io::Error::other)?.map_err(io::Error::other)?.0,
+    };
+    loop {
+        let message = tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            message = socket.next() => message,
+        };
+        match message {
+            Some(Ok(Message::Text(text))) => {
+                for line in text.split('\n') {
+                    let take = line.len().min(MAX_LINE);
+                    capture.push(
+                        "websocket",
+                        &line.as_bytes()[..take],
+                        (line.len() - take) as u64,
+                    );
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "WebSocket disconnected",
+                ))
+            }
+            Some(Err(error)) => return Err(io::Error::other(error)),
+            _ => {}
+        }
+    }
+}

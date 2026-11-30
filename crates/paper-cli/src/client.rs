@@ -161,18 +161,14 @@ pub async fn run(
                         stdout.flush().await?;
                     }
                     Event::TextDelta { text: delta } => text.push_str(&delta),
+                    Event::QuestionWaiting(question) if output == Output::Text => {
+                        eprintln!(
+                            "paper: waiting for question {} in session {}",
+                            question.id.0, session.0
+                        );
+                    }
                     Event::Usage(received) => {
-                        if let Some(total) = &mut usage {
-                            total.prompt_tokens =
-                                total.prompt_tokens.saturating_add(received.prompt_tokens);
-                            total.completion_tokens = total
-                                .completion_tokens
-                                .saturating_add(received.completion_tokens);
-                            total.total_tokens =
-                                total.total_tokens.saturating_add(received.total_tokens);
-                        } else {
-                            usage = Some(received);
-                        }
+                        usage.get_or_insert_with(Usage::default).add(&received);
                     }
                     Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {
                         if output != Output::Text {

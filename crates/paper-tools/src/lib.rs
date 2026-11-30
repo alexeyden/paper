@@ -1,5 +1,8 @@
 mod fs;
+pub mod monitor;
 mod shell;
+mod web;
+pub use web::WebTools;
 
 use paper_core::tool::{ToolCall, ToolDefinition, ToolResult};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
@@ -13,8 +16,24 @@ pub fn definitions() -> Vec<ToolDefinition> {
     let positive = json!({"type":"integer","minimum":1});
     [
         ("fs.read", "Read numbered UTF-8 lines from a file.", json!({"path":path,"start_line":positive,"limit":positive}), &["path"][..]),
+        ("fs.list", "List sorted names and entry kinds in a directory. Defaults to the working directory.", json!({"path":path}), &[]),
+        ("fs.glob", "Find paths by glob, relative to the base directory. Recursive ** is supported. Symlinks are not followed.", json!({"path":path,"pattern":string}), &["pattern"]),
+        ("fs.grep", "Find a case-sensitive literal in UTF-8 files. Paths are relative to the base. Binary files and symlinks are skipped.", json!({"path":path,"query":string}), &["query"]),
+        ("web.fetch", "Fetch an HTTP(S) document and return readable Markdown and its final URL.", json!({"url":string}), &["url"]),
+        ("web.search", "Search the configured web backend and return titles, snippets and URLs.", json!({"query":string}), &["query"]),
         ("fs.write", "Write a UTF-8 file atomically.", json!({"path":path,"content":string}), &["path","content"]),
         ("fs.edit", "Replace a unique exact string in a UTF-8 file.", json!({"path":path,"old_string":string,"new_string":string}), &["path","old_string","new_string"]),
+        ("ask_user", "Ask one to three questions. Optionally supply an absolute RFC 3339 deadline.", json!({"deadline":string,"questions":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","properties":{"prompt":string,"kind":{"type":"string","enum":["single_choice","multi_select","free_text"]},"choices":{"type":"array","items":string}},"required":["prompt","kind"],"additionalProperties":false}}}), &["questions"]),
+        ("schedule.create", "Schedule work with five-field cron or an absolute RFC 3339 one-shot time.", json!({"kind":{"type":"string","enum":["cron","once"]},"cron":string,"at":string,"timezone":string,"catch_up":{"type":"boolean"},"prompt":string}), &["kind","prompt"]),
+        ("schedule.list", "List this session's upcoming schedules.", json!({}), &[]),
+        ("schedule.delete", "Delete a schedule by ID.", json!({"id":string}), &["id"]),
+        ("todo.write", "Replace the current checklist with stable item IDs.", json!({"items":{"type":"array","items":{"type":"object","properties":{"id":string,"text":string,"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["id","text","status"],"additionalProperties":false}}}), &["items"]),
+        ("todo.update", "Update one checklist item by ID.", json!({"id":string,"text":string,"status":{"type":"string","enum":["pending","in_progress","completed"]}}), &["id"]),
+        ("todo.list", "Read the current checklist.", json!({}), &[]),
+        ("session.info", "Read session metadata and current goal usage.", json!({}), &[]),
+        ("session.goal", "Read, set, complete or clear the goal. Set requires text and accepts a positive token budget.", json!({"action":{"type":"string","enum":["get","set","complete","clear"]},"text":string,"token_budget":positive}), &["action"]),
+        ("schedule.wake", "Replace the current goal's next wake with a one-shot time in RFC 3339.", json!({"at":string,"prompt":string}), &["at","prompt"]),
+        ("shell.monitor", "Start, list or cancel a background monitor. Start requires a name and exactly one shell command or ws/wss URL.", json!({"action":{"type":"string","enum":["start","list","cancel"]},"id":string,"name":string,"command":string,"url":string,"retry":{"type":"boolean"}}), &["action"]),
         ("shell.run", "Run a shell command in the working directory. Timeout is in seconds.", json!({"command":string,"timeout":positive}), &["command"]),
     ].into_iter().map(|(name, description, properties, required)| ToolDefinition {
         name, description, parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
@@ -62,14 +81,51 @@ pub async fn dispatch(
             Ok(args) => shell::run(cwd, args, cancel, shell_path).await,
             Err(result) => result,
         },
-        "fs.read" | "fs.write" | "fs.edit" => {
+        "fs.read" | "fs.write" | "fs.edit" | "fs.list" | "fs.glob" | "fs.grep" => {
             let name = call.name.clone();
             let cwd = cwd.to_owned();
-            let cancel = cancel.clone();
-            tokio::task::spawn_blocking(move || fs::run(&name, &cwd, args, &cancel))
-                .await
-                .unwrap_or_else(|_| ToolResult::failure("internal", "File tool failed", None))
+            let deadline = matches!(name.as_str(), "fs.list" | "fs.glob" | "fs.grep")
+                .then_some(std::time::Duration::from_secs(15));
+            let search_cancel = cancel.child_token();
+            let worker_cancel = search_cancel.clone();
+            let worker =
+                tokio::task::spawn_blocking(move || fs::run(&name, &cwd, args, &worker_cancel));
+            let result = if let Some(deadline) = deadline {
+                match tokio::time::timeout(deadline, worker).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        search_cancel.cancel();
+                        return ToolResult::failure("timeout", "File search timed out", None);
+                    }
+                }
+            } else {
+                worker.await
+            };
+            result.unwrap_or_else(|_| ToolResult::failure("internal", "File tool failed", None))
         }
         _ => ToolResult::failure("unknown_tool", "Unknown tool", None),
     }
+}
+
+pub fn is_session_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "schedule.create"
+            | "schedule.list"
+            | "schedule.delete"
+            | "schedule.wake"
+            | "todo.write"
+            | "todo.update"
+            | "todo.list"
+            | "session.info"
+            | "session.goal"
+            | "shell.monitor"
+    )
+}
+
+pub fn is_read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "fs.read" | "fs.list" | "fs.glob" | "fs.grep" | "web.fetch" | "web.search"
+    )
 }

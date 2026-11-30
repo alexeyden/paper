@@ -9,6 +9,9 @@ name = "paperd"
 path = "src/main.rs"
 
 [dependencies]
+reqwest.workspace = true
+uuid.workspace = true
+chrono.workspace = true
 paper-core.workspace = true
 paper-session.workspace = true
 paper-providers.workspace = true

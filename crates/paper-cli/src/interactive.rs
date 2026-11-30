@@ -24,7 +24,7 @@ use paper_ui::{
     viewport::Viewport,
     wire::{Caps, Draw, Packet},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -223,6 +223,8 @@ impl Element {
 struct App {
     transcript: Transcript,
     composer: Composer,
+    answer: Option<AnswerEditor>,
+    info: Option<(String, Vec<String>, usize)>,
     viewport: Viewport,
     caps: Caps,
     theme: Theme,
@@ -250,6 +252,8 @@ impl App {
         Self {
             transcript,
             composer: Composer::default(),
+            answer: None,
+            info: None,
             viewport: Viewport::default(),
             caps,
             theme: match config.theme {
@@ -298,6 +302,9 @@ impl App {
             *deadline = None;
         }
         self.connecting = false;
+        if let Some(answer) = &mut self.answer {
+            answer.pending = false;
+        }
         self.dirty = true;
     }
 
@@ -352,6 +359,20 @@ impl App {
                     self.notice = Some(error.to_string());
                 }
             }
+            Message::Operation(method, result) => match result {
+                Ok(value) => {
+                    self.notice = None;
+                    if method != "session.answer" {
+                        self.show_operation(method, value);
+                    }
+                }
+                Err(error) => {
+                    if let Some(answer) = &mut self.answer {
+                        answer.pending = false;
+                    }
+                    self.notice = Some(error.to_string());
+                }
+            },
             Message::PreferenceError(error) => self.notice = Some(error.to_string()),
             Message::Open { result, created } => {
                 self.connecting = false;
@@ -446,6 +467,181 @@ impl App {
         }
     }
 
+    fn sync_answer(&mut self) {
+        match &self.transcript.question {
+            Some(question)
+                if self
+                    .answer
+                    .as_ref()
+                    .is_none_or(|editor| editor.id != question.id) =>
+            {
+                self.answer = Some(AnswerEditor {
+                    id: question.id.clone(),
+                    index: 0,
+                    answers: Vec::new(),
+                    pending: false,
+                    text: Composer::default(),
+                    selected: 0,
+                    checked: HashSet::new(),
+                });
+            }
+            None => self.answer = None,
+            _ => {}
+        }
+    }
+
+    fn answer_key(&mut self, key: Key, live: &Live) {
+        use paper_core::question::AnswerKind::*;
+        let Some(question) = &self.transcript.question else {
+            return;
+        };
+        let Some(editor) = &mut self.answer else {
+            return;
+        };
+        if !self.connected || editor.pending {
+            return;
+        }
+        if editor.index == question.questions.len() {
+            if matches!(key, Key::Enter) {
+                editor.pending = true;
+                let args = json!({"question_id":editor.id, "answers":editor.answers});
+                self.dispatch(
+                    live,
+                    Command::Operation {
+                        method: "session.answer",
+                        args,
+                    },
+                );
+            }
+            return;
+        }
+        let q = &question.questions[editor.index];
+        let answer = match key {
+            Key::Enter => match q.kind {
+                FreeText => {
+                    if let Err(error) = paper_core::question::validate_free_text(&editor.text.draft)
+                    {
+                        self.notice = Some(error.to_string());
+                        return;
+                    }
+                    json!(editor.text.draft)
+                }
+                SingleChoice => json!(q.choices[editor.selected]),
+                MultiSelect if !editor.checked.is_empty() => json!(q
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, choice)| editor.checked.contains(&i).then_some(choice))
+                    .collect::<Vec<_>>()),
+                MultiSelect => return,
+            },
+            key if matches!(q.kind, FreeText) => {
+                editor.text.edit(key);
+                self.notice = None;
+                return;
+            }
+            Key::Up => {
+                editor.selected = editor.selected.saturating_sub(1);
+                return;
+            }
+            Key::Down => {
+                editor.selected = (editor.selected + 1).min(q.choices.len() - 1);
+                return;
+            }
+            Key::Text(text) if text == " " && matches!(q.kind, MultiSelect) => {
+                if !editor.checked.insert(editor.selected) {
+                    editor.checked.remove(&editor.selected);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.notice = None;
+        editor.answers.push(answer);
+        editor.index += 1;
+        editor.selected = 0;
+        editor.checked.clear();
+        editor.text = Composer::default();
+        if editor.index == question.questions.len() {
+            editor.pending = true;
+            let args = json!({"question_id":editor.id, "answers":editor.answers});
+            self.dispatch(
+                live,
+                Command::Operation {
+                    method: "session.answer",
+                    args,
+                },
+            );
+        }
+    }
+
+    fn show_operation(&mut self, method: &str, value: Value) {
+        if let Some(items) = value["schedules"].as_array() {
+            let mut rows: Vec<_> = items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}  {}  {}",
+                        str_field(item, "id"),
+                        str_field(item, "next_due"),
+                        str_field(item, "prompt")
+                    )
+                })
+                .collect();
+            if let Some(failures) = value["failed_schedules"].as_array() {
+                for failure in failures {
+                    rows.push(format!("{} · Failed", str_field(failure, "id")));
+                    rows.push(str_field(failure, "error").to_owned());
+                }
+            }
+            self.info = Some(("Schedules".into(), rows, 0));
+        } else if let Some(items) = value["monitors"].as_array() {
+            let rows = items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}  {}  {}",
+                        str_field(item, "id"),
+                        str_field(item, "status"),
+                        str_field(item, "name")
+                    )
+                })
+                .collect();
+            self.info = Some(("Monitors".into(), rows, 0));
+        } else if method == "session.goal" {
+            let goal = &value["goal"];
+            self.notice = Some(if goal.is_null() {
+                "No goal".into()
+            } else {
+                format!(
+                    "Goal {} · {} tokens used",
+                    str_field(goal, "status"),
+                    goal["tokens_used"]
+                )
+            });
+        } else if let Some(id) = value["id"].as_str() {
+            self.notice = Some(id.into());
+        } else if value["deleted"].is_boolean() {
+            self.notice = Some(
+                if value["deleted"] == true {
+                    "Schedule deleted"
+                } else {
+                    "Schedule ID not found"
+                }
+                .into(),
+            );
+        } else if value["cancelled"].is_boolean() {
+            self.notice = Some(
+                if value["cancelled"] == true {
+                    "Cancelling monitor"
+                } else {
+                    "Monitor is inactive or unknown"
+                }
+                .into(),
+            );
+        }
+    }
+
     fn cancel(&mut self, live: &Live) {
         if !self.connected || self.connecting {
             return;
@@ -473,7 +669,23 @@ impl App {
     }
 
     fn submit(&mut self, live: &Live) -> bool {
-        match self.composer.draft.trim() {
+        let draft = self.composer.draft.trim().to_owned();
+        if self.connected && !self.connecting {
+            match background_command(&draft) {
+                Some(Ok((method, args))) => {
+                    if self.dispatch(live, Command::Operation { method, args }) {
+                        self.composer = Composer::default();
+                    }
+                    return false;
+                }
+                Some(Err(hint)) => {
+                    self.notice = Some(hint.into());
+                    return false;
+                }
+                None => {}
+            }
+        }
+        match draft.as_str() {
             "/quit" => return true,
             "/new" if self.connected && !self.connecting && self.turn.ack_deadline().is_none() => {
                 self.connecting = self.dispatch(live, Command::New);
@@ -534,6 +746,31 @@ impl App {
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
+            if let Some((_, lines, offset)) = &mut self.info {
+                match key {
+                    Key::Up => *offset = offset.saturating_sub(1),
+                    Key::Down => *offset = (*offset + 1).min(lines.len().saturating_sub(1)),
+                    Key::PageUp => *offset = offset.saturating_sub(10),
+                    Key::PageDown => *offset = (*offset + 10).min(lines.len().saturating_sub(1)),
+                    Key::Escape | Key::Ctrl('c') | Key::Enter => self.info = None,
+                    _ => {}
+                }
+                continue;
+            }
+            self.sync_answer();
+            if self.answer.is_some() && self.picker.is_none() {
+                match key {
+                    Key::Ctrl('c') => {
+                        if self.interrupt.is_some_and(|until| Instant::now() <= until) {
+                            return Ok(true);
+                        }
+                        self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT);
+                    }
+                    Key::Escape => self.cancel(live),
+                    _ => self.answer_key(key, live),
+                }
+                continue;
+            }
             if let Some((sessions, selected)) = &mut self.picker {
                 match key {
                     Key::Up => *selected = selected.saturating_sub(1),
@@ -717,6 +954,7 @@ impl App {
         [cols, rows]: [u16; 2],
         reanchor: bool,
     ) -> Result<()> {
+        self.sync_answer();
         let mut page = Page::new(cols, 0.0, self.width, self.caps.cell);
         let editor_width = page.width.saturating_sub(2).max(1);
         let (editor, caret) = self.composer.rows(editor_width);
@@ -829,6 +1067,64 @@ impl App {
         if let Some((sessions, selected)) = &self.picker {
             return paint_picker(page, rows, self.theme, sessions, *selected);
         }
+        if let Some((title, lines, offset)) = &self.info {
+            return paint_dialog(
+                page,
+                rows,
+                self.theme,
+                title,
+                lines.iter().skip(*offset),
+                "↑/↓ Scroll · Esc Close",
+            );
+        }
+        if let (Some(editor), Some(question)) = (&self.answer, &self.transcript.question) {
+            let q = &question.questions[editor.index.min(question.questions.len() - 1)];
+            let title = format!(
+                "Question {} of {}",
+                editor.index.min(question.questions.len() - 1) + 1,
+                question.questions.len()
+            );
+            let prompt_room = (usize::from(rows) / 3).max(1);
+            let wrapped = layout::hard_wrap(&q.prompt, page.width);
+            let mut lines: Vec<_> = wrapped.iter().take(prompt_room).cloned().collect();
+            if wrapped.len() > prompt_room {
+                if let Some(last) = lines.last_mut() {
+                    *last = layout::elide(&format!("{last}…"), page.width);
+                }
+            }
+            let hint = match q.kind {
+                paper_core::question::AnswerKind::FreeText => {
+                    lines.push(format!("› {}", editor.text.draft));
+                    "Enter Confirm · Esc Cancel turn"
+                }
+                _ => {
+                    let visible = usize::from(rows).saturating_sub(lines.len() + 3).max(1);
+                    let first = editor.selected.saturating_sub(visible.saturating_sub(1));
+                    for (index, choice) in q.choices.iter().enumerate().skip(first).take(visible) {
+                        let cursor = if index == editor.selected { "›" } else { " " };
+                        let mark = if editor.checked.contains(&index) {
+                            "[x] "
+                        } else if matches!(q.kind, paper_core::question::AnswerKind::MultiSelect) {
+                            "[ ] "
+                        } else {
+                            ""
+                        };
+                        lines.push(format!("{cursor} {mark}{choice}"));
+                    }
+                    if matches!(q.kind, paper_core::question::AnswerKind::MultiSelect) {
+                        "↑/↓ Move · Space Select · Enter Confirm · Esc Cancel turn"
+                    } else {
+                        "↑/↓ Move · Enter Confirm · Esc Cancel turn"
+                    }
+                }
+            };
+            let notice = if editor.pending {
+                "Sending answer…"
+            } else {
+                self.notice.as_deref().unwrap_or(hint)
+            };
+            return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
+        }
         let top = page.height;
         let rule = 1.0 / f32::from(page.cell[1]);
         let mut commands = vec![
@@ -939,6 +1235,131 @@ impl App {
         }
         commands
     }
+}
+
+struct AnswerEditor {
+    id: paper_core::ids::QuestionId,
+    index: usize,
+    answers: Vec<Value>,
+    pending: bool,
+    text: Composer,
+    selected: usize,
+    checked: HashSet<usize>,
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'static str>> {
+    let (command, tail) = draft.split_once(' ').unwrap_or((draft, ""));
+    let tail = tail.trim();
+    Some(match command {
+        "/cron" => match tail.split_once(' ').unwrap_or((tail, "")) {
+            ("" | "list", "") => Ok(("schedule.list", json!({}))),
+            ("delete", id) if !id.is_empty() => Ok(("schedule.delete", json!({"id":id.trim()}))),
+            ("once", rest) => rest
+                .split_once(' ')
+                .map(|(at, prompt)| {
+                    (
+                        "schedule.create",
+                        json!({"kind":"once","at":at,"prompt":prompt.trim()}),
+                    )
+                })
+                .ok_or("Use /cron once RFC3339 prompt"),
+            ("add", rest) => (|| {
+                let help = "Use /cron add MIN HOUR DOM MONTH DOW [--tz=Zone] [--catch-up] | prompt";
+                let (fields, prompt) = rest.split_once('|').ok_or(help)?;
+                let mut fields = fields.split_ascii_whitespace();
+                let cron = fields.by_ref().take(5).collect::<Vec<_>>();
+                if cron.len() != 5 || prompt.trim().is_empty() {
+                    return Err(help);
+                }
+                let mut args = json!({"kind":"cron","cron":cron.join(" "),"prompt":prompt.trim()});
+                for flag in fields {
+                    if let Some(zone) = flag.strip_prefix("--tz=") {
+                        args["timezone"] = json!(zone);
+                    } else if flag == "--catch-up" {
+                        args["catch_up"] = json!(true);
+                    } else {
+                        return Err(help);
+                    }
+                }
+                Ok(("schedule.create", args))
+            })(),
+            _ => Err("Use /cron list, /cron add, /cron once or /cron delete ID"),
+        },
+        "/goal" => match tail.split_once(' ').unwrap_or((tail, "")) {
+            ("" | "get", "") => Ok(("session.goal", json!({"action":"get"}))),
+            (action @ ("clear" | "complete"), "") => Ok(("session.goal", json!({"action":action}))),
+            ("set", text) if !text.is_empty() => (|| {
+                let mut args = json!({"action":"set","text":text});
+                if let Some(option) = text.strip_prefix("--budget=") {
+                    let help = "Use /goal set --budget=NUMBER text";
+                    let (budget, text) = option.split_once(' ').ok_or(help)?;
+                    args["token_budget"] = json!(budget.parse::<u64>().map_err(|_| help)?);
+                    args["text"] = json!(text.trim());
+                }
+                Ok(("session.goal", args))
+            })(),
+            _ => Err("Use /goal set [--budget=N] text, /goal get, /goal complete or /goal clear"),
+        },
+        "/monitor" => match tail.split_once(' ').unwrap_or((tail, "")) {
+            ("" | "list", "") => Ok(("shell.monitor", json!({"action":"list"}))),
+            ("cancel", id) if !id.is_empty() => {
+                Ok(("shell.monitor", json!({"action":"cancel","id":id.trim()})))
+            }
+            (kind @ ("start" | "ws"), rest) => rest
+                .split_once('|')
+                .map(|(name, source)| {
+                    let mut args = json!({"action":"start","name":name.trim()});
+                    args[if kind == "start" { "command" } else { "url" }] = json!(source.trim());
+                    ("shell.monitor", args)
+                })
+                .ok_or("Use /monitor start NAME | command or /monitor ws NAME | URL"),
+            _ => Err("Use /monitor list, /monitor start, /monitor ws or /monitor cancel ID"),
+        },
+        _ => return None,
+    })
+}
+
+fn paint_dialog<'a>(
+    page: Page,
+    rows: u16,
+    theme: Theme,
+    title: &str,
+    lines: impl Iterator<Item = &'a String>,
+    footer: &str,
+) -> Vec<Draw> {
+    let mut draws = vec![
+        Draw::Rect {
+            bounds: [0.0, 0.0, page.columns, f32::from(rows)],
+            color: theme.paper,
+        },
+        paint::text(
+            [page.x, 0.2],
+            layout::elide(title, page.width),
+            theme.ink,
+            false,
+        ),
+    ];
+    for (index, line) in lines.take(usize::from(rows.saturating_sub(3))).enumerate() {
+        draws.push(paint::text(
+            [page.x, index as f32 + 1.5],
+            layout::elide(line, page.width),
+            theme.ink,
+            false,
+        ));
+    }
+    if rows > 1 {
+        draws.push(paint::text(
+            [page.x, f32::from(rows) - 1.0],
+            layout::elide(footer, page.width),
+            theme.muted,
+            false,
+        ));
+    }
+    draws
 }
 
 fn paint_picker(

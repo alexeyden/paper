@@ -3,7 +3,7 @@ use paper_core::{ids::SessionId, session::SessionMeta};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::HashMap, fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path};
 
-pub struct Catalog(Connection);
+pub struct Catalog(pub(crate) Connection);
 
 pub struct IndexedSession {
     pub meta: SessionMeta,
@@ -22,8 +22,9 @@ impl Catalog {
             .open(&path)
             .map_err(|_| rusqlite::Error::InvalidPath(path.clone()))?;
         let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 3 {
+        if version > 5 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = db.transaction()?;
@@ -58,6 +59,16 @@ impl Catalog {
                 "ALTER TABLE sessions ADD COLUMN fingerprint BLOB;
                  ALTER TABLE sessions ADD COLUMN recovery TEXT;
                  PRAGMA user_version = 3;",
+            )?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("schedule.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(
+                "ALTER TABLE schedules ADD COLUMN failure TEXT;
+                 ALTER TABLE schedules ADD COLUMN missed_at_startup INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 5;",
             )?;
         }
         tx.commit()?;
@@ -130,11 +141,19 @@ impl Catalog {
         meta: &SessionMeta,
         recovery: &serde_json::Value,
         rebuild: bool,
+        waiting_ready_at: Option<i64>,
     ) -> io::Result<()> {
         let encoded = serde_json::to_string(meta)?;
         atomic_write(&journal.directory().join("meta.json"), encoded.as_bytes())?;
-        self.index_transaction(journal, meta, &encoded, &recovery.to_string(), rebuild)
-            .map_err(io::Error::other)
+        self.index_transaction(
+            journal,
+            meta,
+            &encoded,
+            &recovery.to_string(),
+            rebuild,
+            waiting_ready_at,
+        )
+        .map_err(io::Error::other)
     }
 
     fn index_transaction(
@@ -144,22 +163,30 @@ impl Catalog {
         encoded: &str,
         recovery: &str,
         rebuild: bool,
+        waiting_ready_at: Option<i64>,
     ) -> rusqlite::Result<()> {
         let tx = self.0.transaction()?;
         tx.execute(
             "INSERT INTO sessions (id,name,cwd,model,provider,status,archived,created_at,updated_at,
-             indexed_seq,indexed_offset,metadata,fingerprint,recovery)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             indexed_seq,indexed_offset,metadata,fingerprint,recovery,waiting_ready_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, cwd=excluded.cwd, model=excluded.model,
              provider=excluded.provider, status=excluded.status, archived=excluded.archived,
              created_at=excluded.created_at, updated_at=excluded.updated_at, indexed_seq=excluded.indexed_seq,
              indexed_offset=excluded.indexed_offset, metadata=excluded.metadata, fingerprint=excluded.fingerprint,
-             recovery=excluded.recovery",
+             recovery=excluded.recovery, waiting_ready_at=excluded.waiting_ready_at",
             params![meta.id.0, meta.name, meta.cwd, meta.model, meta.provider,
                 format!("{:?}", meta.status).to_lowercase(), meta.archived,
                 meta.created_at.to_rfc3339(), meta.updated_at.to_rfc3339(),
-                journal.watermark(), journal.offset(), encoded, journal.fingerprint().as_slice(), recovery],
+                journal.watermark(), journal.offset(), encoded, journal.fingerprint().as_slice(), recovery, waiting_ready_at],
         )?;
+        if meta.archived {
+            tx.execute("DELETE FROM schedules WHERE session_id=?1", [&meta.id.0])?;
+            tx.execute(
+                "UPDATE pending_inputs SET state='settled' WHERE session_id=?1 AND state='queued'",
+                [&meta.id.0],
+            )?;
+        }
         if rebuild {
             tx.execute("DELETE FROM checkpoints WHERE session_id=?1", [&meta.id.0])?;
         }
@@ -248,18 +275,120 @@ mod tests {
     use super::*;
 
     #[test]
-    fn versions_one_and_two_upgrade_and_preserve_preferences() {
-        for version in [1, 2] {
+    fn version_four_upgrade_preserves_active_schedules() {
+        let root = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(root.path()).unwrap();
+        let session = SessionId("fixture".into());
+        let mut journal = Journal::create(root.path(), session.clone()).unwrap();
+        journal
+            .append(
+                None,
+                paper_core::event::Event::SessionCreated {
+                    cwd: "/tmp".into(),
+                    model: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let now = chrono::Utc::now();
+        let meta = SessionMeta {
+            id: session.clone(),
+            name: "existing".into(),
+            cwd: "/tmp".into(),
+            model: "fixture".into(),
+            provider: "deepseek".into(),
+            status: paper_core::event::Status::Idle,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+            provenance: None,
+        };
+        catalog
+            .index(&journal, &meta, &serde_json::json!({}), true, None)
+            .unwrap();
+        let schedule = paper_core::schedule::ScheduleRequest {
+            kind: paper_core::schedule::TriggerKind::Once,
+            cron: None,
+            at: Some(now + chrono::Duration::hours(1)),
+            timezone: Some("UTC".into()),
+            catch_up: false,
+            prompt: "Existing reminder".into(),
+        }
+        .prepare(session.clone(), now)
+        .unwrap();
+        catalog.create_schedule(schedule.clone(), None).unwrap();
+        catalog
+            .0
+            .execute_batch(
+                "ALTER TABLE schedules DROP COLUMN failure;
+             ALTER TABLE schedules DROP COLUMN missed_at_startup;
+             PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        drop(catalog);
+
+        let catalog = Catalog::open(root.path()).unwrap();
+        let listing = catalog.schedule_listing(&session).unwrap();
+        assert_eq!(listing.schedules[0].id, schedule.id);
+        assert!(listing.failed_schedules.is_empty());
+    }
+
+    #[test]
+    fn versions_one_through_three_upgrade_and_preserve_preferences() {
+        for version in [1, 2, 3] {
             let root = tempfile::tempdir().unwrap();
             let session = SessionId("fixture".into());
             let catalog = Catalog::open(root.path()).unwrap();
-            catalog
-                .0
-                .execute_batch(
-                    "ALTER TABLE sessions DROP COLUMN fingerprint;
-                 ALTER TABLE sessions DROP COLUMN recovery;",
-                )
-                .unwrap();
+            catalog.0.execute_batch("DROP TABLE schedules; DROP TABLE pending_inputs; DROP TABLE schedule_operations; DROP INDEX sessions_ready_wait; ALTER TABLE sessions DROP COLUMN waiting_ready_at;").unwrap();
+            if version < 3 {
+                catalog
+                    .0
+                    .execute_batch(
+                        "ALTER TABLE sessions DROP COLUMN fingerprint;
+                    ALTER TABLE sessions DROP COLUMN recovery;",
+                    )
+                    .unwrap();
+            }
+            if version == 3 {
+                let mut journal = Journal::create(root.path(), session.clone()).unwrap();
+                journal
+                    .append(
+                        None,
+                        paper_core::event::Event::SessionCreated {
+                            cwd: "/tmp".into(),
+                            model: "fixture".into(),
+                        },
+                    )
+                    .unwrap();
+                let meta = SessionMeta {
+                    id: session.clone(),
+                    name: "existing".into(),
+                    cwd: "/tmp".into(),
+                    model: "fixture".into(),
+                    provider: "deepseek".into(),
+                    status: paper_core::event::Status::Idle,
+                    archived: false,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    provenance: None,
+                };
+                // Add the fixture before the migration so it exercises the pre-M3 projection layout.
+                catalog.0.execute(
+                    "INSERT INTO sessions (id,name,cwd,model,provider,status,archived,created_at,updated_at,indexed_seq,indexed_offset,metadata)
+                    VALUES (?1,?2,?3,?4,?5,'idle',0,?6,?6,1,?7,?8)",
+                    params![meta.id.0,meta.name,meta.cwd,meta.model,meta.provider,meta.created_at.to_rfc3339(),journal.offset(),serde_json::to_string(&meta).unwrap()],
+                ).unwrap();
+                catalog.preference(&session, "4", true).unwrap();
+                catalog
+                    .0
+                    .pragma_update(None, "user_version", version)
+                    .unwrap();
+                drop(catalog);
+                let migrated = Catalog::open(root.path()).unwrap();
+                assert_eq!(migrated.list().unwrap()[0].id, meta.id);
+                assert!(migrated.preferences(&session).unwrap()["4"]);
+                assert!(migrated.schedules(&session).unwrap().is_empty());
+                continue;
+            }
             if version == 1 {
                 catalog
                     .0
@@ -278,10 +407,10 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(schema, 3);
+            assert_eq!(schema, 5);
             assert_eq!(
                 catalog.preferences(&session).unwrap().get("4").copied(),
-                (version == 2).then_some(true)
+                (version >= 2).then_some(true)
             );
             assert!(catalog.indexed(&session).unwrap().is_none());
         }

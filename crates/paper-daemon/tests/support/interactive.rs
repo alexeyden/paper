@@ -1,5 +1,5 @@
 #[path = "pty.rs"]
-mod pty;
+pub(super) mod pty;
 
 use super::*;
 

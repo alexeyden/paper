@@ -43,6 +43,21 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
             tail,
             follow,
         } => logs(client, &session, tail, follow).await?,
+        Operation::Answer {
+            session,
+            question_id,
+            answers,
+        } => {
+            let answers: Vec<Value> =
+                serde_json::from_str(&answers).context("Expected a JSON array of answers")?;
+            let result = client
+                .call(
+                    "session.answer",
+                    json!({"session_id":session,"question_id":question_id,"answers":answers}),
+                )
+                .await?;
+            println!("{result}");
+        }
         Operation::Kill { session } => {
             client
                 .call("session.close", json!({"session_id":session}))
@@ -72,6 +87,7 @@ pub(crate) fn status(meta: &SessionMeta) -> &'static str {
         match meta.status {
             paper_core::event::Status::Idle => "idle",
             paper_core::event::Status::Busy => "busy",
+            paper_core::event::Status::Waiting => "waiting",
             paper_core::event::Status::Error => "error",
         }
     }

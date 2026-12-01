@@ -13,6 +13,7 @@ pub enum Tone {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
+    User(String),
     Plain {
         label: Option<String>,
         text: String,
@@ -46,9 +47,10 @@ impl Content {
 
     pub fn text(&self) -> Cow<'_, str> {
         match self {
-            Self::Plain { text, .. } | Self::Markdown(text) | Self::Disclosure { text, .. } => {
-                Cow::Borrowed(text)
-            }
+            Self::User(text)
+            | Self::Plain { text, .. }
+            | Self::Markdown(text)
+            | Self::Disclosure { text, .. } => Cow::Borrowed(text),
             Self::ToolGroup(group) => Cow::Owned(
                 group
                     .calls

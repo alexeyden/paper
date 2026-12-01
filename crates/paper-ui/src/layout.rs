@@ -65,7 +65,6 @@ pub struct Layout {
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
     pub(crate) search: Option<TextMap>,
-    pub(crate) gutter_toggle: bool,
     short: Vec<usize>,
     tall: Vec<usize>,
 }
@@ -116,19 +115,32 @@ impl Layout {
                 code: Vec::new(),
                 image_sizes: Vec::new(),
                 search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
-                gutter_toggle: open
-                    && !matches!(
-                        block.content,
-                        Content::Disclosure { .. } | Content::ToolGroup(_)
-                    ),
                 short: Vec::new(),
                 tall: Vec::new(),
             },
         };
         let w = geometry.width.max(1) as f32;
         match &block.content {
+            Content::User(text) if open => {
+                let inset = f32::from(w >= 3.0);
+                view.y += 0.25;
+                view.lines(text, inset, w - 2.0 * inset, theme.ink);
+                view.y += 0.25;
+                if mode != Mode::Index {
+                    view.laid.items.insert(
+                        0,
+                        Item::Draw(Draw::Rect {
+                            bounds: [0.0, 0.0, w, view.y],
+                            color: theme.user_paper,
+                        }),
+                    );
+                }
+            }
+            Content::User(text) => view.collapsed(None, text, w, Tone::Normal, theme.user_paper),
             Content::Markdown(source) if open => view.nodes(markdown::parse(source), 0.0, w),
-            Content::Markdown(source) => view.collapsed("Assistant", source, w, Tone::Normal),
+            Content::Markdown(source) => {
+                view.collapsed(Some("Assistant"), source, w, Tone::Normal, theme.code_paper)
+            }
             Content::Plain { label, text, tone } => {
                 if open {
                     if let Some(label) = label {
@@ -136,13 +148,19 @@ impl Layout {
                     }
                     view.lines(text, 0.0, w, view.color(*tone));
                 } else {
-                    view.collapsed(label.as_deref().unwrap_or("Entry"), text, w, *tone);
+                    view.collapsed(
+                        Some(label.as_deref().unwrap_or("Entry")),
+                        text,
+                        w,
+                        *tone,
+                        theme.code_paper,
+                    );
                 }
             }
             Content::Disclosure {
                 title, text, tone, ..
             } => {
-                view.disclosure(title, w, *tone, open);
+                view.disclosure(title, w, *tone, open, theme.code_paper);
                 if open {
                     let x = w.min(10.0) / 10.0;
                     view.lines(text, x, w - x, view.color(*tone));
@@ -150,7 +168,7 @@ impl Layout {
             }
             Content::ToolGroup(group) => {
                 let (summary, tone) = group.summary();
-                view.disclosure(&summary, w, tone, open);
+                view.disclosure(&summary, w, tone, open, theme.code_paper);
                 if open {
                     for (index, call) in group.calls.iter().enumerate() {
                         view.label(&call.heading(index), w);
@@ -280,15 +298,18 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         );
     }
 
-    fn disclosure(&mut self, title: &str, width: f32, tone: Tone, open: bool) {
-        let scale = DISCLOSURE_ICON_SCALE.min(width);
+    fn disclosure(&mut self, title: &str, width: f32, tone: Tone, open: bool, paper: Color) {
         let color = self.color(tone);
-        self.rect(
-            [0.0, self.y, width, DISCLOSURE_HEIGHT],
-            self.theme.code_paper,
-        );
+        if open {
+            self.rect([0.0, self.y, width, 1.2], paper);
+            self.label_text(title, [0.0, self.y], width as usize, color);
+            self.y += 1.25;
+            return;
+        }
+        let scale = DISCLOSURE_ICON_SCALE.min(width);
+        self.rect([0.0, self.y, width, DISCLOSURE_HEIGHT], paper);
         self.text(
-            if open { "▾" } else { "▸" }.into(),
+            "▸".into(),
             [0.0, self.y + (DISCLOSURE_HEIGHT - scale) / 2.0],
             scale,
             Style::default(),
@@ -309,19 +330,23 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             search.push(&clean(title), "", [0.0, self.y], 1.0, false);
         }
         self.laid.hits.push(Hit {
-            bounds: [0.0, self.y, width, DISCLOSURE_HEIGHT],
+            bounds: [0.0, self.y, scale, DISCLOSURE_HEIGHT],
             action: Action::Toggle,
         });
         self.y += DISCLOSURE_HEIGHT;
     }
 
-    fn collapsed(&mut self, title: &str, text: &str, width: f32, tone: Tone) {
+    fn collapsed(&mut self, title: Option<&str>, text: &str, width: f32, tone: Tone, paper: Color) {
         let preview = text.lines().map(str::trim).find(|line| !line.is_empty());
         if let Some(preview) = preview {
             let preview = elide(preview, width as usize);
-            self.disclosure(&format!("{title} · {preview}"), width, tone, false);
+            if let Some(title) = title {
+                self.disclosure(&format!("{title} · {preview}"), width, tone, false, paper);
+            } else {
+                self.disclosure(&preview, width, tone, false, paper);
+            }
         } else {
-            self.disclosure(title, width, tone, false);
+            self.disclosure(title.unwrap_or("Message"), width, tone, false, paper);
         }
     }
 

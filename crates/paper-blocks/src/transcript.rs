@@ -116,6 +116,18 @@ impl Transcript {
         &self.blocks
     }
 
+    pub fn live_activity(&self) -> Option<&'static str> {
+        if self.question.is_some() || self.status == Status::Waiting || !self.tools.is_empty() {
+            return None;
+        }
+        Some(match &self.passage {
+            Some((turn, Passage::Text, _)) if turn.is_some() && *turn == self.active => {
+                "Responding…"
+            }
+            _ => "Thinking…",
+        })
+    }
+
     pub fn changes(&mut self) -> impl Iterator<Item = usize> + '_ {
         self.changed.drain(..)
     }
@@ -224,23 +236,24 @@ impl Transcript {
                     .is_none_or(|turn| self.prompts.insert(turn.clone()))
                 {
                     self.passage = None;
-                    self.push(Content::Plain {
-                        label: Some(match &record.event {
-                            Event::InputAccepted {
-                                source:
-                                    paper_core::schedule::InputSource::Schedule { intended_at, .. },
-                                ..
-                            } => {
-                                format!("Scheduled · {}", intended_at.to_rfc3339())
-                            }
-                            Event::InputAccepted {
-                                source: paper_core::schedule::InputSource::Session { origin, .. },
-                                ..
-                            } => format!("Session {}", origin.0),
-                            _ => "You".into(),
-                        }),
-                        text: text.clone(),
-                        tone: Tone::Normal,
+                    let label = match &record.event {
+                        Event::InputAccepted {
+                            source: paper_core::schedule::InputSource::Schedule { intended_at, .. },
+                            ..
+                        } => Some(format!("Scheduled · {}", intended_at.to_rfc3339())),
+                        Event::InputAccepted {
+                            source: paper_core::schedule::InputSource::Session { origin, .. },
+                            ..
+                        } => Some(format!("Session {}", origin.0)),
+                        _ => None,
+                    };
+                    self.push(match label {
+                        Some(label) => Content::Plain {
+                            label: Some(label),
+                            text: text.clone(),
+                            tone: Tone::Normal,
+                        },
+                        None => Content::User(text.clone()),
                     });
                 }
             }
@@ -642,7 +655,9 @@ impl Transcript {
                     Content::Markdown(body) | Content::Disclosure { text: body, .. } => {
                         body.push_str(text)
                     }
-                    Content::Plain { .. } | Content::ToolGroup(_) => unreachable!(),
+                    Content::User(_) | Content::Plain { .. } | Content::ToolGroup(_) => {
+                        unreachable!()
+                    }
                 }
                 self.touch(index);
                 return;

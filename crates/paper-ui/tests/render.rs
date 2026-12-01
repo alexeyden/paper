@@ -73,8 +73,7 @@ fn fixed_metrics_markdown_and_disclosure() {
         128,
         |_| None,
     );
-    assert_eq!(frame.targets.len(), 1);
-    assert!(matches!(frame.targets[0].action, Action::Toggle));
+    assert!(frame.targets.is_empty());
     assert!(!frame
         .commands
         .iter()
@@ -116,8 +115,12 @@ fn fixed_metrics_markdown_and_disclosure() {
     assert_eq!(closed_runs[0], ("▸".into(), 2.0, false));
     assert!(closed_runs[1].0.starts_with("fs.read · "));
     assert_eq!(closed_runs[1].1, 1.0);
-    assert_eq!(shape(&open)[0], ("▾".into(), 2.0, false));
-    assert_eq!(closed.hits[0].bounds, [0.0, 0.0, 15.0, 2.0]);
+    assert!(shape(&open)
+        .iter()
+        .all(|(text, _, _)| text != "▾" && text != "▸"));
+    assert!(open.hits.is_empty());
+    assert!(matches!(closed.hits[0].action, Action::Toggle));
+    assert_eq!(closed.hits[0].bounds, [0.0, 0.0, 2.0, 2.0]);
     assert!(shape(&open).iter().any(|(text, _, _)| text == "Arguments"));
     assert!(open.height > closed.height);
     let failed = block(
@@ -182,8 +185,34 @@ fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
     assert_eq!(blocks[0].content.text(), source);
     assert!(frame.commands.len() < 32);
     assert!(frame.commands.iter().any(|draw| {
-        matches!(draw, Draw::Rect { bounds: [left, _, 0.30, _], .. } if *left > 41.0)
+        matches!(draw, Draw::Rect { bounds: [left, _, 0.60, _], color } if *left >= page.x + page.width as f32 && *color == Theme::LIGHT.scrollbar)
     }));
+}
+
+#[test]
+fn wide_pages_keep_side_padding_and_user_messages_have_an_unlabeled_accent() {
+    for columns in [42, 80] {
+        let page = Page::wide(columns, 20.0, [9, 20]);
+        assert_eq!(page.x, 5.0);
+        assert_eq!(page.width, usize::from(columns - 10));
+    }
+    let user = block(1, Content::User("A sent message".into()));
+    for theme in [Theme::LIGHT, Theme::DARK] {
+        let layout = Layout::build(
+            &user,
+            true,
+            Geometry {
+                width: 20,
+                cell: [9, 20],
+            },
+            theme,
+            &|_| None,
+        );
+        assert_eq!(shape(&layout), [("A sent message".into(), 1.0, false)]);
+        assert!(
+            matches!(layout.items[0], Item::Draw(Draw::Rect { bounds: [0.0, 0.0, 20.0, _], color }) if color == theme.user_paper)
+        );
+    }
 }
 
 #[test]

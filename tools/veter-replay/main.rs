@@ -88,7 +88,7 @@ fn main() {
             assert!(sheet.id.as_deref().unwrap().ends_with(".sheet"));
             assert!(chrome.id.as_deref().unwrap().ends_with(".chrome"));
             assert!(sheet.draw_order < chrome.draw_order);
-            assert_eq!(sheet.clip_size, Some(Point { x: 80.0, y: 27.0 }));
+            assert_eq!(sheet.clip_size, Some(Point { x: 80.0, y: 28.0 }));
             assert_eq!(chrome.clip_size, Some(Point { x: 80.0, y: 30.0 }));
             assert!(sheet.commands.iter().any(|draw| matches!(draw,
                 DrawCmd::DrawText { text, font_scale, .. } if text == "Report" && *font_scale == 1.8)));

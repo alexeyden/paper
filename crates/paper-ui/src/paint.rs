@@ -1,5 +1,5 @@
 use crate::{
-    layout::{self, Action, Item, DISCLOSURE_ICON_SCALE},
+    layout::{self, Action, Item},
     theme::Theme,
     viewport::Viewport,
     wire::{Draw, Rect},
@@ -17,7 +17,16 @@ pub struct Page {
 
 impl Page {
     pub fn new(columns: u16, height: f32, width: u16, cell: [u16; 2]) -> Self {
-        let width = usize::from(width.min(columns.saturating_sub(6).max(1)));
+        Self::with_padding(columns, height, width, cell, 3)
+    }
+
+    pub fn wide(columns: u16, height: f32, cell: [u16; 2]) -> Self {
+        let padding = (columns.saturating_sub(12) / 2).clamp(3, 5);
+        Self::with_padding(columns, height, columns, cell, padding)
+    }
+
+    fn with_padding(columns: u16, height: f32, width: u16, cell: [u16; 2], padding: u16) -> Self {
+        let width = usize::from(width.min(columns.saturating_sub(2 * padding).max(1)));
         let columns = f32::from(columns);
         Self {
             columns,
@@ -26,6 +35,11 @@ impl Page {
             x: ((columns - width as f32) / 2.0).floor(),
             cell,
         }
+    }
+
+    fn scrollbar_left(self) -> Option<f32> {
+        let text_right = self.x + self.width as f32;
+        (self.columns - text_right >= 1.0).then(|| (self.columns - 2.0).max(text_right))
     }
 }
 
@@ -47,6 +61,7 @@ pub struct Painted {
     pub commands: Vec<Draw>,
     pub targets: Vec<Target>,
     pub images: Vec<String>,
+    pub scrollbar_left: Option<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +86,7 @@ pub fn sheet(
         }],
         targets: Vec::new(),
         images: Vec::new(),
+        scrollbar_left: None,
     };
     if page.height == 0.0 {
         return result;
@@ -117,27 +133,6 @@ pub fn sheet(
                 color: theme.accent,
             });
         }
-        if matches!(controls, Controls::Interactive(_))
-            && layout.gutter_toggle
-            && page.x >= DISCLOSURE_ICON_SCALE
-            && (0.0..page.height).contains(&y)
-            && result.commands.len() < limit
-        {
-            let x = (page.x - DISCLOSURE_ICON_SCALE - 0.5).max(0.0);
-            result.commands.push(Draw::Text {
-                at: [x, y],
-                text: "▾".into(),
-                color: theme.muted,
-                scale: DISCLOSURE_ICON_SCALE,
-                font: 0,
-                right: false,
-            });
-            result.targets.push(Target {
-                bounds: [x, y, page.x - x, DISCLOSURE_ICON_SCALE.min(layout.height)],
-                index,
-                action: Action::Toggle,
-            });
-        }
         for item in layout.visible(-y, page.height - y) {
             if result.commands.len() >= limit {
                 break;
@@ -179,16 +174,30 @@ pub fn sheet(
             }
         }
     }
-    if viewport.total() > viewport.page() && result.commands.len() < limit {
+    if let Some((y, activity)) = viewport.activity() {
+        if y < page.height && y + 1.0 > 0.0 && result.commands.len() < limit {
+            result.commands.push(text(
+                [page.x, y],
+                layout::elide(activity, page.width),
+                theme.muted,
+                false,
+            ));
+        }
+    }
+    if let Some(left) = page
+        .scrollbar_left()
+        .filter(|_| viewport.total() > viewport.page() && result.commands.len() < limit)
+    {
         let height = (page.height * (viewport.page() / viewport.total()) as f32)
             .max(0.35)
             .min(page.height);
         let y = (page.height - height)
             * (viewport.scroll() / (viewport.total() - viewport.page())) as f32;
         result.commands.push(Draw::Rect {
-            bounds: [(page.columns - 0.55).max(0.0), y, 0.30, height],
-            color: theme.accent,
+            bounds: [left + 0.2, y, 0.60, height],
+            color: theme.scrollbar,
         });
+        result.scrollbar_left = Some(left);
     }
     for [x, y, width, height] in viewport.match_bounds() {
         if result.commands.len() >= limit {

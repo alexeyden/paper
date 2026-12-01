@@ -23,8 +23,9 @@ For example, ask Paper to summarize the files in the current directory.
   move one character, and Alt+B/F move by word.
 - Tab completes an `@file` path or switches to the transcript.
 - The wheel and Page Up or Page Down scroll. In the transcript, use the
-  arrows to select an entry, Enter or its disclosure arrow to collapse or
-  reopen it, and `c` or `C` to copy it or its first code block.
+  arrows to select an entry and Enter to collapse or reopen it. Double-click
+  an expanded entry to collapse it, or click the arrow to reopen it. Use `c`
+  or `C` to copy the entry or its first code block.
 - The sheet fills the pane by default. With the transcript focused, press
   `w` to toggle a narrow reading column.
 - Consecutive tool calls appear in one entry with a preview of the running

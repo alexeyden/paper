@@ -89,6 +89,7 @@ struct Cached {
 }
 
 pub struct Viewport {
+    activity: Option<&'static str>,
     scroll: f64,
     page: f64,
     follow: bool,
@@ -105,6 +106,7 @@ pub struct Viewport {
 impl Default for Viewport {
     fn default() -> Self {
         Self {
+            activity: None,
             scroll: 0.0,
             page: 0.0,
             follow: true,
@@ -122,7 +124,20 @@ impl Default for Viewport {
 
 impl Viewport {
     pub fn total(&self) -> f64 {
+        self.content_height() + f64::from(self.activity.is_some())
+    }
+
+    fn content_height(&self) -> f64 {
         self.heights.prefix(self.heights.values.len())
+    }
+
+    pub fn set_activity(&mut self, activity: Option<&'static str>) {
+        self.activity = activity;
+    }
+
+    pub(crate) fn activity(&self) -> Option<(f32, &'static str)> {
+        self.activity
+            .map(|text| ((self.content_height() - self.scroll) as f32, text))
     }
     pub fn page(&self) -> f64 {
         self.page
@@ -135,7 +150,8 @@ impl Viewport {
     }
     pub fn block_at_row(&self, row: f64) -> Option<usize> {
         let offset = self.scroll + row;
-        ((0.0..self.page).contains(&row) && offset < self.total()).then(|| self.heights.at(offset))
+        ((0.0..self.page).contains(&row) && offset < self.content_height())
+            .then(|| self.heights.at(offset))
     }
 
     pub fn y(&self, index: usize) -> f32 {

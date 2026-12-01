@@ -44,6 +44,7 @@ const FRAME_TIME: Duration = Duration::from_millis(25);
 const ESCAPE_TIME: Duration = Duration::from_millis(30);
 const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const DOUBLE_INTERRUPT: Duration = Duration::from_secs(1);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
     let mut terminate = signal(SignalKind::terminate())?;
@@ -490,6 +491,8 @@ struct App {
     images: Images,
     reset_images: bool,
     targets: Vec<Target>,
+    scrollbar_left: Option<f32>,
+    last_sheet_click: Option<(BlockId, Instant)>,
     turn: Turn,
     connecting: bool,
     connected: bool,
@@ -531,6 +534,8 @@ impl App {
             images: Images::default(),
             reset_images: false,
             targets: Vec::new(),
+            scrollbar_left: None,
+            last_sheet_click: None,
             turn: Turn::Idle,
             connecting: false,
             connected: true,
@@ -663,6 +668,8 @@ impl App {
                         self.search = None;
                         self.preferences(&opened.preferences);
                         self.targets.clear();
+                        self.scrollbar_left = None;
+                        self.last_sheet_click = None;
                         self.turn = Turn::Idle;
                         self.retry = None;
                         self.reset_images = true;
@@ -691,6 +698,8 @@ impl App {
                     self.viewport.invalidate(index);
                 }
                 self.targets.clear();
+                self.scrollbar_left = None;
+                self.last_sheet_click = None;
             }
             Message::Reconnected(baseline) => {
                 self.connected = true;
@@ -1248,6 +1257,9 @@ impl App {
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
+            if !matches!(key, Key::Click(..)) {
+                self.last_sheet_click = None;
+            }
             if let Some(reader) = &mut self.reader {
                 if reader.key(key) {
                     let group = reader.group.take();
@@ -1463,6 +1475,7 @@ impl App {
     }
 
     fn click(&mut self, col: u16, row: u16, terminal: &mut Terminal, live: &Live) -> Result<()> {
+        let previous = self.last_sheet_click.take();
         let (x, y) = (f32::from(col) + 0.5, f32::from(row) + 0.5);
         if y >= self.viewport.page() as f32 {
             self.sheet_focus = false;
@@ -1478,13 +1491,30 @@ impl App {
                 let (index, action) = (target.index, target.action);
                 self.selected = Some(index);
                 self.action(index, action, terminal, live)?;
-            } else if self.sheet.size.is_some_and(|size| x >= size[0] - 1.0) {
+            } else if self.scrollbar_left.is_some_and(|left| x >= left) {
                 self.scroll(
                     f64::from(y) / self.viewport.page()
                         * (self.viewport.total() - self.viewport.page()),
                 );
             } else {
                 self.selected = self.viewport.block_at_row(f64::from(y));
+                if let Some((index, block)) = self.selected.and_then(|index| {
+                    self.transcript
+                        .blocks()
+                        .get(index)
+                        .map(|block| (index, block))
+                }) {
+                    if self.viewport.open(block) {
+                        let now = Instant::now();
+                        if previous.is_some_and(|(id, at)| {
+                            id == block.id && now.duration_since(at) <= DOUBLE_CLICK
+                        }) {
+                            self.action(index, Action::Toggle, terminal, live)?;
+                        } else {
+                            self.last_sheet_click = Some((block.id.clone(), now));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1612,8 +1642,11 @@ impl App {
         reanchor: bool,
     ) -> Result<()> {
         self.sync_answer();
-        let width = if self.narrow { self.narrow_width } else { cols };
-        let mut page = Page::new(cols, 0.0, width, self.caps.cell);
+        let mut page = if self.narrow {
+            Page::new(cols, 0.0, self.narrow_width, self.caps.cell)
+        } else {
+            Page::wide(cols, 0.0, self.caps.cell)
+        };
         let (_, editor_width) = prompt_column(page);
         let (editor, caret) = self.composer.rows(editor_width);
         let editor_height = editor
@@ -1627,6 +1660,21 @@ impl App {
         }
         .min(rows);
         page.height = f32::from(rows - chrome_rows);
+        let activity = if self.connected
+            && self.busy()
+            && !matches!(
+                self.turn,
+                Turn::Pending { .. }
+                    | Turn::Active {
+                        cancelling: true,
+                        ..
+                    }
+            ) {
+            self.transcript.live_activity()
+        } else {
+            None
+        };
+        self.viewport.set_activity(activity);
 
         let mut pending = Packet::default();
         if std::mem::take(&mut self.reset_images) {
@@ -1674,6 +1722,7 @@ impl App {
             },
         );
         self.targets = painted.targets;
+        self.scrollbar_left = painted.scrollbar_left;
         let mut seen = HashSet::new();
         let mut candidates = 0;
         let limit = self.caps.images.min(VIEW_LIMIT);
@@ -1963,7 +2012,7 @@ impl App {
         let (edit_x, edit_width) = prompt_column(page);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
-                "Prompt acceptance unknown · Reconnecting…"
+                "Prompt unconfirmed · Reconnecting…"
             } else {
                 "Disconnected"
             }
@@ -1977,17 +2026,18 @@ impl App {
                     cancelling: true, ..
                 } => "Cancelling…",
                 Turn::Pending { .. } => "Sending…",
-                _ if self.busy() => "Working…",
+                _ if self.busy() => "",
                 _ if self.transcript.archived => "Archived",
                 _ if self.transcript.status == Status::Error => "Session error",
                 _ => "Ready",
             }
         };
         let details = self.notice.as_ref().or(self.composer.completion.as_ref());
+        let separator = if status.is_empty() { "" } else { " · " };
         let status = if self.interrupt.is_some() {
-            format!("{status} · Press Ctrl+C again to exit")
+            format!("{status}{separator}Press Ctrl+C again to exit")
         } else if let Some(details) = details {
-            format!("{status} · {details}")
+            format!("{status}{separator}{details}")
         } else if let Some(usage) = self.transcript.usage.as_ref().filter(|usage| {
             usage.selection.as_ref().is_none_or(|selection| {
                 selection.model == self.transcript.model && selection.route == self.transcript.route
@@ -1998,14 +2048,14 @@ impl App {
                 .as_ref()
                 .map_or_else(String::new, |cost| format!(" · ≈${:.6}", cost.usd));
             format!(
-                "{status} · {} · {} · {} tokens{estimate}",
+                "{status}{separator}{} · {} · {} tokens{estimate}",
                 self.transcript.model,
                 self.transcript.route.auth.label(),
                 usage.total_tokens
             )
         } else if !self.transcript.model.is_empty() {
             format!(
-                "{status} · {} · {}",
+                "{status}{separator}{} · {}",
                 self.transcript.model,
                 self.transcript.route.auth.label()
             )

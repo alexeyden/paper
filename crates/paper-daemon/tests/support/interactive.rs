@@ -108,7 +108,7 @@ async fn missing_ack_preserves_draft_and_late_ack_preserves_edits() {
     reply_to_cli(&mut peer, &prompt, json!({"turn_id":"turn_fixture"})).await;
     terminal
         .until("late acknowledgement", |pty| {
-            pty.screen.text("chrome", "Working") && pty.screen.text("chrome", "A draft edited")
+            pty.screen.text("sheet", "Thinking…") && pty.screen.text("chrome", "A draft edited")
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -186,7 +186,7 @@ async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() 
     terminal.resize(24, 10);
     terminal
         .until("prompt and status share their column after reflow", |pty| {
-            rows(pty, &["A", "0123456789abcdef", "ghij"], 9.0, Some(16))
+            rows(pty, &["A", "0123456789ab", "cdefghij"], 9.0, Some(12))
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -204,9 +204,15 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
         json!({"text":"Inspect the changes"}),
     )
     .await;
+    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
+    terminal
+        .until("thinking appears in the transcript", |pty| {
+            pty.screen.text("sheet", "Thinking…") && !pty.screen.text("chrome", "Working")
+        })
+        .await;
     notify_fixture(
         &mut peer,
-        3,
+        4,
         "tool.started",
         json!({"call_id":"check","name":"shell.run","arguments":{"command":"git diff --stat"}}),
     )
@@ -215,16 +221,17 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
         .until("shell preview before completion", |pty| {
             pty.screen
                 .text("sheet", "Running · shell.run git diff --stat")
+                && !pty.screen.text("sheet", "Thinking…")
         })
         .await;
     notify_fixture(
         &mut peer,
-        4,
+        5,
         "tool.started",
         json!({"call_id":"file","name":"fs.read","arguments":{"path":"note.txt"}}),
     )
     .await;
-    notify_fixture(&mut peer, 5, "tool.completed", json!({"call_id":"check","name":"shell.run","result":{"ok":true,"data":{"stdout":"shell result"}}})).await;
+    notify_fixture(&mut peer, 6, "tool.completed", json!({"call_id":"check","name":"shell.run","result":{"ok":true,"data":{"stdout":"shell result"}}})).await;
     terminal
         .until("group running its next call", |pty| {
             pty.screen.text(
@@ -240,19 +247,32 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
                 && pty.screen.text("chrome", "2. fs.read · Running")
         })
         .await;
-    notify_fixture(&mut peer, 6, "tool.completed", json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["file result"]}}})).await;
+    notify_fixture(&mut peer, 7, "tool.completed", json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["file result"]}}})).await;
     let text = "Reply after tools\n\n".repeat(45);
-    notify_fixture(&mut peer, 7, "text.delta", json!({"text":text})).await;
+    notify_fixture(&mut peer, 8, "text.delta", json!({"text":text})).await;
     terminal
         .until("tool inspector updates live", |pty| {
             pty.screen.text("chrome", "2. fs.read · Completed")
                 && pty.screen.text("sheet", "Reply after tools")
+                && pty.screen.text("sheet", "Responding…")
         })
         .await;
     terminal.send(b"\x1b[F").await;
     terminal
         .until("scroll to the second call's output", |pty| {
             pty.screen.text("chrome", "file result")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        9,
+        "turn.completed",
+        json!({"outcome":"success","interrupted":false}),
+    )
+    .await;
+    terminal
+        .until("activity clears when the turn completes", |pty| {
+            !pty.screen.text("sheet", "Responding…")
         })
         .await;
     terminal.send(b"\x1b").await;
@@ -413,7 +433,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     )
     .unwrap();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
-    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu";
+    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
     notify_fixture(
         &mut peer,
         2,
@@ -444,14 +464,15 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     terminal.send(b"\t\r").await;
     terminal
         .until("prompt entry collapsed by Enter", |pty| {
-            pty.screen.text("sheet", "You · Entry preview")
+            pty.screen.text("sheet", "Entry preview")
+                && pty.screen.text("sheet", "▸")
                 && !pty.screen.text("sheet", "Hidden paragraph")
         })
         .await;
-    terminal.send(b"\x1b[<0;4;1M").await;
+    terminal.send(b"\x1b[<0;6;1M").await;
     terminal
         .until("prompt entry reopened by click", |pty| {
-            pty.screen.text("sheet", "Hidden paragraph")
+            pty.screen.text("sheet", "Hidden paragraph") && !pty.screen.text("sheet", "▸")
         })
         .await;
 
@@ -459,24 +480,33 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     let [x, y] = sheet
         .commands
         .iter()
-        .rev()
         .find_map(|draw| match draw {
-            pty::Draw::Text {
-                at,
-                text,
-                scale: 2.0,
-                ..
-            } if text == "▾" => Some(*at),
+            pty::Draw::Text { at, text, .. } if text == "Reply heading" => Some(*at),
             _ => None,
         })
         .unwrap();
+    let click = format!("\x1b[<0;{};{}M", x as u16 + 1, y.round() as u16 + 1);
+    terminal.send(click.as_bytes()).await;
     terminal
-        .send(format!("\x1b[<0;{};{}M", x as u16 + 1, y as u16 + 1).as_bytes())
+        .until("single click selects the expanded reply", |pty| {
+            pty.screen.text("sheet", "Full reply content.")
+                && pty
+                    .screen
+                    .element("sheet")
+                    .unwrap()
+                    .commands
+                    .iter()
+                    .any(|draw| matches!(draw, pty::Draw::Rect([_, top, 0.16, _]) if *top == y))
+        })
         .await;
+    terminal.send(format!("x{click}{click}").as_bytes()).await;
     terminal
-        .until("reply collapsed by its disclosure arrow", |pty| {
+        .until("reply collapsed by double-click", |pty| {
             pty.screen.text("sheet", "Assistant")
                 && !pty.screen.text("sheet", "Full reply content.")
+                && pty.screen.element("sheet").unwrap().commands.iter().any(
+                    |draw| matches!(draw, pty::Draw::Text { text, scale: 2.0, .. } if text == "▸"),
+                )
         })
         .await;
     terminal.send(b"C").await;
@@ -511,7 +541,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     terminal
         .until("configured narrow reading column", |pty| {
             pty.screen.element("sheet").unwrap().commands.iter().any(|draw| {
-                    matches!(draw, pty::Draw::Text { at: [24.0, _], text, .. } if text == "alpha beta gamma delta epsilon")
+                    matches!(draw, pty::Draw::Text { at: [25.0, _], text, .. } if text == "alpha beta gamma delta epsilon")
         })
         })
         .await;
@@ -523,7 +553,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     terminal
         .until("wide layout reflows when pane resizes", |pty| {
             pty.screen.element("sheet").unwrap().commands.iter().any(|draw| {
-                    matches!(draw, pty::Draw::Text { at: [3.0, _], text, .. } if text == "alpha beta gamma delta epsilon zeta eta theta iota")
+                    matches!(draw, pty::Draw::Text { at: [6.0, _], text, .. } if text == "alpha beta gamma delta epsilon zeta eta theta")
         }) && pty.screen.text("chrome", "Aw")
         })
         .await;
@@ -832,7 +862,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         .iter()
         .find_map(|draw| match draw {
             pty::Draw::Text { at, text, .. } if text.starts_with("3 tool calls") => {
-                Some(at.map(|coordinate| coordinate as u16 + 1))
+                Some([(at[0] - 2.0) as u16 + 1, at[1] as u16 + 1])
             }
             _ => None,
         })
@@ -885,7 +915,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.send(b"\x1b[Bsecond turn\r").await;
     terminal
         .until("live second turn", |pty| {
-            pty.screen.text("sheet", "Still") && pty.screen.text("chrome", "Working")
+            pty.screen.text("sheet", "Still") && pty.screen.text("sheet", "Responding…")
         })
         .await;
     terminal.send(b"\x03\x03").await;

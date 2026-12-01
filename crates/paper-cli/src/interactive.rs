@@ -2356,16 +2356,15 @@ fn paint_picker(
     selected: usize,
     row: impl Fn(usize) -> PickerRow,
 ) -> Vec<Draw> {
-    let margin = page.x.min(1.0);
-    let card_x = page.x - margin;
-    let card_width = page.width as f32 + 2.0 * margin;
+    let card = page.sheet_bounds(f32::from(rows));
+    let [card_x, _, card_width, _] = card;
     let mut draws = vec![
         Draw::Rect {
             bounds: [0.0, 0.0, page.columns, f32::from(rows)],
             color: theme.background,
         },
         Draw::Rect {
-            bounds: [card_x, 0.0, card_width, f32::from(rows)],
+            bounds: card,
             color: theme.paper,
         },
         paint::text(

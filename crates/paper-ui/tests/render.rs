@@ -190,12 +190,45 @@ fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
 }
 
 #[test]
-fn wide_pages_keep_side_padding_and_user_messages_have_an_unlabeled_accent() {
+fn wide_pages_keep_padding_inside_the_sheet_when_resized() {
+    let blocks = [markdown(1, "alpha beta gamma delta ".repeat(100))];
+    let cell = [9, 20];
+    let mut view = Viewport::default();
     for columns in [42, 80] {
-        let page = Page::wide(columns, 20.0, [9, 20]);
+        let page = Page::wide(columns, 20.0, cell);
         assert_eq!(page.x, 5.0);
         assert_eq!(page.width, usize::from(columns - 10));
+        let range = view.measure(
+            &blocks,
+            f64::from(page.height),
+            Geometry {
+                width: page.width,
+                cell,
+            },
+            Theme::LIGHT,
+            [],
+            |_| None,
+        );
+        let frame = sheet(
+            page,
+            Theme::LIGHT,
+            &view,
+            range,
+            Controls::Interactive(None),
+            128,
+            |_| None,
+        );
+        assert!(frame.commands.iter().any(|draw| {
+            matches!(draw, Draw::Rounded { bounds, color, .. }
+                if *color == Theme::LIGHT.paper
+                    && *bounds == [2.0, 0.0, f32::from(columns - 4), page.height])
+        }));
+        assert_eq!(frame.scrollbar_left, Some(f32::from(columns - 2)));
     }
+}
+
+#[test]
+fn user_messages_have_an_unlabeled_accent() {
     let user = block(1, Content::User("A sent message".into()));
     for theme in [Theme::LIGHT, Theme::DARK] {
         let layout = Layout::build(

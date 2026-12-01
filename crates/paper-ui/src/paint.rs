@@ -13,33 +13,46 @@ pub struct Page {
     pub width: usize,
     pub x: f32,
     pub cell: [u16; 2],
+    sheet_padding: f32,
 }
 
 impl Page {
     pub fn new(columns: u16, height: f32, width: u16, cell: [u16; 2]) -> Self {
-        Self::with_padding(columns, height, width, cell, 3)
-    }
-
-    pub fn wide(columns: u16, height: f32, cell: [u16; 2]) -> Self {
-        let padding = (columns.saturating_sub(12) / 2).clamp(3, 5);
-        Self::with_padding(columns, height, columns, cell, padding)
-    }
-
-    fn with_padding(columns: u16, height: f32, width: u16, cell: [u16; 2], padding: u16) -> Self {
-        let width = usize::from(width.min(columns.saturating_sub(2 * padding).max(1)));
+        let width = usize::from(width.min(columns.saturating_sub(6).max(1)));
         let columns = f32::from(columns);
+        let x = ((columns - width as f32) / 2.0).floor();
         Self {
             columns,
             height,
             width,
-            x: ((columns - width as f32) / 2.0).floor(),
+            x,
             cell,
+            sheet_padding: x.min(1.0),
         }
     }
 
+    pub fn wide(columns: u16, height: f32, cell: [u16; 2]) -> Self {
+        let mut page = Self::new(columns, height, columns, cell);
+        let extra_padding = (page.width.saturating_sub(12) / 2).min(2);
+        page.x += extra_padding as f32;
+        page.width -= 2 * extra_padding;
+        page.sheet_padding += extra_padding as f32;
+        page
+    }
+
+    pub fn sheet_bounds(self, height: f32) -> Rect {
+        [
+            self.x - self.sheet_padding,
+            0.0,
+            self.width as f32 + 2.0 * self.sheet_padding,
+            height,
+        ]
+    }
+
     fn scrollbar_left(self) -> Option<f32> {
-        let text_right = self.x + self.width as f32;
-        (self.columns - text_right >= 1.0).then(|| (self.columns - 2.0).max(text_right))
+        let [left, _, width, _] = self.sheet_bounds(self.height);
+        let right = left + width;
+        (self.columns - right >= 1.0).then(|| (self.columns - 2.0).max(right))
     }
 }
 
@@ -91,13 +104,7 @@ pub fn sheet(
     if page.height == 0.0 {
         return result;
     }
-    let margin = page.x.min(1.0);
-    let card = [
-        page.x - margin,
-        0.0,
-        page.width as f32 + 2.0 * margin,
-        page.height,
-    ];
+    let card = page.sheet_bounds(page.height);
     let radius = [5.0 / f32::from(page.cell[0]), 5.0 / f32::from(page.cell[1])];
     for offset in [0.34, 0.18] {
         let mut bounds = card;

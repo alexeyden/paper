@@ -428,7 +428,8 @@ impl Session {
             .map(|p| p.tools.clone())
             .unwrap_or_else(|| {
                 paper_tools::definitions()
-                    .iter()
+                    .into_iter()
+                    .chain(paper_tools::skill_definitions())
                     .map(|t| t.name.to_owned())
                     .collect()
             });

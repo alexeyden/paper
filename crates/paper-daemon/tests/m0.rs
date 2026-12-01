@@ -2,6 +2,8 @@
 mod interactive;
 #[path = "support/m6.rs"]
 mod m6;
+#[path = "support/workspace.rs"]
+mod workspace;
 
 use futures_util::StreamExt as _;
 use paper_core::{

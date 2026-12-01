@@ -838,6 +838,30 @@ impl App {
                     .collect()
             };
             self.info = Some(("Authentication".into(), lines, 0));
+        } else if method == "skill.list" {
+            let mut lines = value["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|skill| {
+                    let name = str_field(skill, "name");
+                    let description = str_field(skill, "description")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if description.is_empty() {
+                        name.into()
+                    } else {
+                        format!("{name} · {description}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            if lines.is_empty() {
+                lines.push("No skills found.".into());
+            } else {
+                lines.insert(0, "Use /skill NAME with optional arguments.".into());
+            }
+            self.info = Some(("Available skills".into(), lines, 0));
         } else if method == "session.rename" {
             self.notice = Some(format!("Renamed session to {}", str_field(&value, "name")));
         } else if method == "session.model" {
@@ -1962,6 +1986,8 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
     let (command, tail) = draft.split_once(' ').unwrap_or((draft, ""));
     let tail = tail.trim();
     Some(match command {
+        "/skills" if tail.is_empty() => Ok(("skill.list", json!({}))),
+        "/skill" if tail.is_empty() => Err("Use /skill NAME or /skills to list available skills."),
         "/auth" => match tail.split_once(' ').unwrap_or((tail, "")) {
             ("" | "status", "") => Ok(("auth.status", json!({}))),
             (action @ ("login" | "logout"), account) => Ok((

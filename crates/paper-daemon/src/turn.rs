@@ -3,6 +3,7 @@ use crate::{
     redact::Redactor,
     session::Command,
     storage::Waiting,
+    workspace::{Project, SkillPaths, Skills},
 };
 use futures_util::StreamExt;
 use paper_core::{
@@ -14,7 +15,11 @@ use paper_core::{
 };
 use paper_providers::{CompletionRequest, Message, Provider, ProviderEvent, StopReason};
 use serde_json::Value;
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +39,7 @@ pub(crate) struct Worker {
     pub context_window: usize,
     pub compaction_threshold: f64,
     pub shell_path: Option<OsString>,
+    pub skill_paths: SkillPaths,
     pub provider: anyhow::Result<Arc<dyn Provider>>,
     pub web: paper_tools::WebTools,
     pub redactor: Arc<Redactor>,
@@ -162,6 +168,60 @@ impl Worker {
         self.provider
             .as_ref()
             .map_err(|error| End::Provider(error.to_string()))?;
+        self.check_cancel()?;
+        let cwd = self.cwd.clone();
+        let paths = self.skill_paths.clone();
+        let (mut project, skills) =
+            tokio::task::spawn_blocking(move || (Project::discover(&cwd), paths.discover(&cwd)))
+                .await
+                .map_err(|_| End::Storage)?;
+        let turn_messages = continuation
+            .as_ref()
+            .map_or(current.as_slice(), |(_, saved)| saved.messages.as_slice());
+        let invoked = turn_messages
+            .iter()
+            .find_map(|message| match message {
+                Message::User(text) => text
+                    .trim_start()
+                    .strip_prefix("/skill ")
+                    .and_then(|tail| tail.split_whitespace().next()),
+                _ => None,
+            })
+            .map(str::to_owned);
+        let invoked = invoked.as_deref();
+        let mut skill_context = if self.permits("skill.load") {
+            skills.descriptions()
+        } else {
+            String::new()
+        };
+        let explicit = invoked.and_then(|name| {
+            if !self.permits("skill.load") {
+                skill_context.push_str("\n\nSkill access is outside this session's tool grant.");
+                return None;
+            }
+            match skills.load(name, false) {
+                Ok((directory, body)) => {
+                    skill_context.push_str(&format!(
+                        "\n\nSkill {name} from {}:\n{body}",
+                        directory.display()
+                    ));
+                    Some(name)
+                }
+                Err(error) => {
+                    skill_context
+                        .push_str(&format!("\n\nCould not load the requested skill: {error}"));
+                    None
+                }
+            }
+        });
+        let skill_tools = skills.has_model_skills() || explicit.is_some();
+        for (_, messages) in exchanges {
+            for message in messages {
+                if let Message::Tool { call, result } = message {
+                    project.observe(call, result);
+                }
+            }
+        }
         let mut first_step = 0;
         if let Some((waiting, mut resumed)) = continuation {
             let question = waiting.question;
@@ -186,7 +246,14 @@ impl Worker {
                     .map(|call| (call.clone(), call))
                     .collect();
                 let results = self
-                    .dispatch_round(question.step, calls, completed, resumed.results)
+                    .dispatch_round(
+                        question.step,
+                        calls,
+                        completed,
+                        resumed.results,
+                        &skills,
+                        explicit,
+                    )
                     .await?;
                 *current = resumed.messages;
                 current.extend(round(
@@ -197,13 +264,28 @@ impl Worker {
                 ));
             }
         }
+        for message in &*current {
+            if let Message::Tool { call, result } = message {
+                project.observe(call, result);
+            }
+        }
         for step in first_step..self.max_steps {
             self.check_cancel()?;
             if step > 0 {
                 current.extend(self.drain(true).await?.into_iter().map(Message::User));
             }
+            let instructions = self
+                .redactor
+                .text(&format!("{}{skill_context}", project.instructions()));
             let mut request = self
-                .request(exchanges, memory, current, *ratio, self.max_steps - step)
+                .request(
+                    exchanges,
+                    memory,
+                    current,
+                    *ratio,
+                    self.max_steps - step,
+                    (&instructions, skill_tools),
+                )
                 .await?;
             let charge = self.begin_request(&mut request).await?;
             let mut usage = None;
@@ -348,8 +430,11 @@ impl Worker {
                 .await?;
             }
             let results = self
-                .dispatch_round(step, prepared, Vec::new(), Vec::new())
+                .dispatch_round(step, prepared, Vec::new(), Vec::new(), &skills, explicit)
                 .await?;
+            for (call, result) in &results {
+                project.observe(call, result);
+            }
             current.extend(round(text.safe, reasoning.safe, &results, replay));
             self.check_cancel()?;
         }
@@ -363,6 +448,8 @@ impl Worker {
         calls: Vec<(ToolCall, ToolCall)>,
         mut committed: Vec<RoundTool>,
         mut results: Vec<(ToolCall, ToolResult)>,
+        skills: &Skills,
+        explicit: Option<&str>,
     ) -> Result<Vec<(ToolCall, ToolResult)>, End> {
         let mut calls = calls.into_iter().peekable();
         while let Some((call, normalized)) = calls.next() {
@@ -383,7 +470,9 @@ impl Worker {
                     starts.push(self.start_tool(normalized).await?);
                 }
                 let outputs = futures_util::future::join_all(
-                    batch.iter().map(|(call, _)| self.external_tool(call)),
+                    batch
+                        .iter()
+                        .map(|(call, _)| self.external_tool(call, skills, explicit)),
                 )
                 .await;
                 for (((_, normalized), start_seq), result) in
@@ -450,7 +539,7 @@ impl Worker {
             } else if paper_tools::is_session_tool(&call.name) {
                 self.actor_tool(&normalized, start_seq).await?
             } else {
-                self.external_tool(&call).await
+                self.external_tool(&call, skills, explicit).await
             };
             let result = self.complete_tool(&normalized, result).await?;
             committed.push(RoundTool {
@@ -497,8 +586,14 @@ impl Worker {
         .await
     }
 
-    async fn external_tool(&self, call: &ToolCall) -> ToolResult {
+    async fn external_tool(
+        &self,
+        call: &ToolCall,
+        skills: &Skills,
+        explicit: Option<&str>,
+    ) -> ToolResult {
         match call.name.as_str() {
+            "skill.load" | "skill.read" => self.skill_tool(call, skills, explicit).await,
             "web.fetch" | "web.search" => {
                 self.web
                     .dispatch(&call.name, &call.arguments, &self.cancel)
@@ -509,6 +604,58 @@ impl Worker {
                     .await
             }
         }
+    }
+
+    async fn skill_tool(
+        &self,
+        call: &ToolCall,
+        skills: &Skills,
+        explicit: Option<&str>,
+    ) -> ToolResult {
+        let bad_args = || {
+            ToolResult::failure(
+                "invalid_arguments",
+                "Provide a skill name and, for skill.read, a relative file path",
+                None,
+            )
+        };
+        let Ok(mut args) = serde_json::from_str::<Value>(&call.arguments) else {
+            return bad_args();
+        };
+        let Some(name) = args.as_object_mut().and_then(|args| args.remove("name")) else {
+            return bad_args();
+        };
+        let Some(name) = name.as_str() else {
+            return bad_args();
+        };
+        let outcome = if call.name == "skill.load" {
+            skills.load(name, explicit != Some(name)).map(|(directory, instructions)| {
+                ToolResult::success(serde_json::json!({"name":name,"directory":directory,"instructions":instructions}))
+            })
+        } else {
+            let Some(path) = args["path"].as_str() else {
+                return bad_args();
+            };
+            match skills.support(name, Path::new(path), explicit) {
+                Ok(path) => {
+                    args["path"] = serde_json::json!(path);
+                    let read = ToolCall {
+                        id: call.id.clone(),
+                        name: "fs.read".into(),
+                        arguments: args.to_string(),
+                    };
+                    return paper_tools::dispatch(
+                        &read,
+                        &self.cwd,
+                        &self.cancel,
+                        self.shell_path.as_deref(),
+                    )
+                    .await;
+                }
+                Err(error) => Err(error),
+            }
+        };
+        outcome.unwrap_or_else(|error| ToolResult::failure("skill_error", error.to_string(), None))
     }
 
     async fn actor_tool(&self, call: &ToolCall, start_seq: u64) -> Result<ToolResult, End> {
@@ -647,6 +794,7 @@ impl Worker {
         current: &[Message],
         ratio: Option<f64>,
         remaining: usize,
+        (instructions, skill_tools): (&str, bool),
     ) -> Result<CompletionRequest, End> {
         let ratio = ratio.unwrap_or(0.25);
         let estimate =
@@ -669,16 +817,22 @@ impl Worker {
             CompletionRequest {
                 instructions: if self.allowed.is_some() {
                     if remaining == 1 {
-                        format!("{INSTRUCTIONS} Final round: give your report now, including any unfinished work.")
+                        format!("{INSTRUCTIONS} Final round: give your report now, including any unfinished work.{instructions}")
                     } else {
-                        format!("{INSTRUCTIONS} You have {remaining} rounds remaining, including this one. Reserve a round for your final report.")
+                        format!("{INSTRUCTIONS} You have {remaining} rounds remaining, including this one. Reserve a round for your final report.{instructions}")
                     }
                 } else {
-                    INSTRUCTIONS.into()
+                    format!("{INSTRUCTIONS}{instructions}")
                 },
                 history,
                 tools: paper_tools::definitions()
                     .into_iter()
+                    .chain(
+                        skill_tools
+                            .then(paper_tools::skill_definitions)
+                            .into_iter()
+                            .flatten(),
+                    )
                     .filter(|t| self.permits(t.name))
                     .collect(),
                 model: self.model.clone(),

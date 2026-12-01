@@ -11,3 +11,4 @@ mod monitor;
 mod peer;
 mod schedule;
 mod work;
+mod workspace;

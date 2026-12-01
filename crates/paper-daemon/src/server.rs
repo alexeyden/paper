@@ -230,6 +230,7 @@ impl Server {
                     max_steps,
                     context,
                     shell_path,
+                    skill_paths: crate::workspace::SkillPaths::default(),
                     redactor: Arc::new(Redactor::new(secrets)),
                 },
                 config: Mutex::new(None),
@@ -248,9 +249,9 @@ impl Server {
     }
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
-        Arc::get_mut(&mut self.state)
-            .expect("server has not started")
-            .config = Mutex::new(Some(path));
+        let state = Arc::get_mut(&mut self.state).expect("server has not started");
+        state.settings.skill_paths = crate::workspace::SkillPaths::for_config(&path);
+        state.config = Mutex::new(Some(path));
         self
     }
 
@@ -1060,7 +1061,7 @@ impl Connection {
             "agent.list" | "agent.send" | "agent.claim" | "agent.release" | "agent.spawn"
             | "agent.wait" | "schedule.list" | "schedule.create" | "schedule.delete"
             | "schedule.wake" | "session.info" | "session.model" | "session.goal"
-            | "session.rename" | "shell.monitor" => {
+            | "session.rename" | "shell.monitor" | "skill.list" => {
                 let mut args = request.params;
                 let id = args
                     .as_object_mut()
@@ -1083,6 +1084,16 @@ impl Connection {
                         .schedule_listing(&meta.id)
                         .map_err(storage_error)?;
                     Ok(json!(listing))
+                } else if request.method == "skill.list" {
+                    let paths = state.settings.skill_paths.clone();
+                    let mut listing = tokio::task::spawn_blocking(move || {
+                        let skills = paths.discover(Path::new(&meta.cwd));
+                        json!({"skills":skills.list().collect::<Vec<_>>()})
+                    })
+                    .await
+                    .map_err(storage_error)?;
+                    state.settings.redactor.value(&mut listing);
+                    Ok(listing)
                 } else {
                     forward(&state.session(&meta.id)?, |reply| Command::Operation {
                         method: request.method,

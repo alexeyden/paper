@@ -71,6 +71,21 @@ paper kill SESSION
 Fork from an event sequence listed by `paper logs`. `paper kill` archives
 the session and cancels its turn. Explicit resume reopens it.
 
+## Project instructions and skills
+
+Paper reads `CLAUDE.md`, `.claude/CLAUDE.md`, and `CLAUDE.local.md` from
+the working directory and its ancestors. When it finds none, it looks for
+`AGENTS.md` and `.claude/AGENTS.md`. Relative imports such as `@AGENTS.md`
+are included once. Reading a file in a project subtree loads the applicable
+instructions for that subtree into the next model request.
+
+Use `/skills` to see the available skills and `/skill NAME [ARGUMENTS]` to
+invoke one. Paper looks for `<name>/SKILL.md` under `~/.claude/skills/`,
+`${XDG_CONFIG_HOME:-$HOME/.config}/paper/skills/`, and `.claude/skills/`
+in the working directory and its ancestors. Project skills take precedence
+over personal skills with the same name. The model can load supporting
+files by paths relative to the skill directory.
+
 ## Background work
 
 ```text

@@ -41,9 +41,39 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("schedule.wake", "Replace the current goal's next wake with a one-shot time in RFC 3339.", json!({"at":string,"prompt":string}), &["at","prompt"]),
         ("shell.monitor", "Start, list or cancel a background monitor. Start requires a name and exactly one shell command or ws/wss URL.", json!({"action":{"type":"string","enum":["start","list","cancel"]},"id":string,"name":string,"command":string,"url":string,"retry":{"type":"boolean"}}), &["action"]),
         ("shell.run", "Run a shell command in the working directory. Timeout is in seconds.", json!({"command":string,"timeout":positive}), &["command"]),
-    ].into_iter().map(|(name, description, properties, required)| ToolDefinition {
-        name, description, parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-    }).collect()
+    ].into_iter().map(|(name, description, properties, required)| definition(name, description, properties, required)).collect()
+}
+
+pub fn skill_definitions() -> [ToolDefinition; 2] {
+    let string = json!({"type":"string"});
+    let positive = json!({"type":"integer","minimum":1});
+    [
+        definition(
+            "skill.load",
+            "Load the instructions for a discovered skill by name.",
+            json!({"name":string}),
+            &["name"],
+        ),
+        definition(
+            "skill.read",
+            "Read a supporting file relative to a skill's directory.",
+            json!({"name":string,"path":string,"start_line":positive,"limit":positive}),
+            &["name", "path"],
+        ),
+    ]
+}
+
+fn definition(
+    name: &'static str,
+    description: &'static str,
+    properties: Value,
+    required: &[&str],
+) -> ToolDefinition {
+    ToolDefinition {
+        name,
+        description,
+        parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+    }
 }
 
 fn arguments<T: DeserializeOwned>(value: Value) -> Result<T, ToolResult> {
@@ -138,6 +168,13 @@ pub fn is_session_tool(name: &str) -> bool {
 pub fn is_read_only(name: &str) -> bool {
     matches!(
         name,
-        "fs.read" | "fs.list" | "fs.glob" | "fs.grep" | "web.fetch" | "web.search"
+        "fs.read"
+            | "fs.list"
+            | "fs.glob"
+            | "fs.grep"
+            | "web.fetch"
+            | "web.search"
+            | "skill.load"
+            | "skill.read"
     )
 }

@@ -1,3 +1,4 @@
+mod highlight;
 pub mod layout;
 mod markdown;
 pub mod paint;

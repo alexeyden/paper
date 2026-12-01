@@ -1,4 +1,5 @@
 use crate::{
+    highlight,
     markdown::{self, Inline, Node, Style},
     search::TextMap,
     sheet::{Block, Content, Tone},
@@ -271,14 +272,102 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
 
     fn search_wrapped(&mut self, text: &str, width: usize, [x, mut y]: [f32; 2], right: bool) {
         if let Some(search) = &mut self.laid.search {
-            wrap(text, width, |row, source, first| {
+            wrap(text, width, |row, source, _, first| {
                 if first {
                     search.separate('\n');
                 }
-                search.push(source, &row, [x, y], 1.0, right);
+                search.push(&clean(source), &row, [x, y], 1.0, right);
                 y += 1.0;
             });
         }
+    }
+
+    fn code(&mut self, code: String, language: Option<&str>, x: f32, width: f32) {
+        let top = self.y;
+        let source = code.strip_suffix('\n').unwrap_or(&code);
+        let capacity = (width as usize).saturating_sub(2).max(1);
+        let text_x = x + f32::from(width >= 3.0);
+        self.search_wrapped(source, capacity, [text_x, top + 0.3], false);
+        if self.mode == Mode::Index {
+            return;
+        }
+
+        let spans = language.and_then(|language| highlight::code(language, &code, self.theme));
+        let spans = spans.as_deref().unwrap_or_default();
+        let mut rows = Vec::new();
+        wrap(source, capacity, |row, raw, start, _| {
+            rows.push((row, raw, start))
+        });
+        let height = rows.len() as f32 + 0.65;
+        self.rect([x, top, width, height], self.theme.code_paper);
+        self.y += 0.3;
+        for (row, raw, start) in rows {
+            self.code_row(row, raw, start, text_x, spans);
+            self.y += 1.0;
+        }
+        self.y = top + height;
+        self.laid.code.push(code);
+    }
+
+    fn code_row(
+        &mut self,
+        row: String,
+        raw: &str,
+        offset: usize,
+        x: f32,
+        spans: &[highlight::Span],
+    ) {
+        let first = spans.partition_point(|span| span.bytes.end <= offset);
+        let mut spans = spans[first..].iter().peekable();
+        if spans
+            .peek()
+            .is_none_or(|span| span.bytes.start >= offset + raw.len())
+        {
+            self.text(
+                row,
+                [x, self.y],
+                1.0,
+                Style::default(),
+                self.theme.ink,
+                false,
+            );
+            return;
+        }
+
+        let mut start = 0;
+        let mut color = self.theme.ink;
+        for ((raw_at, _), (at, ch)) in raw.char_indices().zip(row.char_indices()) {
+            let raw_at = offset + raw_at;
+            while spans.peek().is_some_and(|span| span.bytes.end <= raw_at) {
+                spans.next();
+            }
+            let next_color = spans
+                .peek()
+                .filter(|span| span.bytes.contains(&raw_at))
+                .map_or(self.theme.ink, |span| span.color);
+            if color != next_color && ch.width() != Some(0) {
+                if at > start {
+                    self.text(
+                        row[start..at].to_owned(),
+                        [x + row[..start].width() as f32, self.y],
+                        1.0,
+                        Style::default(),
+                        color,
+                        false,
+                    );
+                }
+                start = at;
+                color = next_color;
+            }
+        }
+        self.text(
+            row[start..].to_owned(),
+            [x + row[..start].width() as f32, self.y],
+            1.0,
+            Style::default(),
+            color,
+            false,
+        );
     }
 
     fn nodes(&mut self, nodes: Vec<Node>, x: f32, width: f32) {
@@ -289,30 +378,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     let scale = [1.8, 1.55, 1.35, 1.22, 1.12, 1.0][usize::from(level - 1)];
                     self.inlines(text, x, width, scale, 1);
                 }
-                Node::Code(code) => {
-                    let top = self.y;
-                    let source = code.strip_suffix('\n').unwrap_or(&code);
-                    let capacity = (width as usize).saturating_sub(2).max(1);
-                    let text_x = x + f32::from(width >= 3.0);
-                    self.search_wrapped(source, capacity, [text_x, top + 0.3], false);
-                    let rows = hard_wrap(source, capacity);
-                    let height = rows.len() as f32 + 0.65;
-                    self.laid.code.push(code);
-                    self.rect([x, top, width, height], self.theme.code_paper);
-                    self.y += 0.3;
-                    for line in rows {
-                        self.text(
-                            line,
-                            [text_x, self.y],
-                            1.0,
-                            Style::default(),
-                            self.theme.ink,
-                            false,
-                        );
-                        self.y += 1.0;
-                    }
-                    self.y = top + height;
-                }
+                Node::Code { language, text } => self.code(text, language.as_deref(), x, width),
                 Node::Quote(quoted) => {
                     let y = self.y;
                     let indent = (width - 1.0).clamp(0.0, 2.0);
@@ -540,13 +606,15 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
 }
 
 pub fn clean(text: &str) -> String {
-    text.chars()
-        .map(|ch| match ch {
-            '\t' => ' ',
-            ch if ch.is_control() => '�',
-            other => other,
-        })
-        .collect()
+    text.chars().map(display_char).collect()
+}
+
+fn display_char(ch: char) -> char {
+    match ch {
+        '\t' => ' ',
+        ch if ch.is_control() => '�',
+        other => other,
+    }
 }
 
 pub fn elide(text: &str, width: usize) -> String {
@@ -570,21 +638,28 @@ pub fn elide(text: &str, width: usize) -> String {
 
 pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
-    wrap(text, width, |row, _, _| rows.push(row));
+    wrap(text, width, |row, _, _, _| rows.push(row));
     rows
 }
 
-fn wrap(text: &str, width: usize, mut emit: impl FnMut(String, &str, bool)) {
+fn wrap<'a>(text: &'a str, width: usize, mut emit: impl FnMut(String, &'a str, usize, bool)) {
     let width = width.max(1);
-    for line in text.split('\n') {
+    let mut line_start = 0;
+    for source in text.split('\n') {
         let mut row = String::new();
         let mut used = 0;
-        let line = clean(line.strip_suffix('\r').unwrap_or(line));
+        let line = source.strip_suffix('\r').unwrap_or(source);
         let mut start = 0;
         for (offset, ch) in line.char_indices() {
+            let ch = display_char(ch);
             let size = ch.width().unwrap_or(0);
             if used + size > width && !row.is_empty() {
-                emit(std::mem::take(&mut row), &line[start..offset], start == 0);
+                emit(
+                    std::mem::take(&mut row),
+                    &line[start..offset],
+                    line_start + start,
+                    start == 0,
+                );
                 start = offset;
                 used = 0;
             }
@@ -596,6 +671,7 @@ fn wrap(text: &str, width: usize, mut emit: impl FnMut(String, &str, bool)) {
                 used += size;
             }
         }
-        emit(row, &line[start..], start == 0);
+        emit(row, &line[start..], line_start + start, start == 0);
+        line_start += source.len() + 1;
     }
 }

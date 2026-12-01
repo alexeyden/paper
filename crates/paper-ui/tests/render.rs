@@ -224,6 +224,73 @@ fn search_highlights_styled_markdown_and_preserves_unicode_offsets() {
 }
 
 #[test]
+fn tagged_code_uses_theme_colors_and_keeps_plain_fallback_and_source() {
+    let geometry = Geometry {
+        width: 42,
+        cell: [9, 20],
+    };
+    let code = "fn main() {\n\tlet text = \"雪\";  \n}\n";
+    for theme in [Theme::LIGHT, Theme::DARK] {
+        for (fence, highlight) in [
+            ("RuSt title=example", true),
+            ("unrecognized-language", false),
+            ("", false),
+        ] {
+            let block = markdown(1, format!("```{fence}\n{code}```\n"));
+            let layout = Layout::build(&block, false, geometry, theme, &|_| None);
+            assert_eq!(layout.code, [code]);
+            let highlighted = layout.items.iter().any(|item| {
+                matches!(item, Item::Draw(Draw::Text { text, color, .. }) if text == "fn" && *color != theme.ink)
+            });
+            assert_eq!(highlighted, highlight, "fence {fence:?}");
+            if !highlight {
+                assert!(layout.items.iter().all(|item| {
+                    !matches!(item, Item::Draw(Draw::Text { color, .. }) if *color != theme.ink)
+                }));
+                assert_eq!(shape(&layout)[1].0, " let text = \"雪\";  ");
+            }
+        }
+    }
+}
+
+#[test]
+fn code_highlighting_survives_wrapping_and_search_crosses_color_boundaries() {
+    let geometry = Geometry {
+        width: 13,
+        cell: [9, 20],
+    };
+    let python = markdown(
+        1,
+        "```python\ndoc = \"\"\"start\nwrapped Words here\ndone\"\"\"\n```\n",
+    );
+    let layout = Layout::build(&python, false, geometry, Theme::LIGHT, &|_| None);
+    for row in ["wrapped Wor", "ds here"] {
+        assert!(layout.items.iter().any(|item| {
+            matches!(item, Item::Draw(Draw::Text { text, color, .. }) if text == row && *color == Theme::LIGHT.accent)
+        }), "expected string color for {row:?}: {:?}", layout.items);
+    }
+
+    let blocks = [markdown(1, "```rs\nlet answer = 42;\n```\n")];
+    let source = Layout::search_source(&blocks[0], geometry);
+    let text = Text::new(source);
+    let matched = text.matches("let answer").next().unwrap();
+    let mut view = Viewport::default();
+    view.set_search(Some((0, matched)), &blocks);
+    view.measure(&blocks, 8.0, geometry, Theme::LIGHT, [0], |_| None);
+    assert_eq!(
+        view.match_bounds().collect::<Vec<_>>(),
+        [[1.0, 0.3, 10.0, 1.0]]
+    );
+    let layout = view.layout(0).unwrap();
+    assert!(layout.items.iter().any(|item| {
+        matches!(item, Item::Draw(Draw::Text { text, color, .. }) if text == "let" && *color != Theme::LIGHT.ink)
+    }));
+    assert!(layout.items.iter().any(|item| {
+        matches!(item, Item::Draw(Draw::Text { text, color, .. }) if text.contains(" answer") && *color == Theme::LIGHT.ink)
+    }));
+}
+
+#[test]
 fn visible_layout_stays_bounded_and_batch_parses_once() {
     let mut view = Viewport::default();
     let mut blocks = (1..=10_000)

@@ -1,4 +1,4 @@
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
@@ -18,7 +18,10 @@ pub enum Inline {
 pub enum Node {
     Paragraph(Vec<Inline>),
     Heading(u8, Vec<Inline>),
-    Code(String),
+    Code {
+        language: Option<String>,
+        text: String,
+    },
     Quote(Vec<Node>),
     List(Option<u64>, Vec<Vec<Node>>),
     Table(Vec<Vec<Vec<Inline>>>),
@@ -69,8 +72,17 @@ fn blocks<'a>(
                         level as u8,
                         inlines(events, TagEnd::Heading(level)),
                     )),
-                    Tag::CodeBlock(_) => {
-                        result.push(Node::Code(plain(inlines(events, TagEnd::CodeBlock))))
+                    Tag::CodeBlock(kind) => {
+                        let language = match kind {
+                            CodeBlockKind::Fenced(info) => {
+                                info.split_whitespace().next().map(str::to_owned)
+                            }
+                            CodeBlockKind::Indented => None,
+                        };
+                        result.push(Node::Code {
+                            language,
+                            text: plain(inlines(events, TagEnd::CodeBlock)),
+                        });
                     }
                     Tag::BlockQuote(_) => {
                         result.push(Node::Quote(blocks(events, Some(tag.to_end()), depth + 1)))

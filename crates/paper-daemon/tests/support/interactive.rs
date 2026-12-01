@@ -2,6 +2,7 @@
 pub(super) mod pty;
 
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 async fn interactive_peer(env: &Env) -> (pty::Pty, BufReader<UnixStream>) {
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
@@ -249,11 +250,12 @@ async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
         .await;
     notify_fixture(&mut peer, 2, "user.prompt", json!({"text":"A猫\n雪\nok"})).await;
     notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
+    let code = "\tlet proof = \"雪\";  \n";
     notify_fixture(
         &mut peer,
         4,
         "text.delta",
-        json!({"text":"# Partial\n\n```txt\nproof\n```"}),
+        json!({"text":format!("# Partial\n\n```rust\n{code}```")}),
     )
     .await;
     reply_to_cli(&mut peer, &prompt, json!({"turn_id":"turn_fixture"})).await;
@@ -335,9 +337,10 @@ async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
 
     // Go to the Markdown block and invoke the explicit code-copy action.
     terminal.send(b"\tgg\x1b[BC").await;
+    let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(code));
     terminal
         .until("OSC 52 code copy", |pty| {
-            pty.contains_raw(b"\x1b]52;c;cHJvb2YK\x1b\\")
+            pty.contains_raw(clipboard.as_bytes())
         })
         .await;
 

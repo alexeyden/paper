@@ -18,6 +18,7 @@ pub enum Key {
     PageUp,
     PageDown,
     Ctrl(char),
+    Alt(char),
     Wheel(i32),
     Click(u16, u16),
 }
@@ -85,6 +86,9 @@ impl Input {
                         }
                     }
                     Some(b'\r' | b'\n') => (2, Some(Key::Newline)),
+                    Some(key @ (b'b' | b'B' | b'f' | b'F')) => {
+                        (2, Some(Key::Alt(char::from(key.to_ascii_lowercase()))))
+                    }
                     Some(_) => (1, Some(Key::Escape)),
                     None => (1, Some(Key::Escape)),
                 },
@@ -190,6 +194,8 @@ fn modified(code: u32, modifiers: u32) -> Option<Key> {
                 } else {
                     Some(Key::Ctrl(ch.to_ascii_lowercase()))
                 }
+            } else if modifiers & 2 != 0 && matches!(ch.to_ascii_lowercase(), 'b' | 'f') {
+                Some(Key::Alt(ch.to_ascii_lowercase()))
             } else if !ch.is_control() {
                 Some(Key::Text(ch.to_string()))
             } else {

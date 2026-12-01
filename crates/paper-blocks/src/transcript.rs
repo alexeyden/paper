@@ -4,7 +4,8 @@ use paper_core::{
     rpc::Attached,
     tool::ToolResult,
 };
-use paper_ui::sheet::{Block, BlockId, Content, Tone};
+use paper_ui::sheet::{Block, BlockId, Content, Tone, ToolEntry, ToolGroup, ToolStatus};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -34,9 +35,9 @@ enum Passage {
     Reasoning,
 }
 
-struct Tool {
+struct ToolLocation {
     block: usize,
-    arguments: String,
+    call: usize,
 }
 
 pub struct Transcript {
@@ -61,7 +62,8 @@ pub struct Transcript {
     blocks: Vec<Block>,
     changed: Vec<usize>,
     prompts: HashSet<TurnId>,
-    tools: HashMap<(Option<TurnId>, ToolCallId), Tool>,
+    tools: HashMap<(Option<TurnId>, ToolCallId), ToolLocation>,
+    tool_group: Option<(Option<TurnId>, usize)>,
     passage: Option<(Option<TurnId>, Passage, usize)>,
 }
 
@@ -90,6 +92,7 @@ impl Transcript {
             changed: Vec::new(),
             prompts: HashSet::new(),
             tools: HashMap::new(),
+            tool_group: None,
             passage: None,
         }
     }
@@ -420,6 +423,7 @@ impl Transcript {
             Event::TurnStarted {} => {
                 self.active.clone_from(turn);
                 self.passage = None;
+                self.tool_group = None;
             }
             Event::TextDelta { text } => self.delta(turn, Passage::Text, text),
             Event::ReasoningDelta { text } => self.delta(turn, Passage::Reasoning, text),
@@ -428,12 +432,19 @@ impl Transcript {
                 name,
                 arguments,
             } => {
-                self.passage = None;
                 let key = (turn.clone(), call_id.clone());
                 if !self.tools.contains_key(&key) {
-                    let arguments = serde_json::to_string_pretty(arguments).unwrap_or_default();
-                    let block = self.push(tool_content(name, &arguments, None));
-                    self.tools.insert(key, Tool { block, arguments });
+                    let location = self.append_tool(
+                        turn,
+                        ToolEntry {
+                            name: name.clone(),
+                            preview: tool_preview(name, arguments),
+                            arguments: serde_json::to_string_pretty(arguments).ok(),
+                            output: None,
+                            status: ToolStatus::Running,
+                        },
+                    );
+                    self.tools.insert(key, location);
                 }
             }
             Event::ToolCompleted {
@@ -441,15 +452,29 @@ impl Transcript {
                 name,
                 result,
             } => {
-                self.passage = None;
                 let key = (turn.clone(), call_id.clone());
-                if let Some(tool) = self.tools.remove(&key) {
-                    self.replace(
-                        tool.block,
-                        tool_content(name, &tool.arguments, Some(result)),
-                    );
+                let status = if result.ok {
+                    ToolStatus::Completed
                 } else {
-                    self.push(tool_content(name, "", Some(result)));
+                    ToolStatus::Failed
+                };
+                let output = tool_output(result);
+                if let Some(location) = self.tools.remove(&key) {
+                    let entry = self.tool_entry(&location);
+                    entry.status = status;
+                    entry.output = output;
+                    self.touch(location.block);
+                } else {
+                    self.append_tool(
+                        turn,
+                        ToolEntry {
+                            name: name.clone(),
+                            preview: None,
+                            arguments: None,
+                            output,
+                            status,
+                        },
+                    );
                 }
             }
             Event::SessionArchive { archived } => self.archived = *archived,
@@ -470,24 +495,28 @@ impl Transcript {
                     self.passage = None;
                 }
                 self.status = Status::Idle;
+                if self
+                    .tool_group
+                    .as_ref()
+                    .is_some_and(|(active, _)| active == turn)
+                {
+                    self.tool_group = None;
+                }
                 let mut unfinished = Vec::new();
                 self.tools.retain(|key, tool| {
                     if &key.0 == turn {
-                        unfinished.push(tool.block);
+                        unfinished.push(ToolLocation {
+                            block: tool.block,
+                            call: tool.call,
+                        });
                         false
                     } else {
                         true
                     }
                 });
-                for index in unfinished {
-                    if let Content::Disclosure { title, tone, .. } = &mut self.blocks[index].content
-                    {
-                        if let Some(name) = title.strip_suffix(" · Running") {
-                            *title = format!("{name} · Outcome unknown");
-                        }
-                        *tone = Tone::Muted;
-                    }
-                    self.touch(index);
+                for location in unfinished {
+                    self.tool_entry(&location).status = ToolStatus::Unknown;
+                    self.touch(location.block);
                 }
                 if terminal.outcome != Outcome::Success || terminal.interrupted {
                     self.push(Content::Plain {
@@ -576,6 +605,32 @@ impl Transcript {
         self.touch(index);
     }
 
+    fn append_tool(&mut self, turn: &Option<TurnId>, entry: ToolEntry) -> ToolLocation {
+        self.passage = None;
+        if let Some((active, index)) = &self.tool_group {
+            let block = *index;
+            if active == turn && block + 1 == self.blocks.len() {
+                let Content::ToolGroup(group) = &mut self.blocks[block].content else {
+                    unreachable!()
+                };
+                let call = group.calls.len();
+                group.calls.push(entry);
+                self.touch(block);
+                return ToolLocation { block, call };
+            }
+        }
+        let block = self.push(Content::ToolGroup(ToolGroup { calls: vec![entry] }));
+        self.tool_group = Some((turn.clone(), block));
+        ToolLocation { block, call: 0 }
+    }
+
+    fn tool_entry(&mut self, location: &ToolLocation) -> &mut ToolEntry {
+        let Content::ToolGroup(group) = &mut self.blocks[location.block].content else {
+            unreachable!()
+        };
+        &mut group.calls[location.call]
+    }
+
     fn delta(&mut self, turn: &Option<TurnId>, kind: Passage, text: &str) {
         if text.is_empty() {
             return;
@@ -587,7 +642,7 @@ impl Transcript {
                     Content::Markdown(body) | Content::Disclosure { text: body, .. } => {
                         body.push_str(text)
                     }
-                    Content::Plain { .. } => unreachable!(),
+                    Content::Plain { .. } | Content::ToolGroup(_) => unreachable!(),
                 }
                 self.touch(index);
                 return;
@@ -606,33 +661,38 @@ impl Transcript {
     }
 }
 
-fn tool_content(name: &str, arguments: &str, result: Option<&ToolResult>) -> Content {
-    let mut text = if arguments.is_empty() {
-        String::new()
+fn tool_preview(name: &str, arguments: &Value) -> Option<String> {
+    let keys: &[&str] = if name.starts_with("shell.") {
+        &["command", "url", "action"]
     } else {
-        format!("Arguments\n{arguments}")
+        &[
+            "path", "pattern", "url", "query", "name", "summary", "to", "model", "action",
+            "prompt", "text", "id",
+        ]
     };
-    let (summary, tone, open) = match result {
-        None => ("Running", Tone::Muted, false),
-        Some(result) => {
-            if let Some(error) = &result.error {
-                text.push_str(&format!("\n\n{}: {}", error.code, error.message));
-            }
-            if let Some(data) = &result.data {
-                let data = serde_json::to_string_pretty(data).unwrap_or_default();
-                text.push_str(&format!("\n\nResult\n{data}"));
-            }
-            if result.ok {
-                ("Completed", Tone::Normal, false)
-            } else {
-                ("Failed", Tone::Error, true)
-            }
-        }
-    };
-    Content::Disclosure {
-        title: format!("{name} · {summary}"),
-        text,
-        tone,
-        open,
+    // Tool events already contain the daemon's redacted arguments.
+    let argument = keys
+        .iter()
+        .filter_map(|key| arguments[*key].as_str())
+        .chain(arguments["questions"][0]["prompt"].as_str())
+        .chain(arguments["items"][0]["text"].as_str())
+        .find(|value| !value.trim().is_empty())?;
+    let words = argument.split_whitespace().enumerate();
+    let preview: String = words
+        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()))
+        .take(53)
+        .collect();
+    Some(paper_ui::layout::elide(&preview, 52))
+}
+
+fn tool_output(result: &ToolResult) -> Option<String> {
+    let data = result
+        .data
+        .as_ref()
+        .and_then(|data| serde_json::to_string_pretty(data).ok());
+    match (&result.error, data) {
+        (Some(error), Some(data)) => Some(format!("{}: {}\n\n{data}", error.code, error.message)),
+        (Some(error), None) => Some(format!("{}: {}", error.code, error.message)),
+        (None, data) => data,
     }
 }

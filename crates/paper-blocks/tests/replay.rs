@@ -3,7 +3,8 @@ use paper_core::{
     event::{Event, Record, Status},
     rpc::Attached,
 };
-use paper_ui::sheet::{Content, Tone};
+use paper_ui::sheet::{Content, ToolStatus};
+use serde_json::json;
 
 fn records(jsonl: &str) -> Vec<Record> {
     jsonl
@@ -85,12 +86,11 @@ fn preserves_passages_tool_identity_and_pending_terminal_record() {
     assert!(blocks[4].content.text().contains("other.txt"));
     assert_eq!(blocks[2].revision, 7);
     assert_eq!(blocks[4].revision, 10);
-    assert!(matches!(
-        &blocks[2].content,
-        Content::Disclosure { open: false, .. }
-    ));
     assert!(
-        matches!(&blocks[4].content, Content::Disclosure{open:true, tone:Tone::Error, text, ..} if text.contains("File changed"))
+        matches!(&blocks[2].content, Content::ToolGroup(group) if group.calls[0].status == ToolStatus::Completed)
+    );
+    assert!(
+        matches!(&blocks[4].content, Content::ToolGroup(group) if group.calls[0].status == ToolStatus::Failed && group.calls[0].details().contains("File changed"))
     );
     view.apply(events.last().unwrap()).unwrap();
     assert!(view.active.is_none());
@@ -99,4 +99,75 @@ fn preserves_passages_tool_identity_and_pending_terminal_record() {
         .text()
         .contains("kept the original"));
     assert_eq!(view.blocks()[6].content.text(), "Provider disconnected");
+}
+
+#[test]
+fn groups_consecutive_calls_without_moving_late_results_after_conversation() {
+    let session = paper_core::ids::SessionId("ses_tools".into());
+    let mut view = Transcript::new(session.clone());
+    let events = [
+        (
+            "tool.started",
+            json!({"call_id":"shell","name":"shell.run","arguments":{"command":format!("git diff --stat [REDACTED] {}", "long ".repeat(20))}}),
+        ),
+        (
+            "tool.started",
+            json!({"call_id":"read","name":"fs.read","arguments":{"path":"note.txt"}}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"read","name":"fs.read","result":{"ok":true,"data":{"lines":["before"]}}}),
+        ),
+        ("text.delta", json!({"text":"Intervening reply"})),
+        (
+            "tool.started",
+            json!({"call_id":"edit","name":"fs.edit","arguments":{"path":"other.txt"}}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"shell","name":"shell.run","result":{"ok":true,"data":{"stdout":"shell result"}}}),
+        ),
+        (
+            "turn.failed",
+            json!({"outcome":"provider_failure","interrupted":false,"message":"Stopped"}),
+        ),
+    ];
+    for (index, (kind, data)) in events.into_iter().enumerate() {
+        let record = serde_json::from_value(json!({"v":1,"at":"2026-11-28T10:00:01Z",
+            "seq":index+1,"session_id":session,"turn_id":"turn_tools","type":kind,"data":data}))
+        .unwrap();
+        view.apply(&record).unwrap();
+        if index == 2 {
+            let Content::ToolGroup(group) = &view.blocks()[0].content else {
+                panic!("expected a group")
+            };
+            assert!(group
+                .summary()
+                .0
+                .contains("1/2 finished · Running: shell.run git diff --stat"));
+        }
+    }
+    let [first, conversation, second, _] = view.blocks() else {
+        panic!("expected two separate groups")
+    };
+    let Content::ToolGroup(first) = &first.content else {
+        panic!("expected first group")
+    };
+    assert_eq!(
+        first
+            .calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect::<Vec<_>>(),
+        ["shell.run", "fs.read"]
+    );
+    let preview = first.calls[0].preview.as_deref().unwrap();
+    assert!(preview.starts_with("git diff --stat [REDACTED]") && preview.ends_with('…'));
+    assert!(first.calls[0].details().contains("shell result"));
+    assert_eq!(conversation.content.text(), "Intervening reply");
+    let Content::ToolGroup(second) = &second.content else {
+        panic!("expected second group")
+    };
+    assert_eq!(second.calls[0].status, ToolStatus::Unknown);
+    assert_eq!(second.calls[0].preview.as_deref(), Some("other.txt"));
 }

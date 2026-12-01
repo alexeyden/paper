@@ -21,7 +21,7 @@ use paper_core::{
 use paper_ui::{
     layout::{self, Action, Geometry},
     paint::{self, Controls, Page, Target},
-    sheet::{Block, BlockId, Content},
+    sheet::{Block, BlockId, Content, ToolGroup},
     theme::Theme,
     viewport::Viewport,
     wire::{Caps, Draw, Packet},
@@ -267,24 +267,88 @@ fn setup_notice(startup: &Startup, error: &anyhow::Error) -> String {
     }
 }
 
-struct Manual {
-    blocks: [Block; 1],
+struct Reader {
+    blocks: Vec<Block>,
     viewport: Viewport,
+    group: Option<InspectedGroup>,
 }
 
-impl Manual {
-    fn new() -> Self {
-        let blocks = [Block {
+struct InspectedGroup {
+    index: usize,
+    id: BlockId,
+    revision: u64,
+}
+
+impl Reader {
+    fn manual() -> Self {
+        Self::new(include_str!("../../../docs/help.md"))
+    }
+
+    fn tools(index: usize, block: &Block, group: &ToolGroup) -> Self {
+        let mut reader = Self::new("# Tool call inspector");
+        reader.group = Some(InspectedGroup {
+            index,
+            id: block.id.clone(),
+            revision: block.revision,
+        });
+        reader.tool_blocks(group, block.revision);
+        reader
+    }
+
+    fn new(markdown: &str) -> Self {
+        let blocks = vec![Block {
             id: BlockId {
                 session: String::new(),
                 sequence: 0,
             },
             revision: 0,
-            content: Content::Markdown(include_str!("../../../docs/help.md").into()),
+            content: Content::Markdown(markdown.into()),
         }];
         let mut viewport = Viewport::default();
         viewport.scroll_to(0.0, &blocks);
-        Self { blocks, viewport }
+        Self {
+            blocks,
+            viewport,
+            group: None,
+        }
+    }
+
+    fn refresh(&mut self, transcript: &Transcript) -> bool {
+        let Some(inspected) = &mut self.group else {
+            return true;
+        };
+        let Some(block) = transcript
+            .blocks()
+            .get(inspected.index)
+            .filter(|block| block.id == inspected.id)
+        else {
+            return false;
+        };
+        if block.revision != inspected.revision {
+            let Content::ToolGroup(group) = &block.content else {
+                return false;
+            };
+            inspected.revision = block.revision;
+            self.tool_blocks(group, block.revision);
+        }
+        true
+    }
+
+    fn tool_blocks(&mut self, group: &ToolGroup, revision: u64) {
+        self.blocks.truncate(1);
+        self.blocks
+            .extend(group.calls.iter().enumerate().map(|(index, call)| Block {
+                id: BlockId {
+                    session: String::new(),
+                    sequence: index as u64 + 1,
+                },
+                revision,
+                content: Content::Plain {
+                    label: Some(call.heading(index)),
+                    text: call.details(),
+                    tone: call.status.tone(),
+                },
+            }));
     }
 
     fn key(&mut self, key: Key) -> bool {
@@ -412,7 +476,7 @@ struct App {
     composer: Composer,
     answer: Option<AnswerEditor>,
     info: Option<(String, Vec<String>, usize)>,
-    manual: Option<Manual>,
+    reader: Option<Reader>,
     search: Option<Search>,
     login: Option<Login>,
     setup: Option<Startup>,
@@ -450,7 +514,7 @@ impl App {
             composer: Composer::default(),
             answer: None,
             info: None,
-            manual: None,
+            reader: None,
             search: None,
             login: None,
             setup: None,
@@ -595,6 +659,7 @@ impl App {
                         self.transcript = opened.transcript;
                         self.composer = Composer::default();
                         self.viewport = Viewport::default();
+                        self.reader = None;
                         self.search = None;
                         self.preferences(&opened.preferences);
                         self.targets.clear();
@@ -646,6 +711,9 @@ impl App {
 
     fn preferences(&mut self, preferences: &HashMap<String, bool>) {
         for (index, block) in self.transcript.blocks().iter().enumerate() {
+            if matches!(block.content, Content::ToolGroup(_)) {
+                continue;
+            }
             if let Some(collapsed) = preferences.get(&block.id.sequence.to_string()) {
                 self.viewport
                     .set_open(index, self.transcript.blocks(), !collapsed);
@@ -1137,7 +1205,7 @@ impl App {
 
     fn local_command(&mut self, command: &str) -> bool {
         match command {
-            "/help" => self.manual = Some(Manual::new()),
+            "/help" => self.reader = Some(Reader::manual()),
             "/login"
                 if self
                     .setup
@@ -1180,9 +1248,20 @@ impl App {
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
-            if let Some(manual) = &mut self.manual {
-                if manual.key(key) {
-                    self.manual = None;
+            if let Some(reader) = &mut self.reader {
+                if reader.key(key) {
+                    let group = reader.group.take();
+                    self.reader = None;
+                    if let Some(group) = group {
+                        if self
+                            .transcript
+                            .blocks()
+                            .get(group.index)
+                            .is_some_and(|block| block.id == group.id)
+                        {
+                            self.reveal_selection(group.index);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1323,7 +1402,7 @@ impl App {
                 continue;
             }
             match key {
-                Key::Ctrl('f') => self.search = Some(Search::default()),
+                Key::Ctrl('f') if self.sheet_focus => self.search = Some(Search::default()),
                 Key::Ctrl('c') => {
                     if self.interrupt.is_some_and(|until| Instant::now() <= until) {
                         return Ok(true);
@@ -1375,6 +1454,14 @@ impl App {
         self.selected = self.sheet_focus.then(|| self.viewport.top());
     }
 
+    fn reveal_selection(&mut self, index: usize) {
+        let y = self.viewport.y(index);
+        if !(0.0..self.viewport.page() as f32).contains(&y) {
+            self.scroll(self.viewport.scroll() + f64::from(y));
+        }
+        self.selected = Some(index);
+    }
+
     fn click(&mut self, col: u16, row: u16, terminal: &mut Terminal, live: &Live) -> Result<()> {
         let (x, y) = (f32::from(col) + 0.5, f32::from(row) + 0.5);
         if y >= self.viewport.page() as f32 {
@@ -1421,11 +1508,7 @@ impl App {
                 } else {
                     (index + 1).min(limit)
                 };
-                let y = self.viewport.y(index);
-                if !(0.0..page as f32).contains(&y) {
-                    self.scroll(scroll + f64::from(y));
-                }
-                self.selected = Some(index);
+                self.reveal_selection(index);
             }
             Key::Text(text) => {
                 for ch in text.chars() {
@@ -1478,6 +1561,12 @@ impl App {
     ) -> Result<()> {
         let value = match action {
             Action::Toggle => {
+                if let Some(block) = self.transcript.blocks().get(index) {
+                    if let Content::ToolGroup(group) = &block.content {
+                        self.reader = Some(Reader::tools(index, block, group));
+                        return Ok(());
+                    }
+                }
                 if self.viewport.toggle(index, self.transcript.blocks()) && self.connected {
                     let block = &self.transcript.blocks()[index];
                     let command = Command::Preference {
@@ -1492,7 +1581,7 @@ impl App {
                 .transcript
                 .blocks()
                 .get(index)
-                .map(|block| Cow::Borrowed(block.content.text())),
+                .map(|block| block.content.text()),
             Action::CopyCode => self
                 .viewport
                 .layout(index)
@@ -1646,8 +1735,11 @@ impl App {
         editor: &[String],
         caret: [usize; 2],
     ) -> Vec<Draw> {
-        if let Some(manual) = &mut self.manual {
-            return manual.draw(page, rows, self.theme, self.caps.commands);
+        if let Some(reader) = &mut self.reader {
+            if reader.refresh(&self.transcript) {
+                return reader.draw(page, rows, self.theme, self.caps.commands);
+            }
+            self.reader = None;
         }
         if let Some(login) = &self.login {
             let (title, lines, footer) = login.dialog(page.width, rows);
@@ -2126,11 +2218,12 @@ fn paint_search(page: Page, rows: u16, theme: Theme, search: &Search) -> Vec<Dra
 }
 
 fn paint_caret(page: Page, theme: Theme, x: f32, y: f32) -> Draw {
+    const HALF_WIDTH: f32 = 0.07;
     Draw::Rect {
         bounds: [
-            x.min(page.columns - 0.15),
-            y + 0.11,
-            (2.0 / f32::from(page.cell[0])).min(0.8),
+            (x - HALF_WIDTH).clamp(0.0, page.columns - 2.0 * HALF_WIDTH),
+            y + 0.1,
+            2.0 * HALF_WIDTH,
             0.8,
         ],
         color: theme.accent,

@@ -53,8 +53,10 @@ impl Composer {
             Key::Text(text) => self.insert(&text),
             Key::Paste(text) => self.insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
             Key::Newline => self.insert("\n"),
-            Key::Left => self.cursor = self.previous(),
-            Key::Right => self.cursor = self.next(),
+            Key::Left | Key::Ctrl('b') => self.cursor = self.previous(),
+            Key::Right | Key::Ctrl('f') => self.cursor = self.next(),
+            Key::Alt('b') => self.cursor -= word_distance(self.draft[..self.cursor].chars().rev()),
+            Key::Alt('f') => self.cursor += word_distance(self.draft[self.cursor..].chars()),
             Key::Home | Key::Ctrl('a') => self.cursor = self.line_start(),
             Key::End | Key::Ctrl('e') => self.cursor = self.line_end(),
             Key::Backspace => {
@@ -253,4 +255,19 @@ impl Composer {
         }
         (rows, caret)
     }
+}
+
+fn word_distance(chars: impl Iterator<Item = char>) -> usize {
+    let mut in_word = false;
+    chars
+        .take_while(|ch| {
+            if ch.is_alphanumeric() {
+                in_word = true;
+                true
+            } else {
+                !in_word
+            }
+        })
+        .map(char::len_utf8)
+        .sum()
 }

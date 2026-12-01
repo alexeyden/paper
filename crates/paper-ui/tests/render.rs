@@ -182,6 +182,66 @@ fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
 }
 
 #[test]
+fn prose_wraps_at_words_and_keeps_styled_parts_of_a_word_together() {
+    let cell = [9, 20];
+    let plain = block(
+        1,
+        Content::Plain {
+            label: None,
+            text: "alpha beta gamma supercalifragilistic   \nend".into(),
+            tone: Tone::Normal,
+        },
+    );
+    let rows = |width| {
+        shape(&Layout::build(
+            &plain,
+            true,
+            Geometry { width, cell },
+            Theme::LIGHT,
+            &|_| None,
+        ))
+        .into_iter()
+        .map(|(text, _, _)| text)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(10),
+        ["alpha beta", "gamma", "supercalif", "ragilistic", "end"]
+    );
+    assert_eq!(
+        rows(20),
+        ["alpha beta gamma", "supercalifragilistic", "end"]
+    );
+
+    let styled = markdown(1, "xx inter**nation**al maybe");
+    let layout = Layout::build(
+        &styled,
+        true,
+        Geometry { width: 14, cell },
+        Theme::LIGHT,
+        &|_| None,
+    );
+    let runs = layout
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Draw(Draw::Text { at, text, .. }) => Some((text.as_str(), at[1])),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        runs,
+        [
+            ("xx", 0.0),
+            ("inter", 1.0),
+            ("nation", 1.0),
+            ("al", 1.0),
+            ("maybe", 2.0)
+        ]
+    );
+}
+
+#[test]
 fn search_reveals_wrapped_text_in_a_collapsed_entry() {
     let blocks = [block(
         1,

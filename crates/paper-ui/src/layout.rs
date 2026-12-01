@@ -111,7 +111,11 @@ impl Layout {
                 code: Vec::new(),
                 image_sizes: Vec::new(),
                 search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
-                gutter_toggle: open && !matches!(block.content, Content::Disclosure { .. }),
+                gutter_toggle: open
+                    && !matches!(
+                        block.content,
+                        Content::Disclosure { .. } | Content::ToolGroup(_)
+                    ),
                 short: Vec::new(),
                 tall: Vec::new(),
             },
@@ -137,6 +141,16 @@ impl Layout {
                 if open {
                     let x = w.min(10.0) / 10.0;
                     view.lines(text, x, w - x, view.color(*tone));
+                }
+            }
+            Content::ToolGroup(group) => {
+                let (summary, tone) = group.summary();
+                view.disclosure(&summary, w, tone, open);
+                if open {
+                    for (index, call) in group.calls.iter().enumerate() {
+                        view.label(&call.heading(index), w, call.status.tone(), false);
+                        view.lines(&call.details(), 0.0, w, view.color(call.status.tone()));
+                    }
                 }
             }
         }
@@ -179,10 +193,8 @@ impl Layout {
 }
 
 struct InlineRun {
-    start: usize,
     end: usize,
     style: Style,
-    text: String,
 }
 
 struct Builder<'a, F> {
@@ -282,12 +294,29 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
 
     fn lines(&mut self, text: &str, x: f32, width: f32, color: Color) {
         let width = width.floor().max(1.0) as usize;
-        self.search_wrapped(text, width, [x, self.y], false);
-        for row in hard_wrap(text, width) {
+        wrap_prose(text, width, |row, source, _, first| {
+            self.search_prose(source, &row, [x, self.y], 1.0, false, first);
             if !row.is_empty() {
                 self.text(row, [x, self.y], 1.0, Style::default(), color, false);
             }
             self.y += 1.0;
+        });
+    }
+
+    fn search_prose(
+        &mut self,
+        source: &str,
+        shown: &str,
+        at: [f32; 2],
+        scale: f32,
+        right: bool,
+        first: bool,
+    ) {
+        if let Some(search) = &mut self.laid.search {
+            if first {
+                search.separate('\n');
+            }
+            search.push(&clean(source), shown, at, scale, right);
         }
     }
 
@@ -467,13 +496,12 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 let value = markdown::plain(cell);
                 let right = row_index > 0 && value.trim().replace(',', "").parse::<f64>().is_ok();
                 let x = x + i as f32 * col + if right { col - gutter } else { 0.0 };
-                self.search_wrapped(&value, capacity, [x, top], right);
-                let lines = hard_wrap(&value, capacity);
-                height = height.max(lines.len() as f32);
-                for (line, value) in lines.into_iter().enumerate() {
+                let mut y = top;
+                wrap_prose(&value, capacity, |row, source, _, first| {
+                    self.search_prose(source, &row, [x, y], 1.0, right, first);
                     self.text(
-                        value,
-                        [x, top + line as f32],
+                        row,
+                        [x, y],
                         1.0,
                         Style {
                             font: u8::from(row_index == 0),
@@ -482,7 +510,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         self.theme.ink,
                         right,
                     );
-                }
+                    y += 1.0;
+                });
+                height = height.max(y - top);
             }
             self.y += height + 0.18;
             self.rect([x, self.y, width, self.rule_height()], self.theme.rule);
@@ -493,80 +523,44 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
     fn inlines(&mut self, inlines: Vec<Inline>, x: f32, width: f32, scale: f32, font: u8) {
         let scale = scale.min(width.max(1.0));
         let limit = (width / scale).floor().max(1.0) as usize;
-        let mut cursor = 0;
-        let mut run: Option<InlineRun> = None;
+        let mut text = String::new();
+        let mut runs: Vec<InlineRun> = Vec::new();
         if let Some(search) = &mut self.laid.search {
             search.separate('\n');
         }
         for inline in inlines {
             match inline {
-                Inline::Text(text, mut style) => {
+                Inline::Text(part, mut style) => {
+                    if part.is_empty() {
+                        continue;
+                    }
                     style.font |= font;
-                    let text = clean(&text);
-                    for part in text.split_inclusive(char::is_whitespace) {
-                        let (word, spaces) = part
-                            .rsplit_once(char::is_whitespace)
-                            .map_or((part, 0), |(word, _)| (word, 1));
-                        let measured = word.width();
-                        if !word.is_empty() {
-                            if cursor > 0 && cursor + measured > limit {
-                                self.inline_run(run.take(), x, scale);
-                                self.y += scale;
-                                cursor = 0;
-                            }
-                            let shown = elide(word, limit);
-                            if let Some(search) = &mut self.laid.search {
-                                search.push(
-                                    word,
-                                    &shown,
-                                    [x + cursor as f32 * scale, self.y],
-                                    scale,
-                                    false,
-                                );
-                            }
-                            let word = shown;
-                            let end = cursor + word.width();
-                            if let Some(existing) = run.as_mut().filter(|run| run.style == style) {
-                                for _ in existing.end..cursor {
-                                    existing.text.push(' ');
-                                }
-                                existing.text.push_str(&word);
-                                existing.end = end;
-                            } else {
-                                self.inline_run(run.take(), x, scale);
-                                run = Some(InlineRun {
-                                    start: cursor,
-                                    end,
-                                    style,
-                                    text: word,
-                                });
-                            }
-                            cursor = end;
-                        }
-                        if cursor > 0 {
-                            cursor = (cursor + spaces).min(limit);
-                        }
-                        if spaces > 0 {
-                            if let Some(search) = &mut self.laid.search {
-                                search.separate(' ');
-                            }
-                        }
+                    text.push_str(&clean(&part));
+                    if let Some(last) = runs.last_mut().filter(|last| last.style == style) {
+                        last.end = text.len();
+                    } else {
+                        runs.push(InlineRun {
+                            end: text.len(),
+                            style,
+                        });
                     }
                 }
                 Inline::Break => {
+                    if text.is_empty() {
+                        self.y += scale;
+                    } else {
+                        self.inline_text(&text, &runs, x, scale, limit);
+                        text.clear();
+                        runs.clear();
+                    }
                     if let Some(search) = &mut self.laid.search {
                         search.separate('\n');
                     }
-                    self.inline_run(run.take(), x, scale);
-                    self.y += scale;
-                    cursor = 0;
                 }
                 Inline::Image { path, alt } => {
-                    self.inline_run(run.take(), x, scale);
-                    if cursor > 0 {
-                        self.y += scale;
-                        cursor = 0;
-                    }
+                    self.inline_text(&text, &runs, x, scale, limit);
+                    text.clear();
+                    runs.clear();
                     let size = (self.image)(&path);
                     self.laid.image_sizes.push((path.clone(), size));
                     let (w, h) = if let Some([pixel_w, pixel_h]) = size {
@@ -594,26 +588,50 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 }
             }
         }
-        let has_run = run.is_some();
-        self.inline_run(run, x, scale);
-        if has_run || cursor > 0 || limit == 1 {
-            self.y += scale;
-        }
+        self.inline_text(&text, &runs, x, scale, limit);
     }
-    fn inline_run(&mut self, run: Option<InlineRun>, x: f32, scale: f32) {
-        let Some(InlineRun {
-            start,
-            end,
-            style,
-            text,
-        }) = run
-        else {
+
+    fn inline_text(&mut self, text: &str, runs: &[InlineRun], x: f32, scale: f32, limit: usize) {
+        if text.is_empty() {
             return;
-        };
-        let at = [x + start as f32 * scale, self.y];
+        }
+        let mut run = 0;
+        wrap_prose(text, limit, |row, source, offset, first| {
+            self.search_prose(source, &row, [x, self.y], scale, false, first);
+            let mut start = 0;
+            for ((source_at, _), (at, _)) in source.char_indices().zip(row.char_indices()) {
+                let source_at = source_at + offset;
+                if source_at >= runs[run].end {
+                    self.inline_run(
+                        &row[start..at],
+                        x + row[..start].width() as f32 * scale,
+                        scale,
+                        runs[run].style,
+                    );
+                    start = at;
+                    while source_at >= runs[run].end {
+                        run += 1;
+                    }
+                }
+            }
+            self.inline_run(
+                &row[start..],
+                x + row[..start].width() as f32 * scale,
+                scale,
+                runs[run].style,
+            );
+            self.y += scale;
+        });
+    }
+
+    fn inline_run(&mut self, text: &str, x: f32, scale: f32, style: Style) {
+        if text.is_empty() {
+            return;
+        }
+        let at = [x, self.y];
         if style.chip {
             self.rect(
-                [at[0], at[1], (end - start) as f32 * scale, scale],
+                [at[0], at[1], text.width() as f32 * scale, scale],
                 self.theme.code_paper,
             );
         }
@@ -622,7 +640,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         } else {
             self.theme.ink
         };
-        self.text(text, at, scale, style, color, false);
+        self.text(text.to_owned(), at, scale, style, color, false);
     }
 }
 
@@ -661,6 +679,64 @@ pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     wrap(text, width, |row, _, _, _| rows.push(row));
     rows
+}
+
+fn wrap_prose<'a>(text: &'a str, width: usize, mut emit: impl FnMut(String, &'a str, usize, bool)) {
+    let width = width.max(1);
+    let mut line_start = 0;
+    for source in text.split('\n') {
+        let mut line = source.strip_suffix('\r').unwrap_or(source);
+        let mut offset = 0;
+        loop {
+            let (end, wrapped) = prose_break(line, width);
+            let (raw, remaining) = line.split_at(end);
+            // Keep the separator in the searchable source across a visual wrap.
+            let shown = if wrapped {
+                raw.trim_end_matches(char::is_whitespace)
+            } else {
+                raw
+            };
+            let row = shown
+                .chars()
+                .map(display_char)
+                .map(|ch| {
+                    if ch.width().unwrap_or(0) > width {
+                        '…'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            emit(row, raw, line_start + offset, offset == 0);
+            if remaining.is_empty() {
+                break;
+            }
+            offset += end;
+            line = remaining;
+        }
+        line_start += source.len() + 1;
+    }
+}
+
+fn prose_break(line: &str, width: usize) -> (usize, bool) {
+    let mut used = 0;
+    let mut boundary = None;
+    for (offset, raw) in line.char_indices() {
+        let ch = display_char(raw);
+        if ch.is_whitespace() {
+            boundary = Some(offset + raw.len_utf8());
+        }
+        let size = ch.width().unwrap_or(0);
+        let size = if size > width { 1 } else { size };
+        if used + size > width {
+            let end = boundary.map_or(offset, |end| {
+                line.len() - line[end..].trim_start_matches(char::is_whitespace).len()
+            });
+            return (end, true);
+        }
+        used += size;
+    }
+    (line.len(), false)
 }
 
 fn wrap<'a>(text: &'a str, width: usize, mut emit: impl FnMut(String, &'a str, usize, bool)) {

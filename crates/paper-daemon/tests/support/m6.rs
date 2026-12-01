@@ -39,8 +39,8 @@ async fn show_welcome_caret(pty: &mut Pty, draft: &str, column: f32) {
         };
         chrome.commands.iter().any(|draw| {
             matches!(draw, Draw::Rect([left, top, width, height])
-                if *left == x + 2.0 + column && *top == y + 0.11
-                    && *width == 2.0 / 9.0 && *height == 0.8)
+                if *left == x + 2.0 + column - 0.07 && *top == y + 0.1
+                    && *width == 0.14 && *height == 0.8)
         })
     })
     .await;

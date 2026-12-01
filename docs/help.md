@@ -19,13 +19,18 @@ For example, ask Paper to summarize the files in the current directory.
 ## Sheet keys
 
 - Enter submits. Ctrl+J inserts a newline.
+- In the prompt, Ctrl+A/E move to the start or end of the line, Ctrl+B/F
+  move one character, and Alt+B/F move by word.
 - Tab completes an `@file` path or switches to the transcript.
 - The wheel and Page Up or Page Down scroll. In the transcript, use the
   arrows to select an entry, Enter or its disclosure arrow to collapse or
   reopen it, and `c` or `C` to copy it or its first code block.
 - The sheet fills the pane by default. With the transcript focused, press
   `w` to toggle a narrow reading column.
-- Ctrl+F searches the current transcript. Use Down or Enter for the next
+- Consecutive tool calls appear in one entry with a preview of the running
+  call. Select the entry and press Enter to inspect its calls and outputs.
+  Esc returns to the selected entry.
+- With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.
 - Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use
   `/quit` to close the sheet. The daemon continues running.

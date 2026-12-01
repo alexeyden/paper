@@ -112,9 +112,18 @@ struct State {
     activity: BTreeMap<String, CancellationToken>,
 }
 
+impl State {
+    fn login_for(&mut self, account: &str) -> Option<&mut LoginFlow> {
+        self.flow
+            .as_mut()
+            .filter(|flow| flow.account.as_deref() == Some(account))
+    }
+}
+
 struct LoginFlow {
     id: String,
     owner: Option<String>,
+    account: Option<String>,
     url: String,
     pending: Option<CancellationToken>,
     result: Option<Result<String, String>>,
@@ -352,6 +361,7 @@ impl Auth {
             state.flow = Some(LoginFlow {
                 id: id.clone(),
                 owner,
+                account: account.map(str::to_owned),
                 url: authorize.to_string(),
                 pending: Some(cancel.clone()),
                 result: None,
@@ -387,13 +397,19 @@ impl Auth {
                     next.active = Some(id.clone());
                     this.save(&next)?;
                     state.store = next;
-                    Ok::<_, anyhow::Error>(id)
+                    let flow = state.flow.as_mut().expect("pending login flow");
+                    flow.account = Some(id.clone());
+                    flow.pending = None;
+                    flow.result = Some(Ok(id));
+                    Ok::<_, anyhow::Error>(())
                 }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("ChatGPT sign-in expired"))),
             };
-            let mut state = this.state.lock().expect("auth");
-            let flow = state.flow.as_mut().expect("pending login flow");
-            flow.pending = None;
-            flow.result = Some(result.map_err(|error| error.to_string()));
+            if let Err(error) = result {
+                let mut state = this.state.lock().expect("auth");
+                let flow = state.flow.as_mut().expect("pending login flow");
+                flow.pending = None;
+                flow.result = Some(Err(error.to_string()));
+            }
         });
         Ok(json!({"authorization_url":authorize.as_str(),"flow_id":id}))
     }
@@ -527,14 +543,20 @@ impl Auth {
     }
 
     pub(crate) async fn logout(&self, id: Option<&str>) -> Result<Value> {
-        self.cancel(None);
-        let _update = self.update.lock().await;
-        let (client, token) = {
+        let id = {
             let mut state = self.state.lock().expect("auth");
             let id = id
                 .or(state.store.active.as_deref())
                 .context("Select a ChatGPT account")?
                 .to_owned();
+            if let Some(pending) = state.login_for(&id).and_then(|flow| flow.pending.as_ref()) {
+                pending.cancel();
+            }
+            id
+        };
+        let _update = self.update.lock().await;
+        let (client, token) = {
+            let mut state = self.state.lock().expect("auth");
             let mut next = state.store.clone();
             let account = next
                 .accounts
@@ -547,6 +569,14 @@ impl Auth {
             }
             self.save(&next)?;
             state.store = next;
+            // A reauth may have started while logout waited for the update lock.
+            if let Some(flow) = state.login_for(&id) {
+                if let Some(pending) = &flow.pending {
+                    pending.cancel();
+                } else if flow.result.as_ref().is_some_and(Result::is_ok) {
+                    flow.result = Some(Err("ChatGPT account signed out".into()));
+                }
+            }
             if let Some(activity) = state.activity.remove(&id) {
                 activity.cancel();
             }

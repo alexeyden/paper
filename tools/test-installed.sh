@@ -1,6 +1,16 @@
 #!/bin/sh
 set -eu
 
+if [ "${PAPER_INSTALLED_FIXTURES:-0}" = 1 ]; then
+    case "${PAPER_TEST_PRIOR_DAEMON:-}" in
+        /*) [ -f "$PAPER_TEST_PRIOR_DAEMON" ] && [ -x "$PAPER_TEST_PRIOR_DAEMON" ] ;;
+        *) false ;;
+    esac || {
+        echo "Set PAPER_TEST_PRIOR_DAEMON to the absolute path of the executable M5 paperd." >&2
+        exit 1
+    }
+fi
+
 source=$(pwd)
 work=$(mktemp -d)
 paper="$work/local prefix/bin/paper"

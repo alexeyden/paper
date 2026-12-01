@@ -100,23 +100,38 @@ pub async fn open(
     resume: bool,
     selection: &Selection,
 ) -> Result<(Client, Opened)> {
-    let client = timeout(Duration::from_secs(5), Client::handshake())
-        .await
-        .context("Timed out connecting to paperd")??;
-    admit(client, name, resume, selection).await
-}
-
-pub async fn admit(
-    mut client: Client,
-    name: Option<&str>,
-    resume: bool,
-    selection: &Selection,
-) -> Result<(Client, Opened)> {
+    let mut client = connect().await?;
     let id = match name {
         Some(name) if resume => client.resume(name, selection).await?.id,
         Some(name) => client.resolve(name).await?.id,
         None => client.create(selection).await?,
     };
+    attach(client, id).await
+}
+
+#[derive(Clone)]
+pub struct Startup {
+    pub selection: Selection,
+    pub created: Option<SessionId>,
+}
+
+impl Startup {
+    pub async fn open(&mut self) -> Result<(Client, Opened)> {
+        let mut client = connect().await?;
+        if self.created.is_none() {
+            self.created = Some(client.create(&self.selection).await?);
+        }
+        attach(client, self.created.clone().expect("created session")).await
+    }
+}
+
+async fn connect() -> Result<Client> {
+    timeout(Duration::from_secs(5), Client::handshake())
+        .await
+        .context("Timed out connecting to paperd")?
+}
+
+async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
     if !client.paged {
         let transcript = Transcript::from_attach(client.legacy_attach(id).await?)?;
         return Ok((

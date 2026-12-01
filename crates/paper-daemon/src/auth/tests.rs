@@ -282,10 +282,27 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
     );
     assert_eq!(access, "fixture-access-2");
     assert_eq!(first.await.unwrap().0, access);
+
+    let reauth = auth
+        .begin(Some(&id), Some("sheet-owner".into()))
+        .await
+        .unwrap();
+    let authorize = Url::parse(reauth["authorization_url"].as_str().unwrap()).unwrap();
+    let fields: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+    assert_eq!(fields["client_id"], CLIENT);
+    assert!(!auth.cancel(None));
     assert_eq!(
         auth.logout(Some(&id)).await.unwrap()["remote_revocation_confirmed"],
         true
     );
+    let status = settled(&auth).await;
+    assert_eq!(status["flow_id"], reauth["flow_id"]);
+    assert_eq!(status["error"], "ChatGPT sign-in cancelled");
+    let callback = Url::parse(&fields["redirect_uri"]).unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", callback.port().unwrap()))
+        .await
+        .is_err());
+    assert!(auth.active().is_none());
     assert!(activity.is_cancelled());
     assert!(!auth.available(&id));
     assert!(auth.access(&id, None).await.is_err());

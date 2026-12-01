@@ -18,7 +18,8 @@ a clean Veter checkout at `bb496b56f9f2b0d3c8c1129d873eaf518b6422e1`.
 cargo fmt --all -- --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
-PAPER_INSTALLED_FIXTURES=1 CARGO_TARGET_DIR=/tmp/paper-release sh tools/test-installed.sh
+PAPER_TEST_PRIOR_DAEMON=/path/to/m5/target/release/paperd \
+    PAPER_INSTALLED_FIXTURES=1 CARGO_TARGET_DIR=/tmp/paper-release sh tools/test-installed.sh
 sh tools/test-veter-replay.sh /path/to/pinned-veter bb496b56f9f2b0d3c8c1129d873eaf518b6422e1
 ```
 
@@ -65,7 +66,9 @@ tool side effects across interruption, and fake-clock scheduling.
 
 Set `PAPER_TEST_PRIOR_DAEMON` to an absolute path to the M5 `paperd` before
 running `tools/test-installed.sh` with `PAPER_INSTALLED_FIXTURES=1` to repeat
-the binary-to-binary check. For backup and restore, use the
+the binary-to-binary check. The installed CI job builds the pinned M5
+daemon in a separate target directory. The installed gate requires that
+executable. For backup and restore, use the
 [upgrade instructions](../README.md#configuration-and-upgrades). Restore
 the paired state and configuration snapshot before rolling back to M5.
 

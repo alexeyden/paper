@@ -405,8 +405,28 @@ async fn interactive_browser_recovers_status_and_pins_first_turn() {
     for key in ["provider", "auth", "account", "model"] {
         assert_eq!(created["params"][key], model[key]);
     }
-    reply_to_cli(&mut peer, &created, json!({"session_id":"ses_fixture"})).await;
+    let error = rpc::RpcError::new(-32000, "Retry fixture creation");
+    peer.get_mut()
+        .write_all(format!("{}\n", rpc::response(created["id"].clone(), Err(error))).as_bytes())
+        .await
+        .unwrap();
+    drop(peer);
+    show(&mut terminal, "Retry fixture creation").await;
+    terminal.send(b"/retry\r").await;
+
+    let mut peer = fixture_client(&listener).await;
+    let retried = expect_cli_request(&mut peer, "session.create").await;
+    assert_eq!(retried["params"], created["params"]);
+    reply_to_cli(&mut peer, &retried, json!({"session_id":"ses_fixture"})).await;
+    let attach = expect_cli_request(&mut peer, "session.attach").await;
+    assert_eq!(attach["params"]["session_id"], "ses_fixture");
+    drop(peer);
+    show(&mut terminal, "Session created. Enter /retry to attach.").await;
+    terminal.send(b"/retry\r").await;
+
+    let mut peer = fixture_client(&listener).await;
     let attached = expect_cli_request(&mut peer, "session.attach").await;
+    assert_eq!(attached["params"], attach["params"]);
     reply_to_cli(
         &mut peer,
         &attached,

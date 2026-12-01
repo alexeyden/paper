@@ -27,7 +27,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: alexeyden/paper
+          ref: c50170fbd44014f092e0913d286ec84672d499b3
+          path: m5-reference
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Build the pinned M5 daemon
+        working-directory: m5-reference
+        run: cargo build --locked --release --target-dir "$RUNNER_TEMP/paper-m5-build" -p paper-daemon
       - name: Install from an isolated checkout
         shell: bash
         env:
@@ -42,6 +51,8 @@ jobs:
           cd "$RUNNER_TEMP/paper-source"
           test "$(git rev-parse HEAD)" = "$expected"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/paper-build target"
+          export PAPER_TEST_PRIOR_DAEMON="$RUNNER_TEMP/paper-m5-build/release/paperd"
+          test -x "$PAPER_TEST_PRIOR_DAEMON"
           log="$RUNNER_TEMP/paper-installed-tests.log"
           if ! sh tools/test-installed.sh 2>&1 | tee "$log"; then
               awk '/^test .* \.\.\. FAILED$|^thread .* panicked at / { print "::error::" $0 }' "$log"

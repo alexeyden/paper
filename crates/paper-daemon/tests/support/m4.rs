@@ -783,6 +783,10 @@ async fn corrupt_inbox_does_not_block_reciprocal_sends_or_healthy_schedule() {
 async fn queued_child_completion_survives_two_restarts_behind_a_question() {
     let env = Env::new();
     let prior = std::env::var_os("PAPER_TEST_PRIOR_DAEMON").map(PathBuf::from);
+    assert!(
+        installed_bin_dir().is_none() || prior.is_some(),
+        "Installed upgrade fixture requires PAPER_TEST_PRIOR_DAEMON"
+    );
     let legacy = journal_path(&env, &json!("ses_a"));
     let legacy_journal = include_bytes!("../../../paper-session/tests/fixtures/m0.jsonl");
     fs::create_dir_all(legacy.parent().unwrap()).unwrap();

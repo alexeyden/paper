@@ -4,7 +4,7 @@ use crate::{
     composer::Composer,
     images::{Images, VIEW_LIMIT},
     input::{Input, Key},
-    live::{self, Command, Live, Message},
+    live::{self, Command, Live, Message, Startup},
     login::{self, Login},
     terminal::Terminal,
     Selection,
@@ -59,8 +59,17 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
         _ = quit.recv() => return Ok(131),
     };
     let config = UiConfig::load(&Paths::resolve()?.config)?;
+    let mut startup = Startup {
+        selection,
+        created: None,
+    };
     let opened = tokio::select! {
-        result = live::open(name.as_deref(), false, &selection) => result,
+        result = async {
+            match name.as_deref() {
+                Some(name) => live::open(Some(name), false, &startup.selection).await,
+                None => startup.open().await,
+            }
+        } => result,
         _ = terminate.recv() => return Ok(143),
         _ = hangup.recv() => return Ok(129),
         _ = interrupt.recv() => return Ok(130),
@@ -71,16 +80,16 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
             let (app, live) = attach(config, caps, client, opened);
             (app, Some(live))
         }
-        Err(error) if name.is_none() && setup_error(&error) => {
+        Err(error) if name.is_none() && (startup.created.is_some() || setup_error(&error)) => {
             let mut app = App::new(Transcript::new(SessionId::fresh()), config, caps);
-            app.setup = Some(selection);
+            app.notice = Some(setup_notice(&startup, &error));
+            app.setup = Some(startup);
             app.connected = false;
-            app.notice = Some(setup_notice(&error));
             (app, None)
         }
         Err(error) => return Err(error),
     };
-    let mut admission: Option<JoinHandle<Result<(Client, live::Opened)>>> = None;
+    let mut admission: Option<Admission> = None;
     let mut keys = Input::default();
     let mut escape = None;
     let mut frame_due = Some(Instant::now());
@@ -175,7 +184,7 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
                 }
             } => {
                 let login = app.login.as_mut().expect("login update");
-                if let Some(notice) = login.apply(result, app.setup.as_ref()) {
+                if let Some(notice) = login.apply(result, app.setup.as_ref().map(|setup| &setup.selection)) {
                     app.login = None;
                     app.notice = Some(notice);
                 }
@@ -189,7 +198,8 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
             } => {
                 admission = None;
                 app.connecting = false;
-                match result? {
+                let (startup, result) = result?;
+                match result {
                     Ok((client, opened)) => {
                         live = Some(Live::new(client, opened.transcript.session.clone(),
                             opened.transcript.sequence, opened.cursor_token));
@@ -200,7 +210,10 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
                         app.composer.clear();
                         app.notice = Some("Session ready. Enter a prompt to begin.".into());
                     }
-                    Err(error) => app.notice = Some(setup_notice(&error)),
+                    Err(error) => {
+                        app.notice = Some(setup_notice(&startup, &error));
+                        app.setup = Some(startup);
+                    }
                 }
                 app.dirty = true;
             }
@@ -239,8 +252,12 @@ fn setup_error(error: &anyhow::Error) -> bool {
         })
 }
 
-fn setup_notice(error: &anyhow::Error) -> String {
-    if error.is::<ConnectionError>() {
+type Admission = JoinHandle<(Startup, Result<(Client, live::Opened)>)>;
+
+fn setup_notice(startup: &Startup, error: &anyhow::Error) -> String {
+    if startup.created.is_some() {
+        format!("Session created. Enter /retry to attach. {error}")
+    } else if error.is::<ConnectionError>() {
         format!("{error}. Run paper daemon start, then enter /retry or /login.")
     } else {
         error.to_string()
@@ -394,7 +411,7 @@ struct App {
     info: Option<(String, Vec<String>, usize)>,
     manual: Option<Manual>,
     login: Option<Login>,
-    setup: Option<Selection>,
+    setup: Option<Startup>,
     viewport: Viewport,
     caps: Caps,
     theme: Theme,
@@ -1058,6 +1075,14 @@ impl App {
     fn local_command(&mut self, command: &str) -> bool {
         match command {
             "/help" => self.manual = Some(Manual::new()),
+            "/login"
+                if self
+                    .setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.created.is_some()) =>
+            {
+                self.notice = Some("Enter /retry to attach to the session already created.".into());
+            }
             "/login" => self.login = Some(Login::new()),
             _ => return false,
         }
@@ -1065,12 +1090,21 @@ impl App {
         true
     }
 
+    fn start_admission(&mut self, admission: &mut Option<Admission>) {
+        let mut startup = self.setup.clone().expect("initial selection");
+        *admission = Some(tokio::spawn(async move {
+            let result = startup.open().await;
+            (startup, result)
+        }));
+        self.connecting = true;
+    }
+
     fn keys(
         &mut self,
         keys: impl IntoIterator<Item = Key>,
         live: Option<&Live>,
         terminal: &mut Terminal,
-        admission: &mut Option<JoinHandle<Result<(Client, live::Opened)>>>,
+        admission: &mut Option<Admission>,
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
@@ -1081,11 +1115,16 @@ impl App {
                 continue;
             }
             if let Some(login) = &mut self.login {
-                match login.key(key, terminal, self.setup.as_ref())? {
+                match login.key(
+                    key,
+                    terminal,
+                    self.setup.as_ref().map(|setup| &setup.selection),
+                )? {
                     login::Action::None => {}
                     login::Action::Close => self.login = None,
                     login::Action::Create(model) => {
-                        let mut selection = self.setup.clone().expect("initial selection");
+                        let selection =
+                            &mut self.setup.as_mut().expect("initial selection").selection;
                         selection.provider = Some(model.route.provider.name().into());
                         selection.model = Some(model.model);
                         selection.auth = Some(match model.route.auth {
@@ -1095,10 +1134,7 @@ impl App {
                             }
                         });
                         selection.account = model.route.account;
-                        *admission = Some(tokio::spawn(async move {
-                            live::open(None, false, &selection).await
-                        }));
-                        self.connecting = true;
+                        self.start_admission(admission);
                         self.login = None;
                     }
                 }
@@ -1117,11 +1153,7 @@ impl App {
                             continue;
                         }
                         if draft == "/retry" {
-                            let selection = self.setup.clone().expect("initial selection");
-                            *admission = Some(tokio::spawn(async move {
-                                live::open(None, false, &selection).await
-                            }));
-                            self.connecting = true;
+                            self.start_admission(admission);
                             self.composer.clear();
                         }
                     }
@@ -1525,7 +1557,7 @@ impl App {
             let (title, lines, footer) = login.dialog(page.width, rows);
             return paint_dialog(page, rows, self.theme, title, lines.iter(), footer);
         }
-        if self.setup.is_some() {
+        if let Some(startup) = &self.setup {
             let mut lines = layout::hard_wrap(
                 if self.connecting {
                     "Opening your session…"
@@ -1548,7 +1580,11 @@ impl App {
                 self.theme,
                 "Welcome to Paper",
                 lines.iter(),
-                "/login Sign in · /help Manual · /quit",
+                if startup.created.is_some() {
+                    "/retry Attach · /help Manual · /quit"
+                } else {
+                    "/login Sign in · /help Manual · /quit"
+                },
             );
         }
         if let Some((models, index)) = &self.models {

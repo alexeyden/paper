@@ -738,7 +738,7 @@ async fn interactive_new_opens_a_focused_empty_session() {
             pty.screen.text("chrome", "Write a prompt")
         })
         .await;
-    terminal.send(b"/new\r").await;
+    terminal.send(b"/new release review\r").await;
     let sessions = env.paper_state().join("sessions");
     timeout(DEADLINE, async {
         while fs::read_dir(&sessions).unwrap().count() < 2 {
@@ -755,9 +755,34 @@ async fn interactive_new_opens_a_focused_empty_session() {
                 && pty.screen.text("chrome", "Write a prompt")
         })
         .await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let named = rpc
+        .call("session.resolve", json!({"session_id":"release review"}))
+        .await;
+    let id = named["result"]["id"].as_str().unwrap().to_owned();
+    terminal.send(b"/rename release notes\r").await;
+    terminal
+        .until("renamed session", |pty| {
+            pty.screen
+                .text("chrome", "Renamed session to release notes")
+        })
+        .await;
+    let list = rpc.call("session.list", json!({})).await;
+    assert!(list["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|meta| meta["id"] == id && meta["name"] == "release notes"));
     terminal.send(b"/quit\r").await;
     verify_pty_exit(terminal).await;
     assert_eq!(fs::read_dir(&sessions).unwrap().count(), 2);
+    stop(daemon).await;
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let resumed = rpc
+        .call("session.resume", json!({"session_id":"release notes"}))
+        .await;
+    assert_eq!(resumed["result"]["id"], id);
     stop(daemon).await;
 }
 

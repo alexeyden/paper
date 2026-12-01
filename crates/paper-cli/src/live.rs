@@ -23,7 +23,7 @@ pub enum Command {
     Cancel(TurnId),
     Operation { method: &'static str, args: Value },
     Preference { block: String, collapsed: bool },
-    New,
+    New(Selection),
     List,
     Agents(String),
     Resume(String),
@@ -297,9 +297,14 @@ async fn run(
                     }).await.unwrap_or_else(|error| Err(error.into()));
                     Message::List(list)
                 }
-                Some(operation @ (Command::New | Command::Resume(_))) => {
-                    let name = match &operation { Command::Resume(name) => Some(name.as_str()), _ => None };
-                    let opened = match open(name, true, &Selection::default()).await {
+                Some(operation @ (Command::New(_) | Command::Resume(_))) => {
+                    let created = matches!(operation, Command::New(_));
+                    let result = match operation {
+                        Command::New(selection) => open(None, false, &selection).await,
+                        Command::Resume(name) => open(Some(&name), true, &Selection::default()).await,
+                        _ => unreachable!(),
+                    };
+                    let opened = match result {
                         Ok((next, opened)) => {
                             client = next;
                             session = opened.transcript.session.clone();
@@ -310,7 +315,7 @@ async fn run(
                         }
                         Err(error) => Err(error),
                     };
-                    Message::Open { result: opened, created: name.is_none() }
+                    Message::Open { result: opened, created }
                 }
                 None => return Ok(()),
             },

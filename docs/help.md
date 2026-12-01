@@ -40,14 +40,17 @@ field. Use `/auth login ACCOUNT` to renew a particular ChatGPT account,
 started with `/auth login`. Esc cancels browser sign-in started in this
 sheet with `/login`.
 
-Open `/model` to choose a model, provider, account and billing mode. An
+Open `/model` to choose a model, provider, account and billing mode. On the
+welcome screen, `/model` lists available models for a saved ChatGPT account. An
 API key uses the provider's API billing. Continue with ChatGPT uses the
 selected ChatGPT plan account. Signing in during an existing session
 leaves its selection in place until you change it with `/model`.
 
 ## Sessions and agents
 
-Use `/new` to start another session, `/resume` to browse, or
+Use `/new` to start another session with the current model and account.
+Use `/new NAME` to name it or `/rename NAME` to rename the current session.
+Use `/resume` to browse, or
 `/resume SESSION` to reopen one. Use `/agents` to find a peer, or enter
 `@agent:SESSION Review the changes` to send a message. Paper can delegate
 work to child sessions with restricted tool access when you ask it to.

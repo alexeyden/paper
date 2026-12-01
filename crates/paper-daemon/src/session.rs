@@ -1130,6 +1130,7 @@ impl Session {
                 | Event::TurnCompleted(_)
                 | Event::TurnFailed(_)
                 | Event::SessionSelection(_)
+                | Event::SessionMetadata { .. }
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {
                     status: Status::Busy
@@ -1151,6 +1152,7 @@ impl Session {
                 | Event::QuestionContinued {}
                 | Event::TurnFailed(_)
                 | Event::SessionSelection(_)
+                | Event::SessionMetadata { .. }
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {
                     status: Status::Busy

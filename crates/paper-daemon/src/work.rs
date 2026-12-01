@@ -145,6 +145,23 @@ impl Session {
                 }
                 Ok(json!({"selection": selection}))
             }
+            "session.rename" => {
+                let name = args["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && name.len() <= 256)
+                    .ok_or_else(|| invalid("Session name must contain 1 to 256 bytes"))?;
+                if name != self.stored.meta.name {
+                    self.append(
+                        None,
+                        Event::SessionMetadata {
+                            name: name.into(),
+                            provider: self.stored.meta.provider.clone(),
+                        },
+                    )?;
+                }
+                Ok(json!({"name":self.stored.meta.name}))
+            }
             "session.info" => {
                 let goal = self.stored.goal();
                 Ok(json!({

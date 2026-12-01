@@ -838,6 +838,8 @@ impl App {
                     .collect()
             };
             self.info = Some(("Authentication".into(), lines, 0));
+        } else if method == "session.rename" {
+            self.notice = Some(format!("Renamed session to {}", str_field(&value, "name")));
         } else if method == "session.model" {
             self.notice = Some(format!(
                 "Selected {}",
@@ -1030,31 +1032,57 @@ impl App {
                 None => {}
             }
         }
-        match draft.as_str() {
-            "/quit" => return true,
+        let (command, argument) = draft
+            .split_once(char::is_whitespace)
+            .map_or((draft.as_str(), ""), |(command, argument)| {
+                (command, argument.trim())
+            });
+        match command {
+            "/quit" if argument.is_empty() => return true,
             "/new" if self.connected && !self.connecting && self.turn.ack_deadline().is_none() => {
-                self.connecting = self.dispatch(live, Command::New);
+                let mut selection = Selection {
+                    name: (!argument.is_empty()).then(|| argument.to_owned()),
+                    cwd: (!self.transcript.cwd.is_empty())
+                        .then(|| self.transcript.cwd.clone().into()),
+                    ..Selection::default()
+                };
+                if !self.transcript.model.is_empty() {
+                    selection.select_model(paper_core::route::Selection {
+                        model: self.transcript.model.clone(),
+                        route: self.transcript.route.clone(),
+                    });
+                }
+                self.connecting = self.dispatch(live, Command::New(selection));
             }
             "/resume"
                 if self.connected && !self.connecting && self.turn.ack_deadline().is_none() =>
             {
-                self.connecting = self.dispatch(live, Command::List);
+                let command = if argument.is_empty() {
+                    Command::List
+                } else {
+                    Command::Resume(argument.into())
+                };
+                self.connecting = self.dispatch(live, command);
             }
-            draft
-                if draft.starts_with("/resume ")
-                    && self.connected
-                    && !self.connecting
-                    && self.turn.ack_deadline().is_none() =>
-            {
-                let name = draft["/resume ".len()..].trim().to_owned();
-                self.connecting = self.dispatch(live, Command::Resume(name));
+            "/rename" if self.connected && !self.connecting => {
+                if argument.is_empty() {
+                    self.notice = Some("Enter /rename followed by a session name.".into());
+                } else if self.dispatch(
+                    live,
+                    Command::Operation {
+                        method: "session.rename",
+                        args: json!({"name": argument}),
+                    },
+                ) {
+                    self.composer.accepted(self.composer.draft.clone());
+                }
             }
-            "/new" | "/resume" => {}
+            "/new" | "/resume" | "/rename" => {}
             _ if !self.connected || self.busy() || self.connecting => {}
-            draft if self.transcript.archived && !draft.is_empty() => {
+            _ if self.transcript.archived && !draft.is_empty() => {
                 self.notice = Some("Use /resume to reopen this archived session".into());
             }
-            draft if !draft.is_empty() => {
+            _ if !draft.is_empty() => {
                 let text = self.composer.draft.clone();
                 let submission = self
                     .retry
@@ -1095,6 +1123,15 @@ impl App {
                 self.notice = Some("Enter /retry to attach to the session already created.".into());
             }
             "/login" => self.login = Some(Login::new()),
+            "/model" if self.setup.is_some() => {
+                let startup = self.setup.as_ref().expect("welcome screen");
+                if startup.created.is_some() {
+                    self.notice =
+                        Some("Enter /retry to attach to the session already created.".into());
+                } else {
+                    self.login = Some(Login::model_picker(startup.selection.account.clone()));
+                }
+            }
             _ => return false,
         }
         self.composer.clear();
@@ -1136,15 +1173,7 @@ impl App {
                     login::Action::Create(model) => {
                         let selection =
                             &mut self.setup.as_mut().expect("initial selection").selection;
-                        selection.provider = Some(model.route.provider.name().into());
-                        selection.model = Some(model.model);
-                        selection.auth = Some(match model.route.auth {
-                            paper_core::route::AuthMode::ApiKey => crate::AuthMode::ApiKey,
-                            paper_core::route::AuthMode::ChatgptPlan => {
-                                crate::AuthMode::ChatgptPlan
-                            }
-                        });
-                        selection.account = model.route.account;
+                        selection.select_model(model);
                         self.start_admission(admission);
                         self.login = None;
                     }
@@ -1633,7 +1662,7 @@ impl App {
                 if startup.created.is_some() {
                     "/retry Attach · /help Manual · /quit"
                 } else {
-                    "/login Sign in · /help Manual · /quit"
+                    "/login Sign in · /model Pick model · /help Manual · /quit"
                 },
             );
             if !self.connecting && editor_height > 0 {

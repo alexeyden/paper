@@ -53,6 +53,18 @@ struct Selection {
     name: Option<String>,
 }
 
+impl Selection {
+    fn select_model(&mut self, model: paper_core::route::Selection) {
+        self.provider = Some(model.route.provider.name().into());
+        self.model = Some(model.model);
+        self.auth = Some(match model.route.auth {
+            paper_core::route::AuthMode::ApiKey => AuthMode::ApiKey,
+            paper_core::route::AuthMode::ChatgptPlan => AuthMode::ChatgptPlan,
+        });
+        self.account = model.route.account;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AuthMode {

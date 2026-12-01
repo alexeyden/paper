@@ -1060,7 +1060,7 @@ impl Connection {
             "agent.list" | "agent.send" | "agent.claim" | "agent.release" | "agent.spawn"
             | "agent.wait" | "schedule.list" | "schedule.create" | "schedule.delete"
             | "schedule.wake" | "session.info" | "session.model" | "session.goal"
-            | "shell.monitor" => {
+            | "session.rename" | "shell.monitor" => {
                 let mut args = request.params;
                 let id = args
                     .as_object_mut()

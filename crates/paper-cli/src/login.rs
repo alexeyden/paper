@@ -28,6 +28,7 @@ const POLL: Duration = Duration::from_millis(500);
 pub struct Login {
     page: Page,
     job: Option<JoinHandle<Result<Update>>>,
+    model_picker: bool,
 }
 
 enum Page {
@@ -85,7 +86,34 @@ impl Login {
         Self {
             page: Page::Picker(0),
             job: None,
+            model_picker: false,
         }
+    }
+
+    pub fn model_picker(requested: Option<String>) -> Self {
+        let mut login = Self {
+            page: Page::Busy("Finding models for the saved ChatGPT account…"),
+            model_picker: true,
+            job: None,
+        };
+        login.run(async move {
+            let status = rpc("auth.status", json!({})).await?;
+            let chatgpt = &status["chatgpt"];
+            let account = requested
+                .as_deref()
+                .or_else(|| chatgpt["active_account"].as_str());
+            let account = account
+                .filter(|id| {
+                    chatgpt["accounts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|entry| entry["id"] == *id && entry["signed_in"] == true)
+                })
+                .context("No saved ChatGPT sign-in for this account. Use /login to sign in.")?;
+            catalog(plan(account.into())).await
+        });
+        login
     }
 
     fn run(&mut self, work: impl Future<Output = Result<Update>> + Send + 'static) {
@@ -181,18 +209,7 @@ impl Login {
             Ok(Update::Account(account)) => self.page = Page::Account(account),
             Ok(Update::SignedIn(route)) if creation.is_some() => {
                 self.page = Page::Busy("Finding models for this sign-in…");
-                self.run(async move {
-                    let response = rpc("model.list", json!({"route":route})).await?;
-                    let models: Vec<Model> = serde_json::from_value(response["models"].clone())?;
-                    ensure!(
-                        !models.is_empty(),
-                        "{}",
-                        response["errors"][0]
-                            .as_str()
-                            .unwrap_or("This sign-in has no available models.")
-                    );
-                    Ok(Update::Models(models))
-                });
+                self.run(catalog(route));
             }
             Ok(Update::SignedIn(_)) => {
                 return Some("Signed in. Use /model to select a model and billing mode.".into());
@@ -391,6 +408,11 @@ impl Login {
             (Page::Models(models, index, _), Key::Enter) => {
                 return Ok(Action::Create(models[*index].clone()));
             }
+            (Page::Models(..) | Page::Error(_) | Page::Busy(_), Key::Escape | Key::Ctrl('c'))
+                if self.model_picker =>
+            {
+                return Ok(Action::Close)
+            }
             (
                 Page::Key(..) | Page::Error(_) | Page::Models(..) | Page::Account(_),
                 Key::Escape | Key::Ctrl('c'),
@@ -508,6 +530,19 @@ impl Login {
             Page::Error(error) => ("Sign-in needs attention", wrap(error), "Esc Back"),
         }
     }
+}
+
+async fn catalog(route: Route) -> Result<Update> {
+    let response = rpc("model.list", json!({"route":route})).await?;
+    let models: Vec<Model> = serde_json::from_value(response["models"].clone())?;
+    ensure!(
+        !models.is_empty(),
+        "{}",
+        response["errors"][0]
+            .as_str()
+            .unwrap_or("This sign-in has no available models.")
+    );
+    Ok(Update::Models(models))
 }
 
 fn matches_request(model: &Model, request: &Selection) -> bool {

@@ -464,6 +464,88 @@ async fn fixture_client(listener: &UnixListener) -> BufReader<UnixStream> {
 }
 
 #[tokio::test]
+async fn welcome_model_picker_and_new_use_the_saved_plan_route() {
+    let env = Env::new();
+    fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(env.socket()).unwrap();
+    let mut terminal = signed_in(&env);
+    terminal.probe(b"").await;
+    let mut peer = fixture_client(&listener).await;
+    let create = expect_cli_request(&mut peer, "session.create").await;
+    let error = rpc::RpcError::new(-32602, "Sign in first")
+        .with_data(json!({"kind":"credential_required"}));
+    let response = rpc::response(create["id"].clone(), Err(error));
+    peer.get_mut()
+        .write_all(format!("{response}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(peer);
+    show(&mut terminal, "Welcome to Paper").await;
+
+    terminal.send(b"/model\r").await;
+    let mut peer = fixture_client(&listener).await;
+    let status = expect_cli_request(&mut peer, "auth.status").await;
+    reply_to_cli(&mut peer, &status, json!({"chatgpt":{"accounts":[]}})).await;
+    drop(peer);
+    show(&mut terminal, "No saved ChatGPT sign-in").await;
+    terminal.send(b"\x1b").await;
+    show(&mut terminal, "Welcome to Paper").await;
+
+    terminal.send(b"/model\r").await;
+    let mut peer = fixture_client(&listener).await;
+    let status = expect_cli_request(&mut peer, "auth.status").await;
+    reply_to_cli(&mut peer, &status, json!({"chatgpt":{
+        "active_account":"fixture-account", "accounts":[{"id":"fixture-account","signed_in":true}]
+    }})).await;
+    drop(peer);
+    let mut peer = fixture_client(&listener).await;
+    let catalog = expect_cli_request(&mut peer, "model.list").await;
+    let route = json!({"provider":"openai","auth":"chatgpt_plan","account":"fixture-account"});
+    assert_eq!(catalog["params"]["route"], route);
+    let mut model = route.clone();
+    model["model"] = json!("openai/fixture-gpt");
+    reply_to_cli(&mut peer, &catalog, json!({"models":[model]})).await;
+    show(&mut terminal, "Choose the first session model").await;
+    terminal.send(b"\r").await;
+    let mut peer = fixture_client(&listener).await;
+    let create = expect_cli_request(&mut peer, "session.create").await;
+    for key in ["provider", "auth", "account", "model"] {
+        assert_eq!(create["params"][key], model[key]);
+    }
+    reply_to_cli(&mut peer, &create, json!({"session_id":"ses_fixture"})).await;
+    let attach = expect_cli_request(&mut peer, "session.attach").await;
+    reply_to_cli(&mut peer, &attach, json!({"session_id":"ses_fixture","watermark":1,"status":"idle","events":[{
+        "v":1,"seq":1,"at":"2026-11-28T12:00:00Z","session_id":"ses_fixture","type":"session.created",
+        "data":{"cwd":env.cwd,"model":model["model"],"route":route}
+    }]})).await;
+    show(&mut terminal, "Session ready").await;
+    terminal.send(b"/model openai/changed-gpt\r").await;
+    let update = expect_cli_request(&mut peer, "session.model").await;
+    assert_eq!(update["params"]["model"], "openai/changed-gpt");
+    model["model"] = json!("openai/changed-gpt");
+    model["account"] = json!("changed-account");
+    let event = rpc::notification(
+        "session.event",
+        json!({"v":1,"seq":2,"at":"2026-11-28T12:00:00Z",
+        "session_id":"ses_fixture","type":"session.selection","data":model}),
+    );
+    peer.get_mut()
+        .write_all(format!("{event}\n").as_bytes())
+        .await
+        .unwrap();
+    reply_to_cli(&mut peer, &update, json!({"selection":model})).await;
+    show(&mut terminal, "Selected openai/changed-gpt").await;
+    terminal.send(b"/new\r").await;
+    let mut new_peer = fixture_client(&listener).await;
+    let create = expect_cli_request(&mut new_peer, "session.create").await;
+    assert!(create["params"]["name"].is_null());
+    for key in ["provider", "auth", "account", "model"] {
+        assert_eq!(create["params"][key], model[key]);
+    }
+    quit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_browser_paste_reports_unsupported_daemon() {
     let env = Env::new();
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();

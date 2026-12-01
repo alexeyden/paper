@@ -112,7 +112,12 @@ fn fixed_metrics_markdown_and_disclosure() {
     );
     let closed = Layout::build(&tool, false, geometry, Theme::LIGHT, &|_| None);
     let open = Layout::build(&tool, true, geometry, Theme::LIGHT, &|_| None);
-    assert_eq!(shape(&closed), [("▸ fs.read · …".into(), 1.0, false)]);
+    let closed_runs = shape(&closed);
+    assert_eq!(closed_runs[0], ("▸".into(), 2.0, false));
+    assert!(closed_runs[1].0.starts_with("fs.read · "));
+    assert_eq!(closed_runs[1].1, 1.0);
+    assert_eq!(shape(&open)[0], ("▾".into(), 2.0, false));
+    assert_eq!(closed.hits[0].bounds, [0.0, 0.0, 15.0, 2.0]);
     assert!(shape(&open).iter().any(|(text, _, _)| text == "Arguments"));
     assert!(open.height > closed.height);
     let failed = block(
@@ -125,9 +130,9 @@ fn fixed_metrics_markdown_and_disclosure() {
         },
     );
     let failed = Layout::build(&failed, true, geometry, Theme::DARK, &|_| None);
-    assert!(
-        matches!(&failed.items[1], Item::Draw(Draw::Text { color, .. }) if *color == Theme::DARK.error)
-    );
+    assert!(failed.items.iter().any(|item| matches!(item,
+        Item::Draw(Draw::Text { color, text, .. }) if *color == Theme::DARK.error && text.starts_with("fs.read")
+    )));
 }
 
 #[test]

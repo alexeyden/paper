@@ -1614,7 +1614,7 @@ impl App {
         self.sync_answer();
         let width = if self.narrow { self.narrow_width } else { cols };
         let mut page = Page::new(cols, 0.0, width, self.caps.cell);
-        let editor_width = page.width.saturating_sub(2).max(1);
+        let (_, editor_width) = prompt_column(page);
         let (editor, caret) = self.composer.rows(editor_width);
         let editor_height = editor
             .len()
@@ -1959,8 +1959,8 @@ impl App {
             };
             return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
         }
-        let top = page.height;
         let mut commands = paint_panel(page, rows, self.theme);
+        let (edit_x, edit_width) = prompt_column(page);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
                 "Prompt acceptance unknown · Reconnecting…"
@@ -2014,8 +2014,8 @@ impl App {
         };
         if rows >= 2 {
             commands.push(paint::text(
-                [page.x, top + 0.12],
-                layout::elide(&status, page.width),
+                [edit_x, f32::from(rows - 1)],
+                layout::elide(&status, edit_width),
                 if !self.connected {
                     self.theme.error
                 } else if details.is_some() {
@@ -2029,12 +2029,11 @@ impl App {
         let first = caret[1]
             .saturating_sub(editor_height - 1)
             .min(editor.len().saturating_sub(editor_height));
-        let edit_x = page.x + f32::from(page.width >= 3);
-        let edit_y = (top + 1.0).min(f32::from(rows) - 1.0);
+        let edit_y = page.height;
         if self.composer.draft.is_empty() {
             commands.push(paint::text(
                 [edit_x, edit_y],
-                layout::elide("Write a prompt", page.width.saturating_sub(2).max(1)),
+                layout::elide("Write a prompt", edit_width),
                 self.theme.muted,
                 false,
             ));
@@ -2172,6 +2171,11 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
 }
 
 const DIALOG_BODY_Y: f32 = 1.5;
+
+fn prompt_column(page: Page) -> (f32, usize) {
+    let inset = usize::from(page.width >= 3);
+    (page.x + inset as f32, page.width - 2 * inset)
+}
 
 fn paint_panel(page: Page, rows: u16, theme: Theme) -> Vec<Draw> {
     let top = page.height;

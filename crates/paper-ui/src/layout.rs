@@ -8,6 +8,11 @@ use crate::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub(crate) const DISCLOSURE_ICON_SCALE: f32 = 2.0;
+const DISCLOSURE_HEIGHT: f32 = DISCLOSURE_ICON_SCALE;
+const BLOCK_GAP: f32 = 0.75;
+pub(crate) const COLLAPSED_HEIGHT: f64 = (DISCLOSURE_HEIGHT + BLOCK_GAP) as f64;
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Geometry {
     pub width: usize,
@@ -127,7 +132,7 @@ impl Layout {
             Content::Plain { label, text, tone } => {
                 if open {
                     if let Some(label) = label {
-                        view.label(label, w, *tone, false);
+                        view.label(label, w);
                     }
                     view.lines(text, 0.0, w, view.color(*tone));
                 } else {
@@ -148,13 +153,13 @@ impl Layout {
                 view.disclosure(&summary, w, tone, open);
                 if open {
                     for (index, call) in group.calls.iter().enumerate() {
-                        view.label(&call.heading(index), w, call.status.tone(), false);
+                        view.label(&call.heading(index), w);
                         view.lines(&call.details(), 0.0, w, view.color(call.status.tone()));
                     }
                 }
             }
         }
-        view.laid.height = view.y.max(1.0) + 0.75;
+        view.laid.height = view.y.max(1.0) + BLOCK_GAP;
         for (index, item) in view.laid.items.iter().enumerate() {
             let (start, end) = item.vertical();
             if end - start > 3.0 {
@@ -246,40 +251,68 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }));
     }
 
-    fn label(&mut self, title: &str, width: f32, tone: Tone, shaded: bool) {
-        if shaded {
-            self.rect([0.0, self.y, width, 1.2], self.theme.code_paper);
-        }
-        let shown = elide(title, (width as usize).saturating_sub(2).max(1));
+    fn label(&mut self, title: &str, width: f32) {
+        self.label_text(
+            title,
+            [0.0, self.y],
+            (width as usize).saturating_sub(2).max(1),
+            self.theme.accent,
+        );
+        self.y += 1.25;
+    }
+
+    fn label_text(&mut self, title: &str, at: [f32; 2], width: usize, color: Color) {
+        let shown = elide(title, width);
         if let Some(search) = &mut self.laid.search {
             search.separate('\n');
-            search.push(&clean(title), &shown, [0.0, self.y], 1.0, false);
+            search.push(&clean(title), &shown, at, 1.0, false);
         }
         self.text(
             shown,
-            [0.0, self.y],
+            at,
             1.0,
             Style {
                 font: 1,
                 ..Style::default()
             },
-            if shaded {
-                self.color(tone)
-            } else {
-                self.theme.accent
-            },
+            color,
             false,
         );
-        self.y += 1.25;
     }
 
     fn disclosure(&mut self, title: &str, width: f32, tone: Tone, open: bool) {
-        let marker = if open { '▾' } else { '▸' };
-        self.label(&format!("{marker} {title}"), width, tone, true);
+        let scale = DISCLOSURE_ICON_SCALE.min(width);
+        let color = self.color(tone);
+        self.rect(
+            [0.0, self.y, width, DISCLOSURE_HEIGHT],
+            self.theme.code_paper,
+        );
+        self.text(
+            if open { "▾" } else { "▸" }.into(),
+            [0.0, self.y + (DISCLOSURE_HEIGHT - scale) / 2.0],
+            scale,
+            Style::default(),
+            color,
+            false,
+        );
+        let title_x = if width >= 4.0 { scale + 0.5 } else { scale };
+        let title_width = (width - title_x) as usize;
+        if title_width > 0 {
+            self.label_text(
+                title,
+                [title_x, self.y + (DISCLOSURE_HEIGHT - 1.0) / 2.0],
+                title_width,
+                color,
+            );
+        } else if let Some(search) = &mut self.laid.search {
+            search.separate('\n');
+            search.push(&clean(title), "", [0.0, self.y], 1.0, false);
+        }
         self.laid.hits.push(Hit {
-            bounds: [0.0, 0.0, (width - 2.0).max(1.0), 1.25],
+            bounds: [0.0, self.y, width, DISCLOSURE_HEIGHT],
             action: Action::Toggle,
         });
+        self.y += DISCLOSURE_HEIGHT;
     }
 
     fn collapsed(&mut self, title: &str, text: &str, width: f32, tone: Tone) {

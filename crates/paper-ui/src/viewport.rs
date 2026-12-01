@@ -1,5 +1,5 @@
 use crate::{
-    layout::{Geometry, Layout, Mode},
+    layout::{Geometry, Layout, Mode, COLLAPSED_HEIGHT},
     sheet::{Block, BlockId, Content},
     theme::Theme,
     wire::Rect,
@@ -201,7 +201,8 @@ impl Viewport {
         while self.heights.values.len() <= index {
             self.heights.append();
         }
-        self.heights.set(index, if open { ESTIMATE } else { 2.0 });
+        self.heights
+            .set(index, if open { ESTIMATE } else { COLLAPSED_HEIGHT });
         self.invalidate(index);
         self.restore(blocks);
     }
@@ -220,7 +221,7 @@ impl Viewport {
             if found.as_ref().is_none_or(|(next, _)| *next != index)
                 && blocks.get(index).is_some_and(|block| !self.open(block))
             {
-                self.heights.set(index, 2.0);
+                self.heights.set(index, COLLAPSED_HEIGHT);
                 self.invalidate(index);
             }
         }
@@ -256,7 +257,7 @@ impl Viewport {
         for index in changed.into_iter().collect::<HashSet<_>>() {
             self.invalidate(index);
             if !self.open(&blocks[index]) {
-                self.heights.set(index, 2.0);
+                self.heights.set(index, COLLAPSED_HEIGHT);
             }
         }
         if blocks.is_empty() {

@@ -1,5 +1,5 @@
 use crate::{
-    layout::{self, Action, Item},
+    layout::{self, Action, Item, DISCLOSURE_ICON_SCALE},
     theme::Theme,
     viewport::Viewport,
     wire::{Draw, Rect},
@@ -119,16 +119,21 @@ pub fn sheet(
         }
         if matches!(controls, Controls::Interactive(_))
             && layout.gutter_toggle
-            && page.x >= 2.0
+            && page.x >= DISCLOSURE_ICON_SCALE
             && (0.0..page.height).contains(&y)
             && result.commands.len() < limit
         {
-            let x = page.x - 2.0;
-            result
-                .commands
-                .push(text([x, y], "▾".into(), theme.muted, false));
+            let x = (page.x - DISCLOSURE_ICON_SCALE - 0.5).max(0.0);
+            result.commands.push(Draw::Text {
+                at: [x, y],
+                text: "▾".into(),
+                color: theme.muted,
+                scale: DISCLOSURE_ICON_SCALE,
+                font: 0,
+                right: false,
+            });
             result.targets.push(Target {
-                bounds: [x, y, 2.0, 1.0],
+                bounds: [x, y, page.x - x, DISCLOSURE_ICON_SCALE.min(layout.height)],
                 index,
                 action: Action::Toggle,
             });

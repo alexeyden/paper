@@ -151,6 +151,49 @@ async fn click_then_copy_uses_the_block_under_the_pointer() {
 }
 
 #[tokio::test]
+async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() {
+    let env = Env::new();
+    let (mut terminal, _peer) = interactive_peer(&env).await;
+    terminal.send(b"\n0123456789abcdefghij").await;
+    let rows = |pty: &pty::Pty, draft: &[&str], status_y: f32, width: Option<usize>| {
+        let Some(chrome) = pty.screen.element("chrome") else {
+            return false;
+        };
+        let row = |matches: &dyn Fn(&str) -> bool| {
+            chrome.commands.iter().find_map(|draw| match draw {
+                pty::Draw::Text { at, text, .. } if matches(text) => {
+                    Some((*at, text.chars().count()))
+                }
+                _ => None,
+            })
+        };
+        let Some(([x, y], status_width)) = row(&|text| text.starts_with("Ready")) else {
+            return false;
+        };
+        if y != status_y || width.is_some_and(|width| status_width != width) {
+            return false;
+        }
+        draft.iter().enumerate().all(|(index, line)| {
+            row(&|text| text == *line)
+                .is_some_and(|(at, _)| at == [x, y - (draft.len() - index) as f32])
+        })
+    };
+    terminal
+        .until("status below the multiline prompt", |pty| {
+            rows(pty, &["A", "0123456789abcdefghij"], 23.0, None)
+        })
+        .await;
+    terminal.resize(24, 10);
+    terminal
+        .until("prompt and status share their column after reflow", |pty| {
+            rows(pty, &["A", "0123456789abcdef", "ghij"], 9.0, Some(16))
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_tool_group_updates_live_and_restores_selection() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
@@ -401,7 +444,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     terminal.send(b"\t\r").await;
     terminal
         .until("prompt entry collapsed by Enter", |pty| {
-            pty.screen.text("sheet", "▸ You · Entry preview")
+            pty.screen.text("sheet", "You · Entry preview")
                 && !pty.screen.text("sheet", "Hidden paragraph")
         })
         .await;
@@ -418,7 +461,12 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
         .iter()
         .rev()
         .find_map(|draw| match draw {
-            pty::Draw::Text { at, text, .. } if text == "▾" => Some(*at),
+            pty::Draw::Text {
+                at,
+                text,
+                scale: 2.0,
+                ..
+            } if text == "▾" => Some(*at),
             _ => None,
         })
         .unwrap();
@@ -427,7 +475,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
         .await;
     terminal
         .until("reply collapsed by its disclosure arrow", |pty| {
-            pty.screen.text("sheet", "▸ Assistant")
+            pty.screen.text("sheet", "Assistant")
                 && !pty.screen.text("sheet", "Full reply content.")
         })
         .await;
@@ -448,7 +496,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     terminal.send(b"\x1b").await;
     terminal
         .until("search restores the collapsed reply", |pty| {
-            pty.screen.text("sheet", "▸ Assistant")
+            pty.screen.text("sheet", "Assistant")
                 && !pty.screen.text("sheet", "Full reply content.")
         })
         .await;
@@ -783,7 +831,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         .commands
         .iter()
         .find_map(|draw| match draw {
-            pty::Draw::Text { at, text, .. } if text.starts_with("▸ 3 tool calls") => {
+            pty::Draw::Text { at, text, .. } if text.starts_with("3 tool calls") => {
                 Some(at.map(|coordinate| coordinate as u16 + 1))
             }
             _ => None,

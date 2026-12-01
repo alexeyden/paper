@@ -171,6 +171,15 @@ async fn settled(auth: &Auth) -> Value {
 
 #[tokio::test]
 async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
+    sign_in_rotates_once_and_logout_revokes_latest_token(false).await;
+}
+
+#[tokio::test]
+async fn pasted_redirect_completes_sign_in() {
+    sign_in_rotates_once_and_logout_revokes_latest_token(true).await;
+}
+
+async fn sign_in_rotates_once_and_logout_revokes_latest_token(paste: bool) {
     use std::sync::atomic::{AtomicI64, Ordering};
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("credentials.json");
@@ -201,6 +210,7 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
 
     let nonce = fields["nonce"].clone();
     let challenge = fields["code_challenge"].clone();
+    let redirect_uri = fields["redirect_uri"].clone();
     let (rotation_started, started) = tokio::sync::oneshot::channel();
     let (release_rotation, release) = tokio::sync::oneshot::channel();
     let fixture = tokio::spawn(async move {
@@ -209,6 +219,7 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
         assert_eq!(form["grant_type"], "authorization_code");
         assert_eq!(form["client_id"], CLIENT);
         assert_eq!(form["code"], "fixture-code");
+        assert_eq!(form["redirect_uri"], redirect_uri);
         assert_eq!(
             challenge,
             URL_SAFE_NO_PAD.encode(digest::digest(
@@ -248,15 +259,31 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
         reply(socket, json!(null)).await;
     });
 
-    assert_eq!(
-        redirect(
-            &fields["redirect_uri"],
-            &fields["state"],
-            &format!("code=fixture-code&client_id={CLIENT}")
-        )
-        .await,
-        200
-    );
+    let response = format!("code=fixture-code&client_id={CLIENT}");
+    if paste {
+        let flow_id = begin["flow_id"].as_str().unwrap();
+        let uri = &fields["redirect_uri"];
+        let csrf = &fields["state"];
+        let callback = format!("{uri}?state={csrf}&{response}");
+        for invalid in [
+            format!("{uri}?state=wrong&{response}"),
+            format!("{uri}?state={csrf}&state={csrf}&{response}"),
+            format!("{uri}/other?state={csrf}&{response}"),
+            format!("{uri}?state={csrf}&client_id={CLIENT}"),
+        ] {
+            assert!(auth.submit_redirect(flow_id, &invalid).is_err());
+            assert_eq!(auth.status()["pending"], true);
+        }
+        assert!(auth.submit_redirect("stale-flow", &callback).is_err());
+        auth.submit_redirect(flow_id, &format!(" {callback}\n"))
+            .unwrap();
+        assert!(auth.submit_redirect(flow_id, &callback).is_err());
+    } else {
+        assert_eq!(
+            redirect(&fields["redirect_uri"], &fields["state"], &response).await,
+            200
+        );
+    }
     let status = settled(&auth).await;
     assert_eq!(status["error"], Value::Null, "{status}");
     let id = auth.active().unwrap();
@@ -264,6 +291,7 @@ async fn loopback_sign_in_rotates_once_and_logout_revokes_latest_token() {
     assert_eq!(status["account"], id);
     assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
     assert!(!status.to_string().contains("fixture-access"));
+    assert!(!status.to_string().contains("fixture-code"));
     assert_eq!(redactor.text("fixture-refresh-1"), "[REDACTED]");
 
     clock.store(NOW + 90, Ordering::Relaxed);

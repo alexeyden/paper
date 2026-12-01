@@ -1,17 +1,17 @@
 # Paper manual
 
 On Linux, install Rust, Make, a C compiler and the system build tools.
-Install Paper and start its daemon.
+Install Paper.
 
 ```sh
 git clone https://github.com/alexeyden/paper.git
 cd paper
 make install
 export PATH="$HOME/.local/bin:$PATH"
-paper daemon start
 ```
 
 In Veter, change to the directory you want to work in and run `paper`.
+Paper starts `paperd` automatically if needed.
 Enter `/login` to continue with ChatGPT or enter an OpenAI or DeepSeek API
 key. Choose a model and check its billing mode. Type a prompt and press Enter.
 For example, ask Paper to summarize the files in the current directory.
@@ -102,8 +102,7 @@ Use `paper --help` for command-line syntax. Bare `paper` requires a VGE
 terminal and exits with status 1 when its input or output is redirected.
 Pass the prompt as a `-p` argument for pipes and scripts.
 
-If the socket is unavailable, run `paper daemon start` in a shell and enter
-`/retry` to try the original session settings again. After
-an upgrade, restart with `paper daemon stop` and `paper daemon start`.
+If startup fails, enter `/retry` to try the original session settings again.
+After an upgrade, restart with `paper daemon stop` and `paper daemon start`.
 Paper restores waiting questions on restart. Review any tool reported
 as having an unknown outcome before retrying it.

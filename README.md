@@ -17,11 +17,11 @@ git clone https://github.com/alexeyden/paper.git
 cd paper
 make install
 export PATH="$HOME/.local/bin:$PATH"
-paper daemon start
 paper
 ```
 
 Run the last command in Veter, from the directory you want Paper to work in.
+Paper starts `paperd` automatically if needed.
 Type `/help` to read the [built-in manual](docs/help.md) and `/login` to choose
 ChatGPT plan sign-in or enter an API key. Pick a model and review the billing
 mode before submitting your first prompt.

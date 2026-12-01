@@ -4,7 +4,7 @@ use crate::{
     terminal::Terminal,
     Auth, AuthMode, Config, Daemon, Operation, Selection,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use paper_core::{
     config::{Config as PaperConfig, Paths},
     event::Record,
@@ -13,7 +13,7 @@ use paper_core::{
 use serde_json::{json, Value};
 use std::{
     io::{self, IsTerminal},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     process::Stdio,
     time::Duration,
@@ -342,52 +342,53 @@ async fn daemon(operation: Daemon) -> Result<u8> {
             println!("paperd stopped");
         }
         Daemon::Start => {
-            if let Ok(status) = daemon_status().await {
-                println!("paperd running (PID {})", status["pid"]);
-                return Ok(0);
-            }
-            let paths = Paths::resolve()?;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&paths.state)?;
-            let log_path = paths.state.join("paperd.log");
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            let log = std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(&log_path)?;
-            let daemon = sibling_daemon()?;
-            let mut process = tokio::process::Command::new(daemon)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::from(log))
-                .process_group(0)
-                .spawn()
-                .context("Start the installed sibling paperd")?;
-            let status = timeout(Duration::from_secs(8), async {
-                loop {
-                    if let Ok(status) = daemon_status().await {
-                        return Ok::<_, anyhow::Error>(status);
-                    }
-                    if let Some(exit) = process.try_wait()? {
-                        // Another start may have won ownership and still be recovering.
-                        if !paths.socket.exists() {
-                            bail!("paperd exited with {exit}. See {}", log_path.display());
-                        }
-                    }
-                    sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .with_context(|| {
-                format!("Timed out waiting for paperd. See {}", log_path.display())
-            })??;
+            let status = start_daemon().await?;
             println!("paperd running (PID {})", status["pid"]);
         }
     }
     Ok(0)
+}
+
+pub(crate) async fn start_daemon() -> Result<Value> {
+    if let Ok(status) = daemon_status().await {
+        return Ok(status);
+    }
+    let paths = Paths::resolve()?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&paths.state)?;
+    let log_path = paths.state.join("paperd.log");
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(&log_path)?;
+    let mut process = tokio::process::Command::new(sibling_daemon()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .process_group(0)
+        .spawn()
+        .context("Start the installed sibling paperd")?;
+    let mut exit = None;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(status) = daemon_status().await {
+                return Ok(status);
+            }
+            if exit.is_none() {
+                exit = process.try_wait()?;
+            }
+            // A concurrent daemon may own the state lock but still be opening its socket.
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .with_context(|| match exit {
+        Some(exit) => format!("paperd exited with {exit}. See {}", log_path.display()),
+        None => format!("Timed out waiting for paperd. See {}", log_path.display()),
+    })?
 }
 
 async fn daemon_status() -> Result<Value> {

@@ -2,7 +2,10 @@ use crate::{
     client::Client, commands::login_params, input::Key, terminal::Terminal, AuthMode, Selection,
 };
 use anyhow::{ensure, Context, Result};
-use paper_core::route::{AuthMode as Billing, ProviderId, Route, Selection as Model};
+use paper_core::{
+    route::{AuthMode as Billing, ProviderId, Route, Selection as Model},
+    rpc::MAX_AUTH_REDIRECT_BYTES,
+};
 use paper_ui::layout;
 use serde_json::{json, Value};
 use std::{future::Future, time::Duration};
@@ -39,10 +42,21 @@ pub(crate) struct Browser {
     owner: Option<String>,
     next: Instant,
     disconnected_at: Option<Instant>,
+    step: BrowserStep,
+}
+
+enum BrowserStep {
+    Waiting,
+    Paste {
+        value: String,
+        message: Option<&'static str>,
+    },
+    Submitting,
 }
 
 pub(crate) enum Update {
     Browser(Browser),
+    RedirectSubmitted(bool),
     Status(Value),
     Account(String),
     SignedIn(Route),
@@ -70,7 +84,8 @@ impl Login {
 
     // A status poll is independent of the session stream and can reconnect to the daemon.
     pub fn poll(&mut self) {
-        if matches!(&self.page, Page::Browser(flow) if flow.next <= Instant::now())
+        if matches!(&self.page, Page::Browser(flow)
+            if matches!(flow.step, BrowserStep::Waiting) && flow.next <= Instant::now())
             && self.job.is_none()
         {
             self.run(async { Ok(Update::Status(rpc("auth.status", json!({})).await?)) });
@@ -132,6 +147,19 @@ impl Login {
         };
         match result {
             Ok(Update::Browser(flow)) => self.page = Page::Browser(flow),
+            Ok(Update::RedirectSubmitted(accepted)) => {
+                if let Page::Browser(flow) = &mut self.page {
+                    if accepted {
+                        flow.step = BrowserStep::Waiting;
+                        flow.next = Instant::now();
+                    } else {
+                        flow.step = BrowserStep::Paste {
+                            value: String::new(),
+                            message: Some("Couldn't submit the redirect URL. Copy the full URL from your browser and try again."),
+                        };
+                    }
+                }
+            }
             Ok(Update::Account(account)) => self.page = Page::Account(account),
             Ok(Update::SignedIn(route)) if creation.is_some() => {
                 self.page = Page::Busy("Finding models for this sign-in…");
@@ -264,25 +292,70 @@ impl Login {
             (Page::Account(_), Key::Text(text)) if text == "r" => {
                 self.browser(requested.and_then(|s| s.account.clone()), true);
             }
-            (Page::Browser(flow), Key::Enter) => terminal.copy(&flow.url)?,
-            (Page::Browser(flow), Key::Escape | Key::Ctrl('c')) => {
-                let owner = flow.owner.clone();
-                if let Some(job) = self.job.take() {
-                    job.abort();
+            (Page::Browser(flow), key) => match (&mut flow.step, key) {
+                (BrowserStep::Waiting, Key::Enter) => terminal.copy(&flow.url)?,
+                (BrowserStep::Waiting, Key::Text(text)) if text == "p" => {
+                    if let Some(job) = self.job.take() {
+                        job.abort();
+                    }
+                    flow.step = BrowserStep::Paste {
+                        value: String::new(),
+                        message: None,
+                    };
                 }
-                let Some(owner) = owner else {
-                    return Ok(Action::Close);
-                };
-                self.page = Page::Busy("Cancelling browser sign-in…");
-                self.run(async move {
-                    rpc(
-                        "auth.cancel",
-                        json!({"provider":"openai","mode":"chatgpt_plan","owner":owner}),
-                    )
-                    .await?;
-                    Ok(Update::Cancelled)
-                });
-            }
+                (BrowserStep::Paste { value, message }, Key::Paste(text) | Key::Text(text)) => {
+                    let text = text.trim();
+                    if value.len() + text.len() <= MAX_AUTH_REDIRECT_BYTES
+                        && text.bytes().all(|byte| byte.is_ascii_graphic())
+                    {
+                        value.push_str(text);
+                        *message = None;
+                    } else {
+                        value.clear();
+                        *message = Some("Paste a single, complete redirect URL.");
+                    }
+                }
+                (BrowserStep::Paste { value, .. }, Key::Backspace) => {
+                    value.pop();
+                }
+                (BrowserStep::Paste { value, .. }, Key::Enter) if !value.is_empty() => {
+                    let redirect = std::mem::take(value);
+                    let id = flow.id.clone();
+                    flow.step = BrowserStep::Submitting;
+                    self.run(async move {
+                        let accepted = rpc(
+                            "auth.redirect",
+                            json!({"flow_id":id,"redirect_url":redirect}),
+                        )
+                        .await
+                        .is_ok();
+                        Ok(Update::RedirectSubmitted(accepted))
+                    });
+                }
+                (BrowserStep::Paste { .. }, Key::Escape | Key::Ctrl('c')) => {
+                    flow.step = BrowserStep::Waiting;
+                    flow.next = Instant::now();
+                }
+                (_, Key::Escape | Key::Ctrl('c')) => {
+                    let owner = flow.owner.clone();
+                    if let Some(job) = self.job.take() {
+                        job.abort();
+                    }
+                    let Some(owner) = owner else {
+                        return Ok(Action::Close);
+                    };
+                    self.page = Page::Busy("Cancelling browser sign-in…");
+                    self.run(async move {
+                        rpc(
+                            "auth.cancel",
+                            json!({"provider":"openai","mode":"chatgpt_plan","owner":owner}),
+                        )
+                        .await?;
+                        Ok(Update::Cancelled)
+                    });
+                }
+                _ => {}
+            },
             (Page::Models(_, index, _), Key::Up) => *index = index.saturating_sub(1),
             (Page::Models(models, index, _), Key::Down) => {
                 *index = (*index + 1).min(models.len() - 1)
@@ -328,6 +401,25 @@ impl Login {
             ),
             Page::Busy(message) => ("Provider sign-in", wrap(message), ""),
             Page::Browser(flow) => {
+                match &flow.step {
+                    BrowserStep::Waiting => {}
+                    BrowserStep::Paste { value, message } => {
+                        let mut lines = wrap(message.unwrap_or(
+                            "Paste the full redirect URL from your browser's address bar.",
+                        ));
+                        if !value.is_empty() {
+                            lines.push("Redirect URL entered.".into());
+                        }
+                        return ("Paste redirect URL", lines, "Enter Submit · Esc Back");
+                    }
+                    BrowserStep::Submitting => {
+                        return (
+                            "Continue with ChatGPT",
+                            wrap("Submitting redirect URL…"),
+                            "",
+                        );
+                    }
+                }
                 let mut lines = vec![if flow.disconnected_at.is_some() {
                     "Waiting to reconnect to paperd…"
                 } else {
@@ -339,9 +431,9 @@ impl Login {
                     "Continue with ChatGPT",
                     lines,
                     if flow.owner.is_some() {
-                        "Enter Copy URL · Esc Cancel"
+                        "Enter Copy URL · p Paste redirect URL · Esc Cancel"
                     } else {
-                        "Enter Copy URL · Esc Close"
+                        "Enter Copy URL · p Paste redirect URL · Esc Close"
                     },
                 )
             }
@@ -432,6 +524,7 @@ fn browser(value: &Value, owner: Option<String>) -> Result<Browser> {
         owner,
         next: Instant::now(),
         disconnected_at: None,
+        step: BrowserStep::Waiting,
     })
 }
 

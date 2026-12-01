@@ -1,5 +1,6 @@
 use super::*;
 use interactive::pty::Pty;
+use std::collections::HashMap;
 
 fn signed_in(env: &Env) -> Pty {
     let mut command = env.command(cli_binary());
@@ -172,6 +173,48 @@ async fn interactive_fresh_sheet_api_sign_in() {
 }
 
 #[tokio::test]
+async fn interactive_cold_launches_share_daemon_and_isolate_login_screen() {
+    let env = Env::new();
+    assert!(!env.socket().exists());
+    let mut first = Pty::spawn(env.command(cli_binary()), 96, 24);
+    let mut second = Pty::spawn(env.command(cli_binary()), 96, 24);
+    tokio::join!(first.probe(b""), second.probe(b""));
+    show(&mut first, "Welcome to Paper").await;
+
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let pid = client.call("daemon.status", json!({})).await["result"]["pid"].clone();
+    assert!(pid.as_u64().is_some());
+    show(&mut second, "Welcome to Paper").await;
+    second.send(b"/login\r\r").await;
+    show(&mut second, "Waiting for browser sign-in").await;
+    assert!(second.contains_raw(b"\x1b[?1049h"));
+    interactive::replay_veter("login", &second.raw);
+
+    let mut second_client = RpcClient::connect(&env.socket()).await;
+    assert_eq!(
+        second_client.call("daemon.status", json!({})).await["result"]["pid"],
+        pid
+    );
+    second.send(b"\x1b").await;
+    show(&mut second, "Provider sign-in").await;
+    second.send(b"\x1b").await;
+    show(&mut second, "Welcome to Paper").await;
+    for terminal in [first, second] {
+        terminal.send(b"\x03\x03").await;
+        interactive::verify_pty_exit(terminal).await;
+    }
+
+    let stopped = output(
+        env.command(cli_binary())
+            .args(["daemon", "stop"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(stopped.status.success(), "{stopped:?}");
+}
+
+#[tokio::test]
 async fn interactive_browser_observer_cannot_cancel_owner() {
     let env = Env::new();
     let _daemon = env.command(daemon_binary()).spawn().unwrap();
@@ -218,6 +261,62 @@ async fn interactive_browser_observer_cannot_cancel_owner() {
     owner.send(b"\x1b").await;
     show(&mut owner, "Welcome to Paper").await;
     quit(owner).await;
+}
+
+#[tokio::test]
+async fn interactive_browser_paste_submits_without_echoing_redirect() {
+    let env = Env::new();
+    let daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut pty = signed_in(&env);
+    pty.probe(b"").await;
+    show(&mut pty, "Welcome to Paper").await;
+    pty.send(b"/login\r\r").await;
+    show(&mut pty, "p Paste redirect URL").await;
+
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let status = client.call("auth.status", json!({})).await;
+    let authorize = reqwest::Url::parse(
+        status["result"]["chatgpt"]["authorization_url"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let fields: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+
+    pty.send(b"p").await;
+    show(&mut pty, "Paste the full redirect URL").await;
+    pty.send(b"\x1b[200~fixture-invalid-redirect\x1b[201~\r")
+        .await;
+    show(&mut pty, "Couldn't submit the redirect URL").await;
+    let redirect = format!(
+        "{}?state={}&error=access_denied&error_description=fixture-private-redirect",
+        fields["redirect_uri"], fields["state"],
+    );
+    pty.send(format!("\x1b[200~{redirect}\x1b[201~").as_bytes())
+        .await;
+    show(&mut pty, "Redirect URL entered").await;
+    pty.send(b"\r").await;
+    show(&mut pty, "ChatGPT sign-in was denied").await;
+    assert!(!pty.contains_raw(b"fixture-invalid-redirect"));
+    assert!(!pty.contains_raw(b"fixture-private-redirect"));
+
+    pty.send(b"\x1b").await;
+    show(&mut pty, "Provider sign-in").await;
+    pty.send(b"\x1b").await;
+    show(&mut pty, "Welcome to Paper").await;
+    quit(pty).await;
+    assert_eq!(
+        client.call("daemon.stop", json!({})).await["result"]["stopping"],
+        true
+    );
+    let output = output(daemon).await;
+    assert!(output.status.success());
+    for stream in [&output.stdout, &output.stderr] {
+        let log = String::from_utf8_lossy(stream);
+        assert!(!log.contains("fixture-invalid-redirect"));
+        assert!(!log.contains("fixture-private-redirect"));
+    }
 }
 
 #[tokio::test]

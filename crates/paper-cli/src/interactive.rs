@@ -58,6 +58,7 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
         _ = interrupt.recv() => return Ok(130),
         _ = quit.recv() => return Ok(131),
     };
+    terminal.enter()?;
     let config = UiConfig::load(&Paths::resolve()?.config)?;
     let mut startup = Startup {
         selection,
@@ -256,9 +257,9 @@ type Admission = JoinHandle<(Startup, Result<(Client, live::Opened)>)>;
 
 fn setup_notice(startup: &Startup, error: &anyhow::Error) -> String {
     if startup.created.is_some() {
-        format!("Session created. Enter /retry to attach. {error}")
+        format!("Session created. Enter /retry to attach. {error:#}")
     } else if error.is::<ConnectionError>() {
-        format!("{error}. Run paper daemon start, then enter /retry or /login.")
+        format!("{error:#}. Enter /retry to try again.")
     } else {
         error.to_string()
     }

@@ -16,8 +16,8 @@ use tokio::{
 const UNSUPPORTED: &str =
     "Interactive Paper requires a VGE terminal. Use paper -p PROMPT for headless output.";
 const TERMINAL_REPLY: &[u8] = b"\x1b_vge";
-const ENTER: &[u8] = b"\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[>9u";
-const LEAVE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h";
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[>9u";
+const LEAVE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h";
 
 pub struct Terminal {
     input: AsyncFd<File>,
@@ -60,7 +60,7 @@ impl Terminal {
 
     pub async fn probe(&mut self, keys: &mut Vec<u8>) -> Result<Caps> {
         self.send(Packet::probe())?;
-        let caps = timeout(Duration::from_millis(300), async {
+        timeout(Duration::from_millis(300), async {
             loop {
                 if let Some(caps) = self.read(keys).await? {
                     return Ok::<_, anyhow::Error>(caps);
@@ -68,10 +68,14 @@ impl Terminal {
             }
         })
         .await
-        .map_err(|_| anyhow::anyhow!(UNSUPPORTED))??;
+        .map_err(|_| anyhow::anyhow!(UNSUPPORTED))?
+    }
+
+    pub fn enter(&mut self) -> io::Result<()> {
+        // Veter indexes the active text grid for hints. Preserve the shell
+        // grid on the main screen while the graphics sheet is visible.
         self.enabled = true;
-        self.write(ENTER)?;
-        Ok(caps)
+        self.write(ENTER)
     }
 
     pub fn dimensions(&self) -> Result<[u16; 2]> {

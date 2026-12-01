@@ -15,7 +15,7 @@ use std::{
     env,
     future::Future,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{
@@ -304,11 +304,32 @@ async fn interrupt_after(cancellation: impl Future<Output = Result<bool>>) -> Ca
 }
 
 #[derive(Debug)]
-pub(crate) struct ConnectionError(String);
+pub(crate) enum ConnectionError {
+    Socket { path: PathBuf, source: io::Error },
+    WrongOwner,
+    StartingDaemon,
+}
+
+impl ConnectionError {
+    pub(crate) fn daemon_missing(&self) -> bool {
+        matches!(self, Self::Socket { source, .. }
+            if matches!(source.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+    }
+}
 
 impl std::fmt::Display for ConnectionError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(out)
+        match self {
+            Self::Socket { path, source } => {
+                write!(
+                    out,
+                    "Could not connect to paperd at {}: {source}",
+                    path.display()
+                )
+            }
+            Self::WrongOwner => out.write_str("The paperd socket is owned by another user"),
+            Self::StartingDaemon => out.write_str("Could not start paperd"),
+        }
     }
 }
 impl std::error::Error for ConnectionError {}
@@ -541,17 +562,15 @@ impl Client {
     }
 
     async fn connect(path: &Path) -> Result<Self> {
-        let socket = UnixStream::connect(path).await.map_err(|error| {
-            ConnectionError(format!(
-                "Could not connect to paperd at {}: {error}",
-                path.display()
-            ))
-        })?;
+        let socket = UnixStream::connect(path)
+            .await
+            .map_err(|source| ConnectionError::Socket {
+                path: path.to_owned(),
+                source,
+            })?;
         // SAFETY: geteuid is a side-effect-free process credential query.
         if socket.peer_cred()?.uid() != unsafe { libc::geteuid() } {
-            return Err(
-                ConnectionError("The paperd socket is owned by another user".into()).into(),
-            );
+            return Err(ConnectionError::WrongOwner.into());
         }
         let (reader, writer) = socket.into_split();
         Ok(Self {

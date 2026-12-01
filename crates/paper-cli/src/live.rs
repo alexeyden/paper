@@ -1,6 +1,6 @@
 use crate::{
-    client::{rpc_failure, Baseline, Client},
-    commands::session_list,
+    client::{rpc_failure, Baseline, Client, ConnectionError},
+    commands::{session_list, start_daemon},
     Selection,
 };
 use anyhow::{Context, Result};
@@ -126,6 +126,21 @@ impl Startup {
 }
 
 async fn connect() -> Result<Client> {
+    let response = handshake().await;
+    if response.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<ConnectionError>()
+            .is_some_and(ConnectionError::daemon_missing)
+    }) {
+        start_daemon()
+            .await
+            .context(ConnectionError::StartingDaemon)?;
+        return handshake().await;
+    }
+    response
+}
+
+async fn handshake() -> Result<Client> {
     timeout(Duration::from_secs(5), Client::handshake())
         .await
         .context("Timed out connecting to paperd")?

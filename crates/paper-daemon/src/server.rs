@@ -687,6 +687,24 @@ impl Connection {
                 };
                 Ok(json!({"key":key,"value":value,"takes_effect":setting.takes_effect()}))
             }
+            "auth.redirect" => {
+                #[derive(Deserialize)]
+                struct RedirectRequest {
+                    flow_id: String,
+                    redirect_url: String,
+                }
+                let RedirectRequest {
+                    flow_id,
+                    redirect_url,
+                } = params(request.params)?;
+                let auth =
+                    state.settings.auth.as_ref().ok_or_else(|| {
+                        RpcError::new(-32008, "Credential updates are unavailable")
+                    })?;
+                auth.submit_redirect(&flow_id, &redirect_url)
+                    .map_err(selection_error)?;
+                Ok(json!({"accepted":true}))
+            }
             "auth.login" | "auth.logout" | "auth.cancel" => {
                 #[derive(Deserialize)]
                 struct AuthRequest {

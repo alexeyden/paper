@@ -12,11 +12,13 @@ use veter_host::vge::{
 };
 
 fn main() {
-    let mode = std::env::args().nth(1).expect("visible or cleaned");
+    let mode = std::env::args().nth(1).expect("replay mode");
     let mut bytes = Vec::new();
     io::stdin().read_to_end(&mut bytes).unwrap();
     let mut engine = VgeEngine::new((9, 20), 1.0);
     let mut terminal = vt100::Parser::new(30, 80, 0);
+    let shell_path = "/tmp/paper-replay-hidden.txt";
+    terminal.process(format!("{shell_path}\r\n").as_bytes());
     let seeded = build_envelope(&[
         (
             Command::CreateElement(CreateElementBody {
@@ -52,11 +54,20 @@ fn main() {
 
     let elements = engine.state.top_level_sorted();
     let images = &engine.state.shared.images;
-    assert_eq!(elements[0].id.as_deref(), Some("foreign.sheet"));
     assert!(images.contains_key("foreign.image"));
+    let cleaned = mode == "cleaned";
+    assert_eq!(terminal.screen().alternate_screen(), !cleaned);
+    assert_eq!(terminal.screen().contents().contains(shell_path), cleaned);
     match mode.as_str() {
+        "login" => {
+            let [_, chrome] = elements.as_slice() else {
+                panic!("expected the login sheet");
+            };
+            assert!(chrome.commands.iter().any(|draw| matches!(draw,
+                DrawCmd::DrawText { text, .. } if text.contains("Waiting for browser sign-in"))));
+        }
         "peers" => {
-            let [_, sheet, chrome] = elements.as_slice() else {
+            let [sheet, chrome] = elements.as_slice() else {
                 panic!("expected the peer sheet and its composer");
             };
             assert!(sheet.commands.iter().any(|draw| matches!(draw,
@@ -66,12 +77,12 @@ fn main() {
         }
         "cleaned" => {
             assert_eq!(elements.len(), 1);
+            assert_eq!(elements[0].id.as_deref(), Some("foreign.sheet"));
             assert_eq!(images.len(), 1);
         }
         "visible" => {
-            assert_eq!(elements.len(), 3);
-            let [_, sheet, chrome] = elements.as_slice() else {
-                unreachable!()
+            let [sheet, chrome] = elements.as_slice() else {
+                panic!("expected the transcript and its composer");
             };
             assert!(sheet.is_visible && chrome.is_visible);
             assert!(sheet.id.as_deref().unwrap().ends_with(".sheet"));

@@ -2,6 +2,7 @@ use crate::redact::Redactor;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use paper_core::route::ProviderId;
+use paper_core::rpc::MAX_AUTH_REDIRECT_BYTES;
 use paper_providers::{CompletionRequest, EventStream, OpenAi, Provider};
 use reqwest::{Client, RequestBuilder, Url};
 use ring::{
@@ -22,7 +23,7 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::Mutex as AsyncMutex,
+    sync::{oneshot, Mutex as AsyncMutex},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -125,8 +126,25 @@ struct LoginFlow {
     owner: Option<String>,
     account: Option<String>,
     url: String,
-    pending: Option<CancellationToken>,
+    pending: Option<PendingLogin>,
     result: Option<Result<String, String>>,
+}
+
+struct PendingLogin {
+    cancellation: CancellationToken,
+    callback: Arc<Callback>,
+    submit: Option<oneshot::Sender<Option<Authorization>>>,
+}
+
+struct Callback {
+    redirect: String,
+    state: String,
+    saved_client: Option<String>,
+}
+
+struct Authorization {
+    code: String,
+    client: String,
 }
 
 pub(crate) struct Auth {
@@ -305,8 +323,9 @@ impl Auth {
             URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
         let mut authorize = Url::parse(&format!("{}/api/accounts/authorize", self.issuer))?;
         let cancel = CancellationToken::new();
+        let (submit, pasted) = oneshot::channel();
         let id = uuid::Uuid::new_v4().to_string();
-        let existing = {
+        let (existing, callback) = {
             let mut state = self.state.lock().expect("auth");
             ensure!(
                 state
@@ -358,15 +377,24 @@ impl Auth {
                     .query_pairs_mut()
                     .append_pair("agent_name_hint", "Paper");
             }
+            let callback = Arc::new(Callback {
+                redirect,
+                state: csrf,
+                saved_client: existing.as_ref().map(|(_, client, _)| client.clone()),
+            });
             state.flow = Some(LoginFlow {
                 id: id.clone(),
                 owner,
                 account: account.map(str::to_owned),
                 url: authorize.to_string(),
-                pending: Some(cancel.clone()),
+                pending: Some(PendingLogin {
+                    cancellation: cancel.clone(),
+                    callback: callback.clone(),
+                    submit: Some(submit),
+                }),
                 result: None,
             });
-            existing
+            (existing, callback)
         };
 
         let this = Arc::clone(self);
@@ -375,12 +403,18 @@ impl Auth {
                 biased;
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("ChatGPT sign-in cancelled")),
                 result = timeout(this.login_deadline, async {
-                    let (code, client) = callback(listener, &redirect, &csrf, existing.as_ref().map(|(_, id, _)| id.as_str())).await?;
+                    let authorization = tokio::select! {
+                        biased;
+                        pasted = pasted => pasted.context("ChatGPT sign-in ended")?,
+                        browser = callback.listen(listener) => browser?,
+                    };
+                    let Authorization { code, client } =
+                        authorization.context("ChatGPT sign-in was denied")?;
                     this.redactor.register([code.clone()]);
                     let _update = this.update.lock().await;
                     let tokens = this.tokens(&[
                         ("grant_type", "authorization_code"), ("client_id", &client), ("code", &code),
-                        ("code_verifier", &verifier), ("redirect_uri", &redirect), ("resource", RESOURCE),
+                        ("code_verifier", &verifier), ("redirect_uri", &callback.redirect), ("resource", RESOURCE),
                     ]).await?;
                     let id_token = tokens.id_token.as_deref().context("ChatGPT sign-in omitted its ID token")?;
                     let (subject, email) = this.identity(id_token, &client, &nonce).await?;
@@ -414,6 +448,25 @@ impl Auth {
         Ok(json!({"authorization_url":authorize.as_str(),"flow_id":id}))
     }
 
+    pub(crate) fn submit_redirect(&self, flow_id: &str, redirect: &str) -> Result<()> {
+        let mut state = self.state.lock().expect("auth");
+        let pending = state
+            .flow
+            .as_mut()
+            .filter(|flow| flow.id == flow_id)
+            .and_then(|flow| flow.pending.as_mut())
+            .filter(|pending| !pending.cancellation.is_cancelled())
+            .context("This ChatGPT sign-in is no longer pending")?;
+        let fields = pending.callback.fields(redirect.trim())?;
+        let authorization = pending.callback.authorization(fields)?;
+        pending
+            .submit
+            .take()
+            .context("A ChatGPT redirect was already received")?
+            .send(authorization)
+            .map_err(|_| anyhow::anyhow!("A ChatGPT redirect was already received"))
+    }
+
     pub(crate) fn cancel(&self, owner: Option<&str>) -> bool {
         let state = self.state.lock().expect("auth");
         let pending = state
@@ -422,7 +475,7 @@ impl Auth {
             .filter(|flow| flow.owner.as_deref() == owner)
             .and_then(|flow| flow.pending.as_ref());
         if let Some(pending) = pending {
-            pending.cancel();
+            pending.cancellation.cancel();
         }
         pending.is_some()
     }
@@ -550,7 +603,7 @@ impl Auth {
                 .context("Select a ChatGPT account")?
                 .to_owned();
             if let Some(pending) = state.login_for(&id).and_then(|flow| flow.pending.as_ref()) {
-                pending.cancel();
+                pending.cancellation.cancel();
             }
             id
         };
@@ -572,7 +625,7 @@ impl Auth {
             // A reauth may have started while logout waited for the update lock.
             if let Some(flow) = state.login_for(&id) {
                 if let Some(pending) = &flow.pending {
-                    pending.cancel();
+                    pending.cancellation.cancel();
                 } else if flow.result.as_ref().is_some_and(Result::is_ok) {
                     flow.result = Some(Err("ChatGPT account signed out".into()));
                 }
@@ -682,56 +735,84 @@ async fn document<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid ChatGPT sign-in response"))
 }
 
-async fn callback(
-    listener: TcpListener,
-    redirect: &str,
-    expected: &str,
-    saved: Option<&str>,
-) -> Result<(String, String)> {
-    loop {
-        let (mut socket, _) = listener.accept().await?;
-        let Ok(Ok(callback)) =
-            timeout(Duration::from_secs(2), callback_url(&mut socket, redirect)).await
-        else {
-            continue;
-        };
+impl Callback {
+    fn fields(&self, redirect: &str) -> Result<HashMap<String, String>> {
+        let invalid = || anyhow::anyhow!("Paste the full ChatGPT redirect URL for this sign-in");
+        ensure!(
+            redirect.len() <= MAX_AUTH_REDIRECT_BYTES
+                && redirect.bytes().all(|byte| byte.is_ascii_graphic()),
+            invalid()
+        );
+        let mut url = Url::parse(redirect).map_err(|_| invalid())?;
+        ensure!(url.fragment().is_none(), invalid());
         let mut fields = HashMap::new();
-        if callback.query_pairs().any(|(key, value)| {
-            fields
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-        }) || fields.get("state").map(String::as_str) != Some(expected)
-        {
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-            continue;
+        ensure!(
+            url.query_pairs().all(|(key, value)| {
+                fields
+                    .insert(key.into_owned(), value.into_owned())
+                    .is_none()
+            }),
+            invalid()
+        );
+        url.set_query(None);
+        ensure!(
+            url.as_str() == self.redirect && fields.get("state") == Some(&self.state),
+            invalid()
+        );
+        Ok(fields)
+    }
+
+    fn authorization(&self, mut fields: HashMap<String, String>) -> Result<Option<Authorization>> {
+        if fields.contains_key("error") {
+            return Ok(None);
         }
-        drop(listener);
-        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await;
-        ensure!(!fields.contains_key("error"), "ChatGPT sign-in was denied");
         let client = fields
             .remove("client_id")
-            .or_else(|| saved.map(str::to_owned))
+            .or_else(|| self.saved_client.clone())
             .filter(|client| client.starts_with("oaiapp_") && client.len() <= 256)
             .context("ChatGPT sign-in omitted a valid issued client ID")?;
         ensure!(
-            saved.is_none_or(|saved| saved == client),
+            self.saved_client
+                .as_ref()
+                .is_none_or(|saved| saved == &client),
             "ChatGPT returned a different client ID"
         );
         let code = fields
             .remove("code")
             .filter(|code| !code.is_empty())
             .context("ChatGPT sign-in omitted its authorization code")?;
-        return Ok((code, client));
+        Ok(Some(Authorization { code, client }))
+    }
+
+    async fn listen(&self, listener: TcpListener) -> Result<Option<Authorization>> {
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            let Ok(Ok(url)) = timeout(
+                Duration::from_secs(2),
+                callback_url(&mut socket, &self.redirect),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(fields) = self.fields(&url) else {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            };
+            drop(listener);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await;
+            return self.authorization(fields);
+        }
     }
 }
 
-async fn callback_url(socket: &mut TcpStream, redirect: &str) -> Result<Url> {
+async fn callback_url(socket: &mut TcpStream, redirect: &str) -> Result<String> {
     let mut input = BufReader::new(socket);
-    let frame = paper_core::rpc::read_frame(&mut input, &mut Vec::new(), 8192)
+    let frame = paper_core::rpc::read_frame(&mut input, &mut Vec::new(), MAX_AUTH_REDIRECT_BYTES)
         .await?
         .context("Missing browser callback")?;
     let line = std::str::from_utf8(&frame)?;
@@ -746,7 +827,7 @@ async fn callback_url(socket: &mut TcpStream, redirect: &str) -> Result<Url> {
         matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) && fields.next().is_none(),
         "Invalid browser callback"
     );
-    Ok(Url::parse(&format!("{redirect}{query}"))?)
+    Ok(format!("{redirect}{query}"))
 }
 
 fn verify_identity(

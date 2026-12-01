@@ -55,7 +55,7 @@ async fn notify_fixture(peer: &mut BufReader<UnixStream>, sequence: u64, kind: &
         .unwrap();
 }
 
-async fn verify_pty_exit(mut terminal: pty::Pty) {
+pub(super) async fn verify_pty_exit(mut terminal: pty::Pty) {
     terminal
         .until("terminal cleanup", |pty| pty.contains_raw(b"\x1b[?25h"))
         .await;
@@ -63,6 +63,7 @@ async fn verify_pty_exit(mut terminal: pty::Pty) {
     assert!(terminal.screen.element("chrome").is_none());
     assert!(terminal.contains_raw(b"\x1b[?1000l"));
     assert!(terminal.contains_raw(b"\x1b[?2004l"));
+    assert!(terminal.contains_raw(b"\x1b[?1049l"));
     let result = output(terminal.child.take().unwrap()).await;
     assert!(result.status.success(), "{result:?}");
     terminal.restored();
@@ -293,6 +294,8 @@ async fn interactive_probe_timeout_and_signal_restore_terminal() {
     assert_eq!(outcome.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&outcome.stderr).contains("paper -p"));
     assert!(unsupported.screen.elements.is_empty());
+    assert!(!unsupported.contains_raw(b"\x1b[?1049h"));
+    assert!(!env.socket().exists());
     unsupported.restored();
 
     let (mut interrupted, peer) = interactive_peer(&env).await;
@@ -309,6 +312,7 @@ async fn interactive_probe_timeout_and_signal_restore_terminal() {
         })
         .await;
     assert!(interrupted.screen.elements.is_empty());
+    assert!(interrupted.contains_raw(b"\x1b[?1049l"));
     let outcome = output(interrupted.child.take().unwrap()).await;
     assert_eq!(outcome.status.code(), Some(143));
     interrupted.restored();

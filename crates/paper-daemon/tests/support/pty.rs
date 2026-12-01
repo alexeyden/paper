@@ -223,6 +223,7 @@ pub struct Element {
 #[derive(Debug)]
 pub enum Draw {
     Shape,
+    Rect([f32; 4]),
     Text {
         at: [f32; 2],
         align: u8,
@@ -399,17 +400,15 @@ impl Screen {
                     let count = body.var();
                     // Paper uses polygons for rounded geometry and one rect per rectangle command.
                     match count {
-                        1 => {
-                            body.floats::<4>();
-                        }
+                        1 => Draw::Rect(body.floats()),
                         16 => {
                             for _ in 0..count {
                                 body.floats::<2>();
                             }
+                            Draw::Shape
                         }
                         _ => panic!("unexpected number of shape vertices or rectangles"),
                     }
-                    Draw::Shape
                 }
                 32 => {
                     let at = body.floats();

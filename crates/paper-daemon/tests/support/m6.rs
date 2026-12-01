@@ -1,5 +1,5 @@
 use super::*;
-use interactive::pty::Pty;
+use interactive::pty::{Draw, Pty};
 use std::collections::HashMap;
 
 fn signed_in(env: &Env) -> Pty {
@@ -23,6 +23,27 @@ async fn quit(mut pty: Pty) {
         .await;
     assert!(output(pty.child.take().unwrap()).await.status.success());
     pty.restored();
+}
+
+async fn show_welcome_caret(pty: &mut Pty, draft: &str, column: f32) {
+    let prompt = format!("› {draft}");
+    pty.until("welcome prompt caret", |pty| {
+        let Some(chrome) = pty.screen.element("chrome") else {
+            return false;
+        };
+        let Some([x, y]) = chrome.commands.iter().find_map(|draw| match draw {
+            Draw::Text { at, text, .. } if text == &prompt => Some(*at),
+            _ => None,
+        }) else {
+            return false;
+        };
+        chrome.commands.iter().any(|draw| {
+            matches!(draw, Draw::Rect([left, top, width, height])
+                if *left == x + 2.0 + column && *top == y + 0.11
+                    && *width == 2.0 / 9.0 && *height == 0.8)
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -58,11 +79,16 @@ async fn interactive_fresh_sheet_api_sign_in() {
         let mut pty = signed_in(&env);
         pty.probe(b"").await;
         show(&mut pty, "Welcome to Paper").await;
+        show_welcome_caret(&mut pty, "", 0.0).await;
         pty.send(b"/help\r").await;
         show(&mut pty, "Paper manual").await;
         pty.send(b"\x1b").await;
         show(&mut pty, "Welcome to Paper").await;
-        pty.send(b"/login\r").await;
+        pty.send(b"/login").await;
+        show_welcome_caret(&mut pty, "/login", 6.0).await;
+        pty.send(b"\x1b[D").await;
+        show_welcome_caret(&mut pty, "/login", 5.0).await;
+        pty.send(b"\r").await;
         show(&mut pty, "Continue with ChatGPT").await;
         pty.send(arrows).await;
         show(&mut pty, "Paste or type").await;
@@ -435,6 +461,77 @@ async fn fixture_client(listener: &UnixListener) -> BufReader<UnixStream> {
     .await;
     expect_cli_request(&mut peer, "initialized").await;
     peer
+}
+
+#[tokio::test]
+async fn interactive_browser_paste_reports_unsupported_daemon() {
+    let env = Env::new();
+    fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(env.socket()).unwrap();
+    let mut terminal = signed_in(&env);
+    terminal.probe(b"").await;
+
+    let mut peer = fixture_client(&listener).await;
+    let create = expect_cli_request(&mut peer, "session.create").await;
+    let error = rpc::RpcError::new(-32602, "Sign in first")
+        .with_data(json!({"kind":"credential_required"}));
+    let response = rpc::response(create["id"].clone(), Err(error));
+    peer.get_mut()
+        .write_all(format!("{response}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(peer);
+    show(&mut terminal, "Welcome to Paper").await;
+    terminal.send(b"/login\r\r").await;
+
+    let mut peer = fixture_client(&listener).await;
+    let status = expect_cli_request(&mut peer, "auth.status").await;
+    reply_to_cli(
+        &mut peer,
+        &status,
+        json!({"chatgpt":{
+            "pending":true,"flow_id":"test-flow","authorization_url":"http://127.0.0.1/fixture"
+        }}),
+    )
+    .await;
+    drop(peer);
+
+    // Keep the first poll outstanding until entering the paste screen aborts it.
+    let mut poll = fixture_client(&listener).await;
+    expect_cli_request(&mut poll, "auth.status").await;
+    show(&mut terminal, "p Paste redirect URL").await;
+    terminal.send(b"p").await;
+    show(&mut terminal, "Paste the full redirect URL").await;
+    drop(poll);
+
+    let redirect = "http://127.0.0.1:44581/auth/callback?code=private-fixture-code&state=fixture";
+    terminal
+        .send(format!("\x1b[200~{redirect}\x1b[201~\r").as_bytes())
+        .await;
+    let mut peer = fixture_client(&listener).await;
+    let request = expect_cli_request(&mut peer, "auth.redirect").await;
+    assert_eq!(request["params"]["flow_id"], "test-flow");
+    assert_eq!(request["params"]["redirect_url"], redirect);
+    let error = rpc::RpcError::new(-32601, "Unknown RPC method");
+    let response = rpc::response(request["id"].clone(), Err(error));
+    peer.get_mut()
+        .write_all(format!("{response}\n").as_bytes())
+        .await
+        .unwrap();
+
+    show(
+        &mut terminal,
+        "Install the matching paperd version and restart the daemon",
+    )
+    .await;
+    assert!(terminal.screen.text("chrome", "start a fresh sign-in"));
+    assert!(!terminal.screen.text("chrome", "Copy the full URL"));
+    assert!(!terminal.contains_raw(b"private-fixture-code"));
+    terminal.send(b"\x1b").await;
+    show(&mut terminal, "Provider sign-in").await;
+    terminal.send(b"\x1b").await;
+    show(&mut terminal, "Welcome to Paper").await;
+    quit(terminal).await;
 }
 
 #[tokio::test]

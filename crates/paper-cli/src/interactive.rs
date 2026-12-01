@@ -1559,6 +1559,10 @@ impl App {
             return paint_dialog(page, rows, self.theme, title, lines.iter(), footer);
         }
         if let Some(startup) = &self.setup {
+            let room = usize::from(rows.saturating_sub(3));
+            let editor_height = editor_height.min(room);
+            let first = caret[1].saturating_sub(editor_height.saturating_sub(1));
+            let prompt = if page.width >= 3 { "› " } else { "" };
             let mut lines = layout::hard_wrap(
                 if self.connecting {
                     "Opening your session…"
@@ -1569,13 +1573,16 @@ impl App {
                 },
                 page.width,
             );
+            lines.truncate(room - editor_height);
+            let prompt_row = lines.len();
             lines.extend(
                 editor
                     .iter()
+                    .skip(first)
                     .take(editor_height)
-                    .map(|line| format!("› {line}")),
+                    .map(|line| format!("{prompt}{line}")),
             );
-            return paint_dialog(
+            let mut draws = paint_dialog(
                 page,
                 rows,
                 self.theme,
@@ -1587,6 +1594,15 @@ impl App {
                     "/login Sign in · /help Manual · /quit"
                 },
             );
+            if !self.connecting && editor_height > 0 {
+                draws.push(paint_caret(
+                    page,
+                    self.theme,
+                    page.x + prompt.chars().count() as f32 + caret[0] as f32,
+                    DIALOG_BODY_Y + (prompt_row + caret[1] - first) as f32,
+                ));
+            }
+            return draws;
         }
         if let Some((models, index)) = &self.models {
             let title = format!(
@@ -1853,12 +1869,12 @@ impl App {
             }
         }
         if !self.sheet_focus && self.turn.ack_deadline().is_none() && !self.connecting {
-            let x = (edit_x + caret[0] as f32).min(page.columns - 0.15);
-            let y = edit_y + (caret[1] - first) as f32;
-            commands.push(Draw::Rect {
-                bounds: [x, y + 0.11, (2.0 / f32::from(page.cell[0])).min(0.8), 0.8],
-                color: self.theme.accent,
-            });
+            commands.push(paint_caret(
+                page,
+                self.theme,
+                edit_x + caret[0] as f32,
+                edit_y + (caret[1] - first) as f32,
+            ));
         }
         let help = if self.sheet_focus
             && self
@@ -1994,6 +2010,20 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
     })
 }
 
+const DIALOG_BODY_Y: f32 = 1.5;
+
+fn paint_caret(page: Page, theme: Theme, x: f32, y: f32) -> Draw {
+    Draw::Rect {
+        bounds: [
+            x.min(page.columns - 0.15),
+            y + 0.11,
+            (2.0 / f32::from(page.cell[0])).min(0.8),
+            0.8,
+        ],
+        color: theme.accent,
+    }
+}
+
 fn paint_dialog<'a>(
     page: Page,
     rows: u16,
@@ -2016,7 +2046,7 @@ fn paint_dialog<'a>(
     ];
     for (index, line) in lines.take(usize::from(rows.saturating_sub(3))).enumerate() {
         draws.push(paint::text(
-            [page.x, index as f32 + 1.5],
+            [page.x, index as f32 + DIALOG_BODY_Y],
             layout::elide(line, page.width),
             theme.ink,
             false,

@@ -1,5 +1,9 @@
 use crate::{
-    client::Client, commands::login_params, input::Key, terminal::Terminal, AuthMode, Selection,
+    client::{Client, RemoteError},
+    commands::login_params,
+    input::Key,
+    terminal::Terminal,
+    AuthMode, Selection,
 };
 use anyhow::{ensure, Context, Result};
 use paper_core::{
@@ -54,9 +58,15 @@ enum BrowserStep {
     Submitting,
 }
 
+pub(crate) enum RedirectSubmission {
+    Accepted,
+    Rejected,
+    Unsupported,
+}
+
 pub(crate) enum Update {
     Browser(Browser),
-    RedirectSubmitted(bool),
+    RedirectSubmitted(RedirectSubmission),
     Status(Value),
     Account(String),
     SignedIn(Route),
@@ -147,16 +157,24 @@ impl Login {
         };
         match result {
             Ok(Update::Browser(flow)) => self.page = Page::Browser(flow),
-            Ok(Update::RedirectSubmitted(accepted)) => {
+            Ok(Update::RedirectSubmitted(submission)) => {
                 if let Page::Browser(flow) = &mut self.page {
-                    if accepted {
-                        flow.step = BrowserStep::Waiting;
-                        flow.next = Instant::now();
-                    } else {
-                        flow.step = BrowserStep::Paste {
-                            value: String::new(),
-                            message: Some("Couldn't submit the redirect URL. Copy the full URL from your browser and try again."),
-                        };
+                    match submission {
+                        RedirectSubmission::Accepted => {
+                            flow.step = BrowserStep::Waiting;
+                            flow.next = Instant::now();
+                        }
+                        RedirectSubmission::Rejected => {
+                            flow.step = BrowserStep::Paste {
+                                value: String::new(),
+                                message: Some("Couldn't submit the redirect URL. Copy the full URL from your browser and try again."),
+                            };
+                        }
+                        RedirectSubmission::Unsupported => {
+                            self.page = Page::Error(
+                                "This paperd version cannot accept pasted redirect URLs.\nInstall the matching paperd version and restart the daemon.\nThen go back and start a fresh sign-in.".into(),
+                            );
+                        }
                     }
                 }
             }
@@ -323,13 +341,23 @@ impl Login {
                     let id = flow.id.clone();
                     flow.step = BrowserStep::Submitting;
                     self.run(async move {
-                        let accepted = rpc(
+                        let result = rpc(
                             "auth.redirect",
                             json!({"flow_id":id,"redirect_url":redirect}),
                         )
-                        .await
-                        .is_ok();
-                        Ok(Update::RedirectSubmitted(accepted))
+                        .await;
+                        let submission = match result {
+                            Ok(_) => RedirectSubmission::Accepted,
+                            Err(error)
+                                if error
+                                    .downcast_ref::<RemoteError>()
+                                    .is_some_and(|error| error.0.code == -32601) =>
+                            {
+                                RedirectSubmission::Unsupported
+                            }
+                            Err(_) => RedirectSubmission::Rejected,
+                        };
+                        Ok(Update::RedirectSubmitted(submission))
                     });
                 }
                 (BrowserStep::Paste { .. }, Key::Escape | Key::Ctrl('c')) => {

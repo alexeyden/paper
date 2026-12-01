@@ -43,7 +43,7 @@ impl Item {
 pub enum Action {
     Toggle,
     Copy,
-    CopyCode(usize),
+    CopyCode,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +60,7 @@ pub struct Layout {
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
     pub(crate) search: Option<TextMap>,
+    pub(crate) gutter_toggle: bool,
     short: Vec<usize>,
     tall: Vec<usize>,
 }
@@ -110,28 +111,29 @@ impl Layout {
                 code: Vec::new(),
                 image_sizes: Vec::new(),
                 search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
+                gutter_toggle: open && !matches!(block.content, Content::Disclosure { .. }),
                 short: Vec::new(),
                 tall: Vec::new(),
             },
         };
         let w = geometry.width.max(1) as f32;
         match &block.content {
-            Content::Markdown(source) => view.nodes(markdown::parse(source), 0.0, w),
+            Content::Markdown(source) if open => view.nodes(markdown::parse(source), 0.0, w),
+            Content::Markdown(source) => view.collapsed("Assistant", source, w, Tone::Normal),
             Content::Plain { label, text, tone } => {
-                if let Some(label) = label {
-                    view.label(label, w, *tone, false);
+                if open {
+                    if let Some(label) = label {
+                        view.label(label, w, *tone, false);
+                    }
+                    view.lines(text, 0.0, w, view.color(*tone));
+                } else {
+                    view.collapsed(label.as_deref().unwrap_or("Entry"), text, w, *tone);
                 }
-                view.lines(text, 0.0, w, view.color(*tone));
             }
             Content::Disclosure {
                 title, text, tone, ..
             } => {
-                let heading = format!("{} {title}", if open { "▾" } else { "▸" });
-                view.label(&heading, w, *tone, true);
-                view.laid.hits.push(Hit {
-                    bounds: [0.0, 0.0, (w - 2.0).max(1.0), 1.25],
-                    action: Action::Toggle,
-                });
+                view.disclosure(title, w, *tone, open);
                 if open {
                     let x = w.min(10.0) / 10.0;
                     view.lines(text, x, w - x, view.color(*tone));
@@ -257,6 +259,25 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             false,
         );
         self.y += 1.25;
+    }
+
+    fn disclosure(&mut self, title: &str, width: f32, tone: Tone, open: bool) {
+        let marker = if open { '▾' } else { '▸' };
+        self.label(&format!("{marker} {title}"), width, tone, true);
+        self.laid.hits.push(Hit {
+            bounds: [0.0, 0.0, (width - 2.0).max(1.0), 1.25],
+            action: Action::Toggle,
+        });
+    }
+
+    fn collapsed(&mut self, title: &str, text: &str, width: f32, tone: Tone) {
+        let preview = text.lines().map(str::trim).find(|line| !line.is_empty());
+        if let Some(preview) = preview {
+            let preview = elide(preview, width as usize);
+            self.disclosure(&format!("{title} · {preview}"), width, tone, false);
+        } else {
+            self.disclosure(title, width, tone, false);
+        }
     }
 
     fn lines(&mut self, text: &str, x: f32, width: f32, color: Color) {

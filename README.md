@@ -32,9 +32,9 @@ choose a build directory with `CARGO_TARGET_DIR`. Reinstalling replaces the
 executable files. A running daemon keeps serving from its existing executable
 until you explicitly run `paper daemon stop` and `paper daemon start`.
 
-Enter submits a prompt and Ctrl+J inserts a newline. Tab switches between the composer and transcript, or completes an `@file` path in the composer. In the transcript, use the wheel, Page Up and Page Down to scroll, arrow keys to select a block, Enter to expand a disclosure, and `c` or `C` to copy a block or its first code block. Esc cancels the active turn and keeps its partial reply. `/new` opens a new session. `/resume` lists stored sessions, and `/resume ID-or-name` opens a specific one. `/quit` or two presses of Ctrl+C close the sheet.
+Enter submits a prompt and Ctrl+J inserts a newline. Tab switches between the composer and transcript, or completes an `@file` path in the composer. In the transcript, use the wheel, Page Up and Page Down to scroll, arrow keys to select an entry, and Enter to collapse or reopen it. Use `c` or `C` to copy the entry or its first code block. Press `w` in the transcript to toggle between the full pane width and a narrow reading column. Esc cancels the active turn and keeps its partial reply. `/new` opens a new session. `/resume` lists stored sessions, and `/resume ID-or-name` opens a specific one. `/quit` or two presses of Ctrl+C close the sheet.
 
-Set `theme = "dark"` or `content_width = 80` under `[ui]` in `${XDG_CONFIG_HOME:-$HOME/.config}/paper/config.toml`. The [M1 validation notes](docs/m1-validation.md) cover the tested Veter revision and keyboard behavior.
+Set `theme = "dark"` or set the narrow reading width with `content_width = 80` under `[ui]` in `${XDG_CONFIG_HOME:-$HOME/.config}/paper/config.toml`. The [M1 validation notes](docs/m1-validation.md) cover the tested Veter revision and keyboard behavior.
 
 For a headless turn, pass `-p`. Bare `paper` exits with status 1 when stdin or stdout is redirected, including with piped input.
 

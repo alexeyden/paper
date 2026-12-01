@@ -21,8 +21,10 @@ For example, ask Paper to summarize the files in the current directory.
 - Enter submits. Ctrl+J inserts a newline.
 - Tab completes an `@file` path or switches to the transcript.
 - The wheel and Page Up or Page Down scroll. In the transcript, use the
-  arrows to select a block, Enter to expand it, and `c` or `C` to copy it
-  or its first code block.
+  arrows to select an entry, Enter or its disclosure arrow to collapse or
+  reopen it, and `c` or `C` to copy it or its first code block.
+- The sheet fills the pane by default. With the transcript focused, press
+  `w` to toggle a narrow reading column.
 - Ctrl+F searches the current transcript. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.
 - Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use

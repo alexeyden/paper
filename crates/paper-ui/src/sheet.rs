@@ -28,6 +28,20 @@ pub enum Content {
 }
 
 impl Content {
+    pub(crate) fn default_open(&self) -> bool {
+        match self {
+            Self::Disclosure { open, .. } => *open,
+            _ => true,
+        }
+    }
+
+    pub fn first_code(&self) -> Option<String> {
+        match self {
+            Self::Markdown(source) => crate::markdown::first_code(source),
+            _ => None,
+        }
+    }
+
     pub fn text(&self) -> &str {
         match self {
             Self::Plain { text, .. } | Self::Markdown(text) | Self::Disclosure { text, .. } => text,

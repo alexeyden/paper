@@ -1,6 +1,6 @@
 use paper_ui::{
-    layout::{elide, hard_wrap, Geometry, Item, Layout},
-    paint::{sheet, Page},
+    layout::{elide, hard_wrap, Action, Geometry, Item, Layout},
+    paint::{sheet, Controls, Page},
     search::Text,
     sheet::{Block, BlockId, Content, Tone},
     theme::Theme,
@@ -44,7 +44,7 @@ fn fixed_metrics_markdown_and_disclosure() {
         width: 15,
         cell: [9, 20],
     };
-    let layout = Layout::build(&md, false, geometry, Theme::LIGHT, &|path| {
+    let layout = Layout::build(&md, true, geometry, Theme::LIGHT, &|path| {
         (path == "tiny.png").then_some([45, 40])
     });
     let runs = shape(&layout);
@@ -64,8 +64,17 @@ fn fixed_metrics_markdown_and_disclosure() {
         [0],
         |_| None,
     );
-    let frame = sheet(page, Theme::LIGHT, &view, visible, None, 128, |_| None);
-    assert!(frame.targets.is_empty());
+    let frame = sheet(
+        page,
+        Theme::LIGHT,
+        &view,
+        visible,
+        Controls::Interactive(None),
+        128,
+        |_| None,
+    );
+    assert_eq!(frame.targets.len(), 1);
+    assert!(matches!(frame.targets[0].action, Action::Toggle));
     assert!(!frame
         .commands
         .iter()
@@ -87,7 +96,7 @@ fn fixed_metrics_markdown_and_disclosure() {
         images,
         [(5.0, 2.0, "tiny", true), (15.0, 1.0, "missing", false)]
     );
-    let dark = Layout::build(&md, false, geometry, Theme::DARK, &|_| None);
+    let dark = Layout::build(&md, true, geometry, Theme::DARK, &|_| None);
     assert!(
         matches!(&dark.items[0], Item::Draw(Draw::Text { color, .. }) if *color == Theme::DARK.ink)
     );
@@ -148,7 +157,15 @@ fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
         [0],
         |_| None,
     );
-    let frame = sheet(page, Theme::LIGHT, &view, range, None, 128, |_| None);
+    let frame = sheet(
+        page,
+        Theme::LIGHT,
+        &view,
+        range,
+        Controls::Interactive(None),
+        128,
+        |_| None,
+    );
     assert!(frame
         .commands
         .iter()
@@ -159,6 +176,9 @@ fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
         .any(|command| matches!(command, Draw::Text { text, .. } if text == "row 1")));
     assert_eq!(blocks[0].content.text(), source);
     assert!(frame.commands.len() < 32);
+    assert!(frame.commands.iter().any(|draw| {
+        matches!(draw, Draw::Rect { bounds: [left, _, 0.30, _], .. } if *left > 41.0)
+    }));
 }
 
 #[test]
@@ -237,7 +257,7 @@ fn tagged_code_uses_theme_colors_and_keeps_plain_fallback_and_source() {
             ("", false),
         ] {
             let block = markdown(1, format!("```{fence}\n{code}```\n"));
-            let layout = Layout::build(&block, false, geometry, theme, &|_| None);
+            let layout = Layout::build(&block, true, geometry, theme, &|_| None);
             assert_eq!(layout.code, [code]);
             let highlighted = layout.items.iter().any(|item| {
                 matches!(item, Item::Draw(Draw::Text { text, color, .. }) if text == "fn" && *color != theme.ink)
@@ -263,7 +283,7 @@ fn code_highlighting_survives_wrapping_and_search_crosses_color_boundaries() {
         1,
         "```python\ndoc = \"\"\"start\nwrapped Words here\ndone\"\"\"\n```\n",
     );
-    let layout = Layout::build(&python, false, geometry, Theme::LIGHT, &|_| None);
+    let layout = Layout::build(&python, true, geometry, Theme::LIGHT, &|_| None);
     for row in ["wrapped Wor", "ds here"] {
         assert!(layout.items.iter().any(|item| {
             matches!(item, Item::Draw(Draw::Text { text, color, .. }) if text == row && *color == Theme::LIGHT.accent)
@@ -321,7 +341,7 @@ fn visible_layout_stays_bounded_and_batch_parses_once() {
             Theme::LIGHT,
             &view,
             visible,
-            None,
+            Controls::Interactive(None),
             256,
             |_| None,
         );
@@ -348,7 +368,7 @@ fn visible_layout_stays_bounded_and_batch_parses_once() {
         Theme::LIGHT,
         &view,
         visible,
-        None,
+        Controls::Interactive(None),
         256,
         |_| None,
     );

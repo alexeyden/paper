@@ -179,19 +179,16 @@ impl Viewport {
     }
 
     pub fn open(&self, block: &Block) -> bool {
-        self.choices.get(&block.id).copied().unwrap_or(matches!(
-            block.content,
-            Content::Disclosure { open: true, .. }
-        ))
+        self.choices
+            .get(&block.id)
+            .copied()
+            .unwrap_or_else(|| block.content.default_open())
     }
 
     pub fn toggle(&mut self, index: usize, blocks: &[Block]) -> bool {
         let Some(block) = blocks.get(index) else {
             return false;
         };
-        if !matches!(block.content, Content::Disclosure { .. }) {
-            return false;
-        }
         self.set_open(index, blocks, !self.open(block));
         true
     }
@@ -221,9 +218,7 @@ impl Viewport {
         if let Some((index, _)) = &self.search {
             let index = *index;
             if found.as_ref().is_none_or(|(next, _)| *next != index)
-                && blocks.get(index).is_some_and(|block| {
-                    matches!(block.content, Content::Disclosure { .. }) && !self.open(block)
-                })
+                && blocks.get(index).is_some_and(|block| !self.open(block))
             {
                 self.heights.set(index, 2.0);
                 self.invalidate(index);
@@ -260,9 +255,7 @@ impl Viewport {
         }
         for index in changed.into_iter().collect::<HashSet<_>>() {
             self.invalidate(index);
-            if matches!(blocks[index].content, Content::Disclosure { .. })
-                && !self.open(&blocks[index])
-            {
+            if !self.open(&blocks[index]) {
                 self.heights.set(index, 2.0);
             }
         }
@@ -361,7 +354,7 @@ impl Viewport {
         let open = searchable || self.open(block);
         if self.layouts.get(&index).is_some_and(|entry| {
             entry.revision == block.revision
-                && (!matches!(block.content, Content::Disclosure { .. }) || entry.open == open)
+                && entry.open == open
                 && (!searchable || entry.layout.search.is_some())
                 && entry
                     .layout
@@ -372,7 +365,7 @@ impl Viewport {
             return;
         }
         self.counts.measured += 1;
-        self.counts.markdown += usize::from(matches!(block.content, Content::Markdown(_)));
+        self.counts.markdown += usize::from(open && matches!(block.content, Content::Markdown(_)));
         let mode = if searchable {
             Mode::Highlight
         } else {

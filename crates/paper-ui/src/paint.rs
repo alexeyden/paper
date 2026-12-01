@@ -49,12 +49,18 @@ pub struct Painted {
     pub images: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Controls {
+    ReadOnly,
+    Interactive(Option<usize>),
+}
+
 pub fn sheet(
     page: Page,
     theme: Theme,
     viewport: &Viewport,
     visible: Range<usize>,
-    selected: Option<usize>,
+    controls: Controls,
     limit: usize,
     mut image_id: impl FnMut(&str) -> Option<String>,
 ) -> Painted {
@@ -100,7 +106,7 @@ pub fn sheet(
         if y >= page.height {
             break;
         }
-        if selected == Some(index) {
+        if matches!(controls, Controls::Interactive(Some(selected)) if selected == index) {
             result.commands.push(Draw::Rect {
                 bounds: [
                     (page.x - 0.5).max(0.0),
@@ -109,6 +115,22 @@ pub fn sheet(
                     (layout.height - 0.35).max(0.0),
                 ],
                 color: theme.accent,
+            });
+        }
+        if matches!(controls, Controls::Interactive(_))
+            && layout.gutter_toggle
+            && page.x >= 2.0
+            && (0.0..page.height).contains(&y)
+            && result.commands.len() < limit
+        {
+            let x = page.x - 2.0;
+            result
+                .commands
+                .push(text([x, y], "▾".into(), theme.muted, false));
+            result.targets.push(Target {
+                bounds: [x, y, 2.0, 1.0],
+                index,
+                action: Action::Toggle,
             });
         }
         for item in layout.visible(-y, page.height - y) {
@@ -159,7 +181,7 @@ pub fn sheet(
         let y = (page.height - height)
             * (viewport.scroll() / (viewport.total() - viewport.page())) as f32;
         result.commands.push(Draw::Rect {
-            bounds: [(page.columns - 0.4).max(0.0), y, 0.15, height],
+            bounds: [(page.columns - 0.55).max(0.0), y, 0.30, height],
             color: theme.accent,
         });
     }

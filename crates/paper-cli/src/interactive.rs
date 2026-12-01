@@ -20,7 +20,7 @@ use paper_core::{
 };
 use paper_ui::{
     layout::{self, Action, Geometry},
-    paint::{self, Page, Target},
+    paint::{self, Controls, Page, Target},
     sheet::{Block, BlockId, Content},
     theme::Theme,
     viewport::Viewport,
@@ -28,6 +28,7 @@ use paper_ui::{
 };
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
     time::Duration,
@@ -322,7 +323,7 @@ impl Manual {
             theme,
             &self.viewport,
             visible,
-            None,
+            Controls::ReadOnly,
             limit.saturating_sub(2),
             |_| None,
         )
@@ -418,7 +419,8 @@ struct App {
     viewport: Viewport,
     caps: Caps,
     theme: Theme,
-    width: u16,
+    narrow_width: u16,
+    narrow: bool,
     sheet: Element,
     chrome: Element,
     images: Images,
@@ -458,7 +460,8 @@ impl App {
                 ThemeSetting::Light => Theme::LIGHT,
                 ThemeSetting::Dark => Theme::DARK,
             },
-            width: config.content_width,
+            narrow_width: config.content_width,
+            narrow: false,
             sheet: Element::default(),
             chrome: Element::default(),
             images: Images::default(),
@@ -825,7 +828,7 @@ impl App {
         } else if method.starts_with("auth.") {
             let lines = if let Some(url) = value["authorization_url"].as_str() {
                 let mut lines = vec!["Open this URL in a browser to continue.".into()];
-                lines.extend(layout::hard_wrap(url, usize::from(self.width)));
+                lines.extend(layout::hard_wrap(url, usize::from(self.narrow_width)));
                 lines
             } else {
                 serde_json::to_string_pretty(&value)
@@ -1388,6 +1391,7 @@ impl App {
                         'k' => self.scroll(scroll - 1.0),
                         'g' => self.scroll(0.0),
                         'G' => self.scroll(self.viewport.total()),
+                        'w' => self.narrow = !self.narrow,
                         'c' => {
                             if let Some(index) = self.selected {
                                 self.action(index, Action::Copy, terminal, live)?;
@@ -1395,7 +1399,7 @@ impl App {
                         }
                         'C' => {
                             if let Some(index) = self.selected {
-                                self.action(index, Action::CopyCode(0), terminal, live)?;
+                                self.action(index, Action::CopyCode, terminal, live)?;
                             }
                         }
                         _ => {}
@@ -1435,15 +1439,23 @@ impl App {
                 .transcript
                 .blocks()
                 .get(index)
-                .map(|block| block.content.text()),
-            Action::CopyCode(code) => self
+                .map(|block| Cow::Borrowed(block.content.text())),
+            Action::CopyCode => self
                 .viewport
                 .layout(index)
-                .and_then(|layout| layout.code.get(code))
-                .map(String::as_str),
+                .and_then(|layout| layout.code.first())
+                .map(|code| Cow::Borrowed(code.as_str()))
+                .or_else(|| {
+                    self.transcript
+                        .blocks()
+                        .get(index)?
+                        .content
+                        .first_code()
+                        .map(Cow::Owned)
+                }),
         };
         if let Some(value) = value {
-            terminal.copy(value)?;
+            terminal.copy(&value)?;
             if self.connected {
                 self.notice = Some("Copied to clipboard".into());
             }
@@ -1458,7 +1470,8 @@ impl App {
         reanchor: bool,
     ) -> Result<()> {
         self.sync_answer();
-        let mut page = Page::new(cols, 0.0, self.width, self.caps.cell);
+        let width = if self.narrow { self.narrow_width } else { cols };
+        let mut page = Page::new(cols, 0.0, width, self.caps.cell);
         let editor_width = page.width.saturating_sub(2).max(1);
         let (editor, caret) = self.composer.rows(editor_width);
         let editor_height = editor
@@ -1505,7 +1518,7 @@ impl App {
             self.theme,
             &self.viewport,
             visible,
-            self.selected,
+            Controls::Interactive(self.selected),
             self.caps.commands,
             |path| {
                 let id = self.images.id(path, &prefix)?;

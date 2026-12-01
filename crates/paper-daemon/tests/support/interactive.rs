@@ -231,6 +231,132 @@ async fn interactive_sheet_search_reveals_matches_and_preserves_the_draft() {
 }
 
 #[tokio::test]
+async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(
+        env.config.join("paper/config.toml"),
+        "[ui]\ncontent_width = 32\n",
+    )
+    .unwrap();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let line = "0123456789".repeat(7);
+    notify_fixture(
+        &mut peer,
+        2,
+        "user.prompt",
+        json!({"text":format!("Entry preview\nHidden paragraph\n{line}")}),
+    )
+    .await;
+    let code = "let answer = 42;\n";
+    notify_fixture(
+        &mut peer,
+        3,
+        "text.delta",
+        json!({"text":format!("## Reply heading\n\nFull reply content.\n\n```rs\n{code}```\n")}),
+    )
+    .await;
+    terminal
+        .until("wide by default", |pty| {
+            pty.screen.text("sheet", &line) && pty.screen.text("sheet", "Reply heading")
+        })
+        .await;
+
+    terminal.send(b"w").await;
+    terminal
+        .until("w enters prompt text", |pty| {
+            pty.screen.text("chrome", "Aw")
+        })
+        .await;
+    terminal.send(b"\t\r").await;
+    terminal
+        .until("prompt entry collapsed by Enter", |pty| {
+            pty.screen.text("sheet", "▸ You · Entry preview")
+                && !pty.screen.text("sheet", "Hidden paragraph")
+        })
+        .await;
+    terminal.send(b"\x1b[<0;4;1M").await;
+    terminal
+        .until("prompt entry reopened by click", |pty| {
+            pty.screen.text("sheet", "Hidden paragraph")
+        })
+        .await;
+
+    let sheet = terminal.screen.element("sheet").unwrap();
+    let [x, y] = sheet
+        .commands
+        .iter()
+        .rev()
+        .find_map(|draw| match draw {
+            pty::Draw::Text { at, text, .. } if text == "▾" => Some(*at),
+            _ => None,
+        })
+        .unwrap();
+    terminal
+        .send(format!("\x1b[<0;{};{}M", x as u16 + 1, y as u16 + 1).as_bytes())
+        .await;
+    terminal
+        .until("reply collapsed by its disclosure arrow", |pty| {
+            pty.screen.text("sheet", "▸ Assistant")
+                && !pty.screen.text("sheet", "Full reply content.")
+        })
+        .await;
+    terminal.send(b"C").await;
+    let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(code));
+    terminal
+        .until("code copied from collapsed entry", |pty| {
+            pty.contains_raw(clipboard.as_bytes())
+        })
+        .await;
+    terminal.send(b"\x06Full reply content.").await;
+    terminal
+        .until("search reveals a collapsed reply", |pty| {
+            pty.screen.text("chrome", "Match 1 of 1")
+                && pty.screen.text("sheet", "Full reply content.")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("search restores the collapsed reply", |pty| {
+            pty.screen.text("sheet", "▸ Assistant")
+                && !pty.screen.text("sheet", "Full reply content.")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("reply reopened by Enter", |pty| {
+            pty.screen.text("sheet", "Full reply content.")
+        })
+        .await;
+
+    terminal.send(b"w").await;
+    terminal
+        .until("configured narrow reading column", |pty| {
+            pty.screen.element("sheet").unwrap().commands.iter().any(|draw| {
+            matches!(draw, pty::Draw::Text { at: [24.0, _], text, .. } if text == &line[..32])
+        })
+        })
+        .await;
+    terminal.send(b"w").await;
+    terminal
+        .until("restored wide layout", |pty| {
+            pty.screen.text("sheet", &line)
+        })
+        .await;
+    terminal.resize(60, 24);
+    terminal
+        .until("wide layout reflows when pane resizes", |pty| {
+            pty.screen.element("sheet").unwrap().commands.iter().any(|draw| {
+            matches!(draw, pty::Draw::Text { at: [3.0, _], text, .. } if text == &line[..54])
+        }) && pty.screen.text("chrome", "Aw")
+        })
+        .await;
+
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

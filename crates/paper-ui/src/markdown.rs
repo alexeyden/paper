@@ -36,6 +36,18 @@ pub fn parse(source: &str) -> Vec<Node> {
     blocks(&mut events, None, 0)
 }
 
+pub(crate) fn first_code(source: &str) -> Option<String> {
+    fn find(nodes: Vec<Node>) -> Option<String> {
+        nodes.into_iter().find_map(|node| match node {
+            Node::Code { text, .. } => Some(text),
+            Node::Quote(children) => find(children),
+            Node::List(_, items) => items.into_iter().find_map(find),
+            _ => None,
+        })
+    }
+    find(parse(source))
+}
+
 fn blocks<'a>(
     events: &mut impl Iterator<Item = Event<'a>>,
     until: Option<TagEnd>,

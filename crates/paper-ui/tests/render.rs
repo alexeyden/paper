@@ -1,6 +1,7 @@
 use paper_ui::{
     layout::{elide, hard_wrap, Geometry, Item, Layout},
     paint::{sheet, Page},
+    search::Text,
     sheet::{Block, BlockId, Content, Tone},
     theme::Theme,
     viewport::Viewport,
@@ -53,6 +54,22 @@ fn fixed_metrics_markdown_and_disclosure() {
         |item| matches!(item, Item::Draw(Draw::Text { text, font: 2, .. }) if text == "italic")
     ));
     assert_eq!(layout.code, ["echo 雪\n"]);
+    let mut view = Viewport::default();
+    let page = Page::new(24, 40.0, 15, geometry.cell);
+    let visible = view.measure(
+        std::slice::from_ref(&md),
+        f64::from(page.height),
+        geometry,
+        Theme::LIGHT,
+        [0],
+        |_| None,
+    );
+    let frame = sheet(page, Theme::LIGHT, &view, visible, None, 128, |_| None);
+    assert!(frame.targets.is_empty());
+    assert!(!frame
+        .commands
+        .iter()
+        .any(|draw| matches!(draw, Draw::Text { text, .. } if text == "⧉")));
     let images = layout
         .items
         .iter()
@@ -142,6 +159,68 @@ fn width_boundaries_preserve_source_and_vertical_clip_reaches_large_block() {
         .any(|command| matches!(command, Draw::Text { text, .. } if text == "row 1")));
     assert_eq!(blocks[0].content.text(), source);
     assert!(frame.commands.len() < 32);
+}
+
+#[test]
+fn search_reveals_wrapped_text_in_a_collapsed_entry() {
+    let blocks = [block(
+        1,
+        Content::Disclosure {
+            title: "Tool details".into(),
+            text: format!(
+                "{}Needle spanning rows\n{}",
+                "ordinary line\n".repeat(30),
+                "other line\n".repeat(30)
+            ),
+            tone: Tone::Normal,
+            open: false,
+        },
+    )];
+    let geometry = Geometry {
+        width: 15,
+        cell: [9, 20],
+    };
+    let mut view = Viewport::default();
+    view.measure(&blocks, 8.0, geometry, Theme::LIGHT, [0], |_| None);
+    assert!(view.total() < 3.0);
+
+    let text = Text::new(Layout::search_source(&blocks[0], geometry));
+    let matched = text.matches("needle spanning").next().unwrap();
+    view.set_search(Some((0, matched)), &blocks);
+    view.measure(&blocks, 8.0, geometry, Theme::LIGHT, [], |_| None);
+    let bounds: Vec<_> = view.match_bounds().collect();
+    assert_eq!(bounds.len(), 2);
+    assert!(bounds[1][1] > bounds[0][1]);
+    assert!(bounds.iter().all(|&[_, y, _, h]| y >= 0.0 && y + h <= 8.0));
+
+    view.set_search(None, &blocks);
+    view.measure(&blocks, 8.0, geometry, Theme::LIGHT, [], |_| None);
+    assert!(view.total() < 3.0);
+    assert_eq!(view.match_bounds().count(), 0);
+}
+
+#[test]
+fn search_highlights_styled_markdown_and_preserves_unicode_offsets() {
+    let geometry = Geometry {
+        width: 13,
+        cell: [9, 20],
+    };
+    let blocks = [markdown(1, "İstanbul **Needle** spanning lines")];
+    let source = Layout::search_source(&blocks[0], geometry);
+    let text = Text::new(source.clone());
+    let matched = text.matches("needle spanning").next().unwrap();
+    assert_eq!(&source[matched.clone()], "Needle spanning");
+    let istanbul = text.matches("i\u{307}stanbul").next().unwrap();
+    assert_eq!(&source[istanbul], "İstanbul");
+
+    let mut view = Viewport::default();
+    view.set_search(Some((0, matched)), &blocks);
+    view.measure(&blocks, 8.0, geometry, Theme::LIGHT, [0], |_| None);
+    let bounds: Vec<_> = view.match_bounds().collect();
+    assert_eq!(bounds.len(), 2);
+    assert_eq!(bounds[0][2], 6.0);
+    assert_eq!(bounds[1][2], 8.0);
+    assert!(bounds[1][1] > bounds[0][1]);
 }
 
 #[test]

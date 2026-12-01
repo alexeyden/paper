@@ -149,32 +149,6 @@ pub fn sheet(
                     action: hit.action,
                     index,
                 });
-                if matches!(hit.action, Action::CopyCode(_))
-                    && w >= 5.0
-                    && result.commands.len() < limit
-                {
-                    result.commands.push(text(
-                        [x + w - 0.5, top.max(0.0)],
-                        "⧉".into(),
-                        theme.accent,
-                        true,
-                    ));
-                }
-            }
-        }
-        if (0.0..page.height).contains(&y) && page.width >= 6 && result.commands.len() < limit {
-            let x = page.x + page.width as f32;
-            result.targets.push(Target {
-                bounds: [x - 1.4, y, 1.4, 1.0],
-                action: Action::Copy,
-                index,
-            });
-            // The icon sits in the margin when one is available.
-            if margin >= 1.0 {
-                result
-                    .commands
-                    .push(text([x + 0.6, y], "⧉".into(), theme.muted, true));
-                result.targets.last_mut().unwrap().bounds[0] += 0.6;
             }
         }
     }
@@ -188,6 +162,19 @@ pub fn sheet(
             bounds: [(page.columns - 0.4).max(0.0), y, 0.15, height],
             color: theme.accent,
         });
+    }
+    for [x, y, width, height] in viewport.match_bounds() {
+        if result.commands.len() >= limit {
+            break;
+        }
+        if y < page.height && y + height > 0.0 && width > 0.0 {
+            let mut color = theme.accent;
+            color[3] = 100;
+            result.commands.push(Draw::Rect {
+                bounds: [page.x + x, y, width, height],
+                color,
+            });
+        }
     }
     result
 }

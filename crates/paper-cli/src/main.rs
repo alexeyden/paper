@@ -6,6 +6,7 @@ mod input;
 mod interactive;
 mod live;
 mod login;
+mod search;
 mod terminal;
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};

@@ -1,5 +1,6 @@
 use crate::{
     markdown::{self, Inline, Node, Style},
+    search::TextMap,
     sheet::{Block, Content, Tone},
     theme::Theme,
     wire::{Color, Draw, Rect},
@@ -57,8 +58,16 @@ pub struct Layout {
     pub hits: Vec<Hit>,
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
+    pub(crate) search: Option<TextMap>,
     short: Vec<usize>,
     tall: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Draw,
+    Highlight,
+    Index,
 }
 
 impl Layout {
@@ -69,17 +78,37 @@ impl Layout {
         theme: Theme,
         image: &impl Fn(&str) -> Option<[u32; 2]>,
     ) -> Self {
+        Self::build_inner(block, open, geometry, theme, image, Mode::Draw)
+    }
+
+    pub fn search_source(block: &Block, geometry: Geometry) -> String {
+        Self::build_inner(block, true, geometry, Theme::LIGHT, &|_| None, Mode::Index)
+            .search
+            .unwrap()
+            .text
+    }
+
+    pub(crate) fn build_inner(
+        block: &Block,
+        open: bool,
+        geometry: Geometry,
+        theme: Theme,
+        image: &impl Fn(&str) -> Option<[u32; 2]>,
+        mode: Mode,
+    ) -> Self {
         let mut view = Builder {
             y: 0.0,
             geometry,
             theme,
             image,
+            mode,
             laid: Layout {
                 height: 0.0,
                 items: Vec::new(),
                 hits: Vec::new(),
                 code: Vec::new(),
                 image_sizes: Vec::new(),
+                search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
                 short: Vec::new(),
                 tall: Vec::new(),
             },
@@ -158,6 +187,7 @@ struct Builder<'a, F> {
     geometry: Geometry,
     theme: Theme,
     image: &'a F,
+    mode: Mode,
     laid: Layout,
 }
 
@@ -171,6 +201,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
     }
 
     fn rect(&mut self, bounds: Rect, color: Color) {
+        if self.mode == Mode::Index {
+            return;
+        }
         self.laid
             .items
             .push(Item::Draw(Draw::Rect { bounds, color }));
@@ -185,6 +218,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         color: Color,
         right: bool,
     ) {
+        if self.mode == Mode::Index {
+            return;
+        }
         self.laid.items.push(Item::Draw(Draw::Text {
             at,
             text,
@@ -199,8 +235,13 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         if shaded {
             self.rect([0.0, self.y, width, 1.2], self.theme.code_paper);
         }
+        let shown = elide(title, (width as usize).saturating_sub(2).max(1));
+        if let Some(search) = &mut self.laid.search {
+            search.separate('\n');
+            search.push(&clean(title), &shown, [0.0, self.y], 1.0, false);
+        }
         self.text(
-            elide(title, (width as usize).saturating_sub(2).max(1)),
+            shown,
             [0.0, self.y],
             1.0,
             Style {
@@ -218,11 +259,25 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
     }
 
     fn lines(&mut self, text: &str, x: f32, width: f32, color: Color) {
-        for row in hard_wrap(text, width.floor().max(1.0) as usize) {
+        let width = width.floor().max(1.0) as usize;
+        self.search_wrapped(text, width, [x, self.y], false);
+        for row in hard_wrap(text, width) {
             if !row.is_empty() {
                 self.text(row, [x, self.y], 1.0, Style::default(), color, false);
             }
             self.y += 1.0;
+        }
+    }
+
+    fn search_wrapped(&mut self, text: &str, width: usize, [x, mut y]: [f32; 2], right: bool) {
+        if let Some(search) = &mut self.laid.search {
+            wrap(text, width, |row, source, first| {
+                if first {
+                    search.separate('\n');
+                }
+                search.push(source, &row, [x, y], 1.0, right);
+                y += 1.0;
+            });
         }
     }
 
@@ -236,11 +291,11 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 }
                 Node::Code(code) => {
                     let top = self.y;
-                    let index = self.laid.code.len();
-                    let rows = hard_wrap(
-                        code.strip_suffix('\n').unwrap_or(&code),
-                        (width as usize).saturating_sub(2).max(1),
-                    );
+                    let source = code.strip_suffix('\n').unwrap_or(&code);
+                    let capacity = (width as usize).saturating_sub(2).max(1);
+                    let text_x = x + f32::from(width >= 3.0);
+                    self.search_wrapped(source, capacity, [text_x, top + 0.3], false);
+                    let rows = hard_wrap(source, capacity);
                     let height = rows.len() as f32 + 0.65;
                     self.laid.code.push(code);
                     self.rect([x, top, width, height], self.theme.code_paper);
@@ -248,7 +303,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     for line in rows {
                         self.text(
                             line,
-                            [x + f32::from(width >= 3.0), self.y],
+                            [text_x, self.y],
                             1.0,
                             Style::default(),
                             self.theme.ink,
@@ -257,10 +312,6 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         self.y += 1.0;
                     }
                     self.y = top + height;
-                    self.laid.hits.push(Hit {
-                        bounds: [x, top, width, height],
-                        action: Action::CopyCode(index),
-                    });
                 }
                 Node::Quote(quoted) => {
                     let y = self.y;
@@ -329,6 +380,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 let value = markdown::plain(cell);
                 let right = row_index > 0 && value.trim().replace(',', "").parse::<f64>().is_ok();
                 let x = x + i as f32 * col + if right { col - gutter } else { 0.0 };
+                self.search_wrapped(&value, capacity, [x, top], right);
                 let lines = hard_wrap(&value, capacity);
                 height = height.max(lines.len() as f32);
                 for (line, value) in lines.into_iter().enumerate() {
@@ -356,6 +408,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         let limit = (width / scale).floor().max(1.0) as usize;
         let mut cursor = 0;
         let mut run: Option<InlineRun> = None;
+        if let Some(search) = &mut self.laid.search {
+            search.separate('\n');
+        }
         for inline in inlines {
             match inline {
                 Inline::Text(text, mut style) => {
@@ -372,7 +427,17 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                                 self.y += scale;
                                 cursor = 0;
                             }
-                            let word = elide(word, limit);
+                            let shown = elide(word, limit);
+                            if let Some(search) = &mut self.laid.search {
+                                search.push(
+                                    word,
+                                    &shown,
+                                    [x + cursor as f32 * scale, self.y],
+                                    scale,
+                                    false,
+                                );
+                            }
+                            let word = shown;
                             let end = cursor + word.width();
                             if let Some(existing) = run.as_mut().filter(|run| run.style == style) {
                                 for _ in existing.end..cursor {
@@ -394,9 +459,17 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         if cursor > 0 {
                             cursor = (cursor + spaces).min(limit);
                         }
+                        if spaces > 0 {
+                            if let Some(search) = &mut self.laid.search {
+                                search.separate(' ');
+                            }
+                        }
                     }
                 }
                 Inline::Break => {
+                    if let Some(search) = &mut self.laid.search {
+                        search.separate('\n');
+                    }
                     self.inline_run(run.take(), x, scale);
                     self.y += scale;
                     cursor = 0;
@@ -418,10 +491,16 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         (width, 1.0)
                     };
                     let alt = if alt.is_empty() { path.clone() } else { alt };
+                    let shown = elide(&alt, limit);
+                    if let Some(search) = &mut self.laid.search {
+                        search.separate('\n');
+                        search.push(&clean(&alt), &shown, [x, self.y], 1.0, false);
+                        search.separate('\n');
+                    }
                     self.laid.items.push(Item::Image {
                         bounds: [x, self.y, w, h],
                         path,
-                        alt: elide(&alt, limit),
+                        alt: shown,
                         resolved: size.is_some(),
                     });
                     self.y += h + 0.15;
@@ -490,16 +569,23 @@ pub fn elide(text: &str, width: usize) -> String {
 }
 
 pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
     let mut rows = Vec::new();
+    wrap(text, width, |row, _, _| rows.push(row));
+    rows
+}
+
+fn wrap(text: &str, width: usize, mut emit: impl FnMut(String, &str, bool)) {
+    let width = width.max(1);
     for line in text.split('\n') {
         let mut row = String::new();
         let mut used = 0;
         let line = clean(line.strip_suffix('\r').unwrap_or(line));
-        for ch in line.chars() {
+        let mut start = 0;
+        for (offset, ch) in line.char_indices() {
             let size = ch.width().unwrap_or(0);
             if used + size > width && !row.is_empty() {
-                rows.push(std::mem::take(&mut row));
+                emit(std::mem::take(&mut row), &line[start..offset], start == 0);
+                start = offset;
                 used = 0;
             }
             if size > width {
@@ -510,7 +596,6 @@ pub fn hard_wrap(text: &str, width: usize) -> Vec<String> {
                 used += size;
             }
         }
-        rows.push(row);
+        emit(row, &line[start..], start == 0);
     }
-    rows
 }

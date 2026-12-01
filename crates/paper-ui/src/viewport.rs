@@ -1,7 +1,8 @@
 use crate::{
-    layout::{Geometry, Layout},
+    layout::{Geometry, Layout, Mode},
     sheet::{Block, BlockId, Content},
     theme::Theme,
+    wire::Rect,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -83,6 +84,7 @@ pub struct Counts {
 
 struct Cached {
     revision: u64,
+    open: bool,
     layout: Layout,
 }
 
@@ -95,6 +97,8 @@ pub struct Viewport {
     anchor: Option<Anchor>,
     layouts: HashMap<usize, Cached>,
     choices: HashMap<BlockId, bool>,
+    search: Option<(usize, Range<usize>)>,
+    match_bounds: Vec<Rect>,
     pub counts: Counts,
 }
 
@@ -109,6 +113,8 @@ impl Default for Viewport {
             anchor: None,
             layouts: HashMap::new(),
             choices: HashMap::new(),
+            search: None,
+            match_bounds: Vec::new(),
             counts: Counts::default(),
         }
     }
@@ -166,7 +172,8 @@ impl Viewport {
                 let inside = anchor
                     .inside
                     .min((self.heights.values[anchor.index] - 0.01).max(0.0));
-                self.scroll = (self.heights.prefix(anchor.index) + inside).min(self.max_scroll());
+                self.scroll =
+                    (self.heights.prefix(anchor.index) + inside).clamp(0.0, self.max_scroll());
             }
         }
     }
@@ -210,6 +217,30 @@ impl Viewport {
         self.layouts.get(&index).map(|cached| &cached.layout)
     }
 
+    pub fn set_search(&mut self, found: Option<(usize, Range<usize>)>, blocks: &[Block]) {
+        if let Some((index, _)) = &self.search {
+            let index = *index;
+            if found.as_ref().is_none_or(|(next, _)| *next != index)
+                && blocks.get(index).is_some_and(|block| {
+                    matches!(block.content, Content::Disclosure { .. }) && !self.open(block)
+                })
+            {
+                self.heights.set(index, 2.0);
+                self.invalidate(index);
+            }
+        }
+        self.search = found;
+    }
+
+    pub fn match_bounds(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.search.iter().flat_map(|(index, _)| {
+            let offset = self.y(*index);
+            self.match_bounds
+                .iter()
+                .map(move |&[x, y, w, h]| [x, y + offset, w, h])
+        })
+    }
+
     pub fn measure(
         &mut self,
         blocks: &[Block],
@@ -239,6 +270,41 @@ impl Viewport {
             return 0..0;
         }
         self.restore(blocks);
+        self.match_bounds.clear();
+        if let Some((index, bytes)) = self.search.clone() {
+            if let Some(block) = blocks.get(index) {
+                self.build(index, block, geometry, theme, &image);
+                self.match_bounds = self.layouts[&index]
+                    .layout
+                    .search
+                    .as_ref()
+                    .unwrap()
+                    .bounds(bytes);
+                if let Some(&[_, row, _, _]) = self.match_bounds.first() {
+                    let offset = self.y(index);
+                    let bottom = self
+                        .match_bounds
+                        .iter()
+                        .map(|bounds| bounds[1] + bounds[3])
+                        .fold(row, f32::max);
+                    self.follow = false;
+                    let inside = if offset + row < 0.0 || offset + bottom > self.page as f32 {
+                        let context =
+                            (self.page - f64::from(bottom - row)).clamp(0.0, self.page * 0.25);
+                        f64::from(row) - context
+                    } else {
+                        self.scroll - self.heights.prefix(index)
+                    };
+                    // Measure other blocks around the active passage without moving it.
+                    self.anchor = Some(Anchor {
+                        id: block.id.clone(),
+                        index,
+                        inside,
+                    });
+                    self.restore(blocks);
+                }
+            }
+        }
         let mut start = self.heights.at((self.scroll - OVERSCAN).max(0.0));
         let mut end;
         // Start at the reading edge. Measuring the tail first prevents
@@ -288,8 +354,15 @@ impl Viewport {
         theme: Theme,
         image: &impl Fn(&str) -> Option<[u32; 2]>,
     ) {
+        let searchable = self
+            .search
+            .as_ref()
+            .is_some_and(|(active, _)| *active == index);
+        let open = searchable || self.open(block);
         if self.layouts.get(&index).is_some_and(|entry| {
             entry.revision == block.revision
+                && (!matches!(block.content, Content::Disclosure { .. }) || entry.open == open)
+                && (!searchable || entry.layout.search.is_some())
                 && entry
                     .layout
                     .image_sizes
@@ -300,12 +373,18 @@ impl Viewport {
         }
         self.counts.measured += 1;
         self.counts.markdown += usize::from(matches!(block.content, Content::Markdown(_)));
-        let layout = Layout::build(block, self.open(block), geometry, theme, image);
+        let mode = if searchable {
+            Mode::Highlight
+        } else {
+            Mode::Draw
+        };
+        let layout = Layout::build_inner(block, open, geometry, theme, image, mode);
         self.heights.set(index, f64::from(layout.height));
         self.layouts.insert(
             index,
             Cached {
                 revision: block.revision,
+                open,
                 layout,
             },
         );

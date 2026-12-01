@@ -150,10 +150,90 @@ async fn click_then_copy_uses_the_block_under_the_pointer() {
 }
 
 #[tokio::test]
+async fn interactive_sheet_search_reveals_matches_and_preserves_the_draft() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(
+        &mut peer,
+        2,
+        "user.prompt",
+        json!({"text":"Needle before scrollback"}),
+    )
+    .await;
+    let filler = "Ordinary transcript line\n\n".repeat(45);
+    let reply = format!("{filler}needle halfway through this block\n\n{filler}End of transcript");
+    notify_fixture(&mut peer, 3, "text.delta", json!({"text":reply})).await;
+    terminal
+        .until("initially following the transcript tail", |pty| {
+            pty.screen.text("sheet", "End of transcript")
+        })
+        .await;
+    assert!(!terminal.screen.text("sheet", "Needle before scrollback"));
+
+    terminal.send(b" draft\x1b[D\x06absent phrase").await;
+    terminal
+        .until("unmatched search", |pty| {
+            pty.screen.text("chrome", "No matches")
+        })
+        .await;
+    terminal.send(b"\x15needle").await;
+    terminal
+        .until("first highlighted match", |pty| {
+            pty.screen.text("chrome", "Match 1 of 2")
+                && pty.screen.text("sheet", "Needle before scrollback")
+                && pty
+                    .screen
+                    .element("sheet")
+                    .unwrap()
+                    .commands
+                    .iter()
+                    .any(|draw| matches!(draw, pty::Draw::Rect([_, top, 6.0, 1.0]) if *top >= 0.0))
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("next match inside the long reply", |pty| {
+            pty.screen.text("chrome", "Match 2 of 2")
+                && pty
+                    .screen
+                    .text("sheet", "needle halfway through this block")
+        })
+        .await;
+    terminal.resize(64, 18);
+    terminal
+        .until("match remains visible after reflow", |pty| {
+            pty.screen.element("sheet").unwrap().clip == [64.0, 16.0]
+                && pty.screen.text("chrome", "Match 2 of 2")
+                && pty
+                    .screen
+                    .text("sheet", "needle halfway through this block")
+        })
+        .await;
+    terminal.send(b"\x1b[A").await;
+    terminal
+        .until("previous match", |pty| {
+            pty.screen.text("chrome", "Match 1 of 2")
+                && pty.screen.text("sheet", "Needle before scrollback")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("original draft after search", |pty| {
+            pty.screen.text("chrome", "A draft") && !pty.screen.text("chrome", "Match 1 of 2")
+        })
+        .await;
+    terminal.send(b"X\r").await;
+    let submitted = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(submitted["params"]["text"], "A drafXt");
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
-    assert_eq!(terminal.screen.element("sheet").unwrap().clip, [80.0, 21.0]);
+    assert_eq!(terminal.screen.element("sheet").unwrap().clip, [80.0, 22.0]);
     assert_eq!(terminal.screen.element("sheet").unwrap().order, 0);
     assert_eq!(terminal.screen.element("chrome").unwrap().order, 1);
 
@@ -254,11 +334,7 @@ async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
     assert_eq!(retry["params"]["text"], "Retry me");
 
     // Go to the Markdown block and invoke the explicit code-copy action.
-    terminal.send(b"\tgg\x1b[B").await;
-    terminal
-        .until("sheet focus", |pty| pty.screen.text("chrome", "Sheet"))
-        .await;
-    terminal.send(b"C").await;
+    terminal.send(b"\tgg\x1b[BC").await;
     terminal
         .until("OSC 52 code copy", |pty| {
             pty.contains_raw(b"\x1b]52;c;cHJvb2YK\x1b\\")
@@ -363,9 +439,18 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.probe(b"").await;
     terminal
         .until("empty composer", |pty| {
-            pty.screen.text("chrome", "Write a prompt")
+            pty.screen.text("chrome", "Ready") && pty.screen.text("chrome", "Write a prompt")
         })
         .await;
+    let panel = terminal.screen.element("chrome").unwrap();
+    assert_eq!(
+        panel
+            .commands
+            .iter()
+            .filter(|draw| matches!(draw, pty::Draw::Text { .. }))
+            .count(),
+        2
+    );
 
     terminal.send(b"Read and update @no\t").await;
     terminal
@@ -389,7 +474,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         })
         .await;
     let screen = terminal.screen.element("sheet").unwrap();
-    assert_eq!(screen.clip, [80.0, 27.0]);
+    assert_eq!(screen.clip, [80.0, 28.0]);
     assert!(screen
         .commands
         .iter()
@@ -457,7 +542,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.resize(112, 40);
     terminal
         .until("maximized pane while idle", |pty| {
-            pty.screen.element("sheet").unwrap().clip == [112.0, 37.0]
+            pty.screen.element("sheet").unwrap().clip == [112.0, 38.0]
                 && pty.screen.element("chrome").unwrap().clip == [112.0, 40.0]
                 && pty.screen.element("sheet").unwrap().reanchors > reanchors
                 && pty.screen.element("chrome").unwrap().reanchors > reanchors
@@ -466,7 +551,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.resize(65, 19);
     terminal
         .until("resized clip", |pty| {
-            pty.screen.element("sheet").unwrap().clip == [65.0, 16.0]
+            pty.screen.element("sheet").unwrap().clip == [65.0, 17.0]
         })
         .await;
     terminal.send(b"G\t\x1b[A").await;

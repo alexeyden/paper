@@ -23,6 +23,8 @@ For example, ask Paper to summarize the files in the current directory.
 - The wheel and Page Up or Page Down scroll. In the transcript, use the
   arrows to select a block, Enter to expand it, and `c` or `C` to copy it
   or its first code block.
+- Ctrl+F searches the current transcript. Use Down or Enter for the next
+  match, Up for the previous match, and Esc to close search and keep your draft.
 - Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use
   `/quit` to close the sheet. The daemon continues running.
 

@@ -6,6 +6,7 @@ use crate::{
     input::{Input, Key},
     live::{self, Command, Live, Message, Startup},
     login::{self, Login},
+    search::Search,
     terminal::Terminal,
     Selection,
 };
@@ -411,6 +412,7 @@ struct App {
     answer: Option<AnswerEditor>,
     info: Option<(String, Vec<String>, usize)>,
     manual: Option<Manual>,
+    search: Option<Search>,
     login: Option<Login>,
     setup: Option<Startup>,
     viewport: Viewport,
@@ -447,6 +449,7 @@ impl App {
             answer: None,
             info: None,
             manual: None,
+            search: None,
             login: None,
             setup: None,
             viewport: Viewport::default(),
@@ -589,6 +592,7 @@ impl App {
                         self.transcript = opened.transcript;
                         self.composer = Composer::default();
                         self.viewport = Viewport::default();
+                        self.search = None;
                         self.preferences(&opened.preferences);
                         self.targets.clear();
                         self.turn = Turn::Idle;
@@ -612,6 +616,9 @@ impl App {
             Message::Reconnecting(error) => self.disconnect(error),
             Message::Reset(transcript) => {
                 self.transcript = transcript;
+                if let Some(search) = &mut self.search {
+                    search.invalidate();
+                }
                 for index in 0..self.transcript.blocks().len() {
                     self.viewport.invalidate(index);
                 }
@@ -1163,6 +1170,14 @@ impl App {
                 }
                 continue;
             };
+            if let Some(search) = &mut self.search {
+                if matches!(key, Key::Escape | Key::Ctrl('c')) {
+                    self.search = None;
+                } else {
+                    search.key(key);
+                }
+                continue;
+            }
             if let Some((models, index)) = &mut self.models {
                 match key {
                     Key::Escape | Key::Ctrl('c') => self.models = None,
@@ -1252,6 +1267,7 @@ impl App {
                 continue;
             }
             match key {
+                Key::Ctrl('f') => self.search = Some(Search::default()),
                 Key::Ctrl('c') => {
                     if self.interrupt.is_some_and(|until| Instant::now() <= until) {
                         return Ok(true);
@@ -1448,22 +1464,35 @@ impl App {
         let editor_height = editor
             .len()
             .min(5)
-            .min(usize::from(rows.saturating_sub(3).max(1)));
-        let chrome_rows = (editor_height as u16 + 2).min(rows);
+            .min(usize::from(rows.saturating_sub(2).max(1)));
+        let chrome_rows = if self.search.is_some() {
+            2
+        } else {
+            editor_height as u16 + 1
+        }
+        .min(rows);
         page.height = f32::from(rows - chrome_rows);
 
         let mut pending = Packet::default();
         if std::mem::take(&mut self.reset_images) {
             self.images.reset(&mut pending);
         }
-        let changes: Vec<_> = self.transcript.changes().collect();
+        let mut changes: Vec<_> = self.transcript.changes().collect();
+        let blocks = self.transcript.blocks();
+        let geometry = Geometry {
+            width: page.width,
+            cell: page.cell,
+        };
+        let found = self.search.as_mut().and_then(|search| {
+            changes.sort_unstable();
+            changes.dedup();
+            search.update(geometry, blocks, &changes)
+        });
+        self.viewport.set_search(found, blocks);
         let visible = self.viewport.measure(
-            self.transcript.blocks(),
+            blocks,
             f64::from(page.height),
-            Geometry {
-                width: page.width,
-                cell: page.cell,
-            },
+            geometry,
             self.theme,
             changes,
             |path| self.images.size(path),
@@ -1603,6 +1632,9 @@ impl App {
                 ));
             }
             return draws;
+        }
+        if let Some(search) = &self.search {
+            return paint_search(page, rows, self.theme, search);
         }
         if let Some((models, index)) = &self.models {
             let title = format!(
@@ -1770,17 +1802,7 @@ impl App {
             return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
         }
         let top = page.height;
-        let rule = 1.0 / f32::from(page.cell[1]);
-        let mut commands = vec![
-            Draw::Rect {
-                bounds: [0.0, top, page.columns, f32::from(rows) - top],
-                color: self.theme.paper,
-            },
-            Draw::Rect {
-                bounds: [0.0, top, page.columns, rule],
-                color: self.theme.rule,
-            },
-        ];
+        let mut commands = paint_panel(page, rows, self.theme);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
                 "Prompt acceptance unknown · Reconnecting…"
@@ -1874,27 +1896,6 @@ impl App {
                 self.theme,
                 edit_x + caret[0] as f32,
                 edit_y + (caret[1] - first) as f32,
-            ));
-        }
-        let help = if self.sheet_focus
-            && self
-                .selected
-                .is_some_and(|i| self.transcript.peer_blocks.contains_key(&i))
-        {
-            "Message · r Reply · Enter Expand · c Copy · Tab Prompt"
-        } else if self.sheet_focus {
-            "Sheet · ↑/↓ Select · Enter Expand · c Copy · Tab Prompt"
-        } else if self.busy() {
-            "Prompt · Esc Cancel · Tab Sheet · /quit"
-        } else {
-            "Prompt · Ctrl+J Newline · Tab Sheet / @file · /help · /login · /model · /agents · /resume · /new · /quit"
-        };
-        if f32::from(rows) - top >= 3.0 {
-            commands.push(paint::text(
-                [page.x, f32::from(rows) - 1.0],
-                layout::elide(help, page.width),
-                self.theme.muted,
-                false,
             ));
         }
         commands
@@ -2011,6 +2012,50 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
 }
 
 const DIALOG_BODY_Y: f32 = 1.5;
+
+fn paint_panel(page: Page, rows: u16, theme: Theme) -> Vec<Draw> {
+    let top = page.height;
+    vec![
+        Draw::Rect {
+            bounds: [0.0, top, page.columns, f32::from(rows) - top],
+            color: theme.paper,
+        },
+        Draw::Rect {
+            bounds: [0.0, top, page.columns, 1.0 / f32::from(page.cell[1])],
+            color: theme.rule,
+        },
+    ]
+}
+
+fn paint_search(page: Page, rows: u16, theme: Theme, search: &Search) -> Vec<Draw> {
+    let mut draws = paint_panel(page, rows, theme);
+    if rows >= 2 {
+        let status = format!("{} · ↑/↓ Previous/Next · Esc Close", search.status());
+        draws.push(paint::text(
+            [page.x, page.height + 0.12],
+            layout::elide(&status, page.width),
+            theme.muted,
+            false,
+        ));
+    }
+    let prefix = if page.width >= 7 { "Find › " } else { "" };
+    let prefix_width = prefix.width();
+    let (field, [column, row]) = search.field.rows((page.width - prefix_width).max(1));
+    let y = f32::from(rows) - 1.0;
+    draws.push(paint::text(
+        [page.x, y],
+        format!("{prefix}{}", field[row]),
+        theme.ink,
+        false,
+    ));
+    draws.push(paint_caret(
+        page,
+        theme,
+        page.x + (prefix_width + column) as f32,
+        y,
+    ));
+    draws
+}
 
 fn paint_caret(page: Page, theme: Theme, x: f32, y: f32) -> Draw {
     Draw::Rect {

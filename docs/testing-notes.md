@@ -246,6 +246,8 @@ Dense transcript frames could fill one VGE element's command limit before reachi
 
 The terminal test negotiates a low command limit, scrolls up in small increments, and checks that even partially visible lower rows still draw. It also checks that resizing releases unused elements.
 
+Long sheets also went blank during normal follow-tail scrolling when many journal events represented only a few rows. The live client now retains at least a screen of entries when trimming. On resume and during manual paging it can read multiple bounded journal pages to fill the viewport and preserve overlap. A terminal regression streams hundreds of short deltas, checks the surrounding messages on resume and at the live tail, then scrolls back through earlier turns.
+
 ## 36. Report background process progress through vstatus
 
 **Feature request · Closed**
@@ -271,3 +273,25 @@ Paper queues one completion or failure notice for the owning session when a moni
 Long-lived watchers in signal mode report the watched task's outcome with `PAPER_COMPLETE`. The watcher can keep running after the task finishes, and its later exit does not generate another notice.
 
 The integration test covers success and failure without another user prompt, repeated watcher signals, watcher exit, and restart without duplicate notices.
+
+## 39. Remember the last-used model and provider for New session at startup
+
+**Bug · Open**
+
+With only a ChatGPT plan account configured, choosing **New session** from the startup picker opens an empty sheet reporting a missing DeepSeek API key. The user has to select their GPT model again before the session is created.
+
+Remember the last successfully used model, provider, billing mode, and account across launches. When the user chooses **New session** without an explicit model or provider, open a fresh sheet with that selection. If the saved selection is no longer available, open the model picker with available choices. This covers startup, where there is no attached session to inherit from as in #14.
+
+Verify by using a GPT model with ChatGPT plan billing, quitting Paper, relaunching it, and choosing **New session**. With no DeepSeek key configured, the new sheet should accept its first prompt on the same GPT model and account without another model selection.
+
+## 40. Support word deletion in the prompt
+
+**Bug · Closed**
+
+Alt+D now deletes forward by word. The prompt also supports Ctrl+W and Alt+Backspace for backward word deletion, Ctrl+D for forward character deletion, Ctrl+Delete for forward word deletion, and Ctrl+Left/Right for word movement. A regression test feeds terminal bytes through the input decoder and composer with multibyte text.
+
+## 41. Wrap editable prompts at word boundaries
+
+**Bug · Closed**
+
+The prompt keeps words together when they fit on a row, splits words longer than the available width, and respects explicit newlines. A composer regression test checks caret placement in a wrapped Unicode draft at two pane widths.

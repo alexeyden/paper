@@ -214,8 +214,8 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
     let tail = client
         .history_windows
         .then_some(paper_core::rpc::HISTORY_WINDOW);
-    let baseline = client.baseline(&id, 0, tail, None).await?;
-    let transcript = project(&mut client, &baseline).await?;
+    let mut baseline = client.baseline(&id, 0, tail, None).await?;
+    let transcript = project(&mut client, &mut baseline).await?;
     client.ready(&baseline).await?;
     Ok((
         client,
@@ -229,11 +229,33 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
     ))
 }
 
-async fn project(client: &mut Client, baseline: &Baseline) -> Result<Transcript> {
+async fn project(client: &mut Client, baseline: &mut Baseline) -> Result<Transcript> {
     let mut transcript = Transcript::starting_at(baseline.session_id.clone(), baseline.after);
     while transcript.sequence < baseline.watermark {
         for record in client.page(baseline, transcript.sequence).await? {
             transcript.apply(&record)?;
+        }
+    }
+    if baseline.history_windows && transcript.before > 0 {
+        let [columns, rows] = crate::terminal::Terminal::dimensions()?;
+        // A transport page counts events. Multiple pages of deltas may be
+        // needed to paint even one screen. Grow backwards only while sparse.
+        let mut span = baseline.watermark - baseline.after;
+        while transcript.before > 0
+            && !fills_screen(&transcript, columns, rows, &baseline.preferences)
+        {
+            span = span.saturating_mul(2).max(paper_core::rpc::HISTORY_WINDOW);
+            let after = baseline.watermark.saturating_sub(span);
+            let (expanded, preferences) = history(
+                baseline.session_id.clone(),
+                baseline.cursor_token.clone(),
+                after,
+                baseline.watermark,
+                None,
+            )
+            .await?;
+            transcript = expanded;
+            baseline.preferences.extend(preferences);
         }
     }
     transcript.status = baseline.status;
@@ -247,11 +269,44 @@ async fn project(client: &mut Client, baseline: &Baseline) -> Result<Transcript>
     Ok(transcript)
 }
 
+fn fills_screen(
+    transcript: &Transcript,
+    columns: u16,
+    rows: u16,
+    preferences: &HashMap<String, bool>,
+) -> bool {
+    use paper_ui::{layout::Geometry, theme::Theme, viewport::Viewport};
+    let blocks = transcript.blocks();
+    if blocks.len() >= usize::from(rows) {
+        return true;
+    }
+    let mut viewport = Viewport::default();
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some(collapsed) = preferences.get(&block.id.sequence.to_string()) {
+            viewport.set_open(index, blocks, !collapsed);
+        }
+    }
+    let height = f64::from(rows);
+    viewport.measure(
+        blocks,
+        height,
+        Geometry {
+            width: usize::from(columns),
+            cell: [1, 1],
+        },
+        Theme::LIGHT,
+        [],
+        |_| None,
+    );
+    viewport.total() >= height
+}
+
 pub async fn history(
     session: SessionId,
     token: SessionId,
     after: u64,
-    through: u64,
+    mut through: u64,
+    fill_until: Option<u64>,
 ) -> Result<(Transcript, HashMap<String, bool>)> {
     timeout(Duration::from_secs(8), async {
         let mut client = handshake().await?;
@@ -259,7 +314,16 @@ pub async fn history(
         let mut preferences = HashMap::new();
         while transcript.sequence < through {
             let page = client
-                .history_page(&session, &token, transcript.sequence, through)
+                .history_page(
+                    &session,
+                    &token,
+                    transcript.sequence,
+                    through.min(
+                        transcript
+                            .sequence
+                            .saturating_add(paper_core::rpc::HISTORY_WINDOW),
+                    ),
+                )
                 .await?;
             for record in page.events {
                 transcript.apply(&record)?;
@@ -268,6 +332,14 @@ pub async fn history(
                 transcript.image_artifact(first, &source, &path);
             }
             preferences.extend(page.preferences);
+            if transcript.sequence == through {
+                if let Some(end) = fill_until.filter(|&end| end > through) {
+                    let [cols, rows] = crate::terminal::Terminal::dimensions()?;
+                    if !fills_screen(&transcript, cols, rows, &preferences) {
+                        through = end.min(through.saturating_add(paper_core::rpc::HISTORY_WINDOW));
+                    }
+                }
+            }
         }
         Ok((transcript, preferences))
     })
@@ -484,10 +556,10 @@ async fn reconnect(
             Ok::<_, anyhow::Error>((client, baseline))
         })
         .await;
-        if let Ok(Ok((mut client, baseline))) = connected {
+        if let Ok(Ok((mut client, mut baseline))) = connected {
             let result = async {
                 let reset = if baseline.reset {
-                    Some(project(&mut client, &baseline).await?)
+                    Some(project(&mut client, &mut baseline).await?)
                 } else {
                     while *sequence < baseline.watermark {
                         for record in client.page(&baseline, *sequence).await? {

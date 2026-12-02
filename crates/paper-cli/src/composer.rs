@@ -64,7 +64,16 @@ impl Composer {
                 self.draft.replace_range(previous..self.cursor, "");
                 self.cursor = previous;
             }
-            Key::Delete => self.draft.replace_range(self.cursor..self.next(), ""),
+            Key::Alt('d') => {
+                let end = self.cursor + word_distance(self.draft[self.cursor..].chars());
+                self.draft.replace_range(self.cursor..end, "");
+            }
+            Key::BackwardWordDelete | Key::Ctrl('w') => {
+                let start = self.cursor - word_distance(self.draft[..self.cursor].chars().rev());
+                self.draft.replace_range(start..self.cursor, "");
+                self.cursor = start;
+            }
+            Key::Delete | Key::Ctrl('d') => self.draft.replace_range(self.cursor..self.next(), ""),
             Key::Ctrl('u') => {
                 let start = self.line_start();
                 self.draft.replace_range(start..self.cursor, "");
@@ -220,38 +229,57 @@ impl Composer {
     }
 
     pub fn rows(&self, width: usize) -> (Vec<String>, [usize; 2]) {
-        let mut rows = vec![String::new()];
-        let mut column = 0;
+        let width = width.max(1);
+        let mut rows = Vec::new();
         let mut caret = [0, 0];
-        for (index, mut ch) in self.draft.char_indices() {
-            if ch == '\n' {
-                if index == self.cursor {
-                    caret = [column, rows.len() - 1];
+        let mut start = 0;
+        for line in self.draft.split('\n') {
+            let mut rest = line;
+            loop {
+                let mut row = String::new();
+                let mut column = 0;
+                let mut end = 0;
+                let mut boundary = None;
+                for (offset, raw) in rest.char_indices() {
+                    let mut ch = if raw == '\t' { ' ' } else { raw };
+                    if ch.width().unwrap_or(0) > width {
+                        ch = '…';
+                    }
+                    let size = ch.width().unwrap_or(0);
+                    if column + size > width {
+                        if ch.is_whitespace() {
+                            // A separator at the right edge belongs to this row.
+                            end = offset + raw.len_utf8();
+                        } else if let Some((word_start, shown)) = boundary {
+                            row.truncate(shown);
+                            end = word_start;
+                        }
+                        break;
+                    }
+                    row.push(ch);
+                    column += size;
+                    end = offset + raw.len_utf8();
+                    if ch.is_whitespace() {
+                        boundary = Some((end, row.len()));
+                    }
                 }
-                rows.push(String::new());
-                column = 0;
-                continue;
+                if (start..=start + end).contains(&self.cursor) {
+                    let chars_before = rest[..self.cursor - start].chars().count();
+                    let x = row
+                        .chars()
+                        .take(chars_before)
+                        .filter_map(|ch| ch.width())
+                        .sum();
+                    caret = [x, rows.len()];
+                }
+                rows.push(row);
+                start += end;
+                rest = &rest[end..];
+                if rest.is_empty() {
+                    break;
+                }
             }
-            if ch == '\t' {
-                ch = ' ';
-            }
-            let mut size = ch.width().unwrap_or(0);
-            if size > width {
-                ch = '…';
-                size = 1;
-            }
-            if column + size > width {
-                rows.push(String::new());
-                column = 0;
-            }
-            if index == self.cursor {
-                caret = [column, rows.len() - 1];
-            }
-            rows.last_mut().unwrap().push(ch);
-            column += size;
-        }
-        if self.cursor == self.draft.len() {
-            caret = [column, rows.len() - 1];
+            start += 1;
         }
         (rows, caret)
     }
@@ -270,4 +298,56 @@ fn word_distance(chars: impl Iterator<Item = char>) -> usize {
         })
         .map(char::len_utf8)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Input;
+
+    #[test]
+    fn prompt_wraps_words_and_tracks_the_insertion_point() {
+        let mut editor = Composer::default();
+        editor.edit(Key::Paste("go café 猫猫\nabcdefg\n".into()));
+        let (rows, caret) = editor.rows(5);
+        assert_eq!(rows, ["go ", "café ", "猫猫", "abcde", "fg", ""]);
+        assert_eq!(caret, [0, 5]);
+        editor.cursor = "go ".len();
+        assert_eq!(editor.rows(5).1, [0, 1]);
+        editor.cursor = "go café 猫".len();
+        assert_eq!(editor.rows(5).1, [2, 2]);
+        assert_eq!(editor.rows(20).1, [10, 0]);
+
+        editor.clear();
+        editor.edit(Key::Text("hello world".into()));
+        assert_eq!(
+            editor.rows(5),
+            (vec!["hello".into(), "world".into()], [5, 1])
+        );
+    }
+
+    #[test]
+    fn terminal_word_deletion_edits_the_draft() {
+        for forward in [
+            b"\x1bd".as_slice(),
+            b"\x1b[100;3u",
+            b"\x1b[27;3;100~",
+            b"\x1b[3;5~",
+        ] {
+            for backward in [b"\x17".as_slice(), b"\x1b\x7f", b"\x1b[127;3u"] {
+                let mut editor = Composer::default();
+                editor.edit(Key::Text("one café 猫!".into()));
+                let mut input = Input::default();
+                for bytes in [b"\x01".as_slice(), b"\x1b[1;5C", forward, backward, b"\x04"] {
+                    for byte in bytes {
+                        for key in input.feed(&[*byte], false) {
+                            editor.edit(key);
+                        }
+                    }
+                }
+                assert_eq!(editor.draft, "猫!");
+                assert_eq!(editor.cursor, 0);
+            }
+        }
+    }
 }

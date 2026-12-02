@@ -119,7 +119,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
     let mut keys = Input::default();
     let mut escape = None;
     let mut frame_due = Some(Instant::now());
-    let mut dimensions = terminal.dimensions()?;
+    let mut dimensions = Terminal::dimensions()?;
     let mut reanchor = false;
     let mut graphical_openers = JoinSet::new();
     // A multiplexer can update the PTY without a SIGWINCH reaching this client.
@@ -169,7 +169,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 app.sheet = Sheet::default();
                 app.chrome = Element::default();
                 app.images.forget_uploads();
-                dimensions = terminal.dimensions()?;
+                dimensions = Terminal::dimensions()?;
                 reanchor = true;
                 if let Err(error) = result {
                     app.link_message(format!("{error:#}"));
@@ -196,7 +196,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     _ = size_check.tick() => false,
                 }
             } => {
-                let size = terminal.dimensions()?;
+                let size = Terminal::dimensions()?;
                 if signalled || size != dimensions {
                     dimensions = size;
                     reanchor = true;
@@ -291,7 +291,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 app.dirty = true;
             }
             _ = deadline(frame_due) => {
-                app.trim_history();
+                app.trim_history(dimensions[1]);
                 app.frame(&mut terminal, dimensions, reanchor, &paths.state)?;
                 reanchor = false;
                 app.dirty = false;
@@ -1730,9 +1730,13 @@ impl App {
     fn scroll(&mut self, offset: f64) {
         let bottom = (self.viewport.total() - self.viewport.page()).max(0.0);
         if offset < 0.0 && self.history.displaying(&self.transcript).before != 0 {
-            self.history.earlier(&self.transcript);
+            self.history
+                .earlier(&self.transcript, self.viewport.page().ceil() as usize);
         } else if offset > bottom && self.history.window.is_some() && !self.history.loading() {
-            if self.history.later(&self.transcript) {
+            if self
+                .history
+                .later(&self.transcript, self.viewport.page().ceil() as usize)
+            {
                 self.replace_history(None, Position::Anchor);
                 return;
             }
@@ -1803,13 +1807,24 @@ impl App {
         }
     }
 
-    fn trim_history(&mut self) {
+    fn trim_history(&mut self, rows: u16) {
         if !self.history.trim_due(self.transcript.sequence) {
             return;
         }
         let sequence = self.transcript.sequence;
         let cutoff = sequence.saturating_sub(paper_core::rpc::HISTORY_WINDOW);
         self.history.trim_at = sequence + paper_core::rpc::HISTORY_WINDOW;
+        // A whole journal window can consist of deltas for a single short reply.
+        // Keep enough distinct entries to fill the screen even at minimum height.
+        let blocks = self.transcript.blocks();
+        let screen = usize::from(rows) + 1;
+        let Some(first_kept) = blocks.get(blocks.len().saturating_sub(screen)) else {
+            return;
+        };
+        let cutoff = cutoff.min(first_kept.id.sequence.saturating_sub(1));
+        if cutoff <= self.transcript.before {
+            return;
+        }
         let at_tail = self.history.window.is_none();
         let follow = self.viewport.follows_tail();
         let selected = self
@@ -1983,7 +1998,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn navigate_links(&mut self, index: usize, terminal: &Terminal) -> Result<()> {
+    fn navigate_links(&mut self, index: usize) -> Result<()> {
         let Some(block) = self
             .history
             .displaying(&self.transcript)
@@ -2002,7 +2017,7 @@ impl App {
         {
             laid.links.clone()
         } else {
-            let [cols, _] = terminal.dimensions()?;
+            let [cols, _] = Terminal::dimensions()?;
             let width = if self.narrow {
                 Page::new(cols, 0.0, self.narrow_width, self.caps.cell).width
             } else {
@@ -2081,7 +2096,7 @@ impl App {
                         'w' => self.narrow = !self.narrow,
                         'l' => {
                             if let Some(index) = self.selected {
-                                self.navigate_links(index, terminal)?;
+                                self.navigate_links(index)?;
                                 if self.links.is_some() {
                                     break;
                                 }

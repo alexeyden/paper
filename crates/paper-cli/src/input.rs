@@ -8,6 +8,7 @@ pub enum Key {
     BackTab,
     Escape,
     Backspace,
+    BackwardWordDelete,
     Delete,
     Left,
     Right,
@@ -86,7 +87,8 @@ impl Input {
                         }
                     }
                     Some(b'\r' | b'\n') => (2, Some(Key::Newline)),
-                    Some(key @ (b'b' | b'B' | b'f' | b'F')) => {
+                    Some(8 | 127) => (2, Some(Key::BackwardWordDelete)),
+                    Some(key @ (b'b' | b'B' | b'd' | b'D' | b'f' | b'F')) => {
                         (2, Some(Key::Alt(char::from(key.to_ascii_lowercase()))))
                     }
                     Some(_) => (1, Some(Key::Escape)),
@@ -159,6 +161,8 @@ fn csi(sequence: &[u8]) -> Option<Key> {
     match last {
         b'A' => Some(Key::Up),
         b'B' => Some(Key::Down),
+        b'C' if matches!(modifiers, 2 | 4) => Some(Key::Alt('f')),
+        b'D' if matches!(modifiers, 2 | 4) => Some(Key::Alt('b')),
         b'C' => Some(Key::Right),
         b'D' => Some(Key::Left),
         b'H' => Some(Key::Home),
@@ -167,6 +171,7 @@ fn csi(sequence: &[u8]) -> Option<Key> {
         b'u' => modified(code, modifiers),
         b'~' => match code {
             1 | 7 => Some(Key::Home),
+            3 if modifiers == 4 => Some(Key::Alt('d')),
             3 => Some(Key::Delete),
             4 | 8 => Some(Key::End),
             5 => Some(Key::PageUp),
@@ -185,6 +190,7 @@ fn modified(code: u32, modifiers: u32) -> Option<Key> {
         9 if modifiers & 1 != 0 => Some(Key::BackTab),
         9 => Some(Key::Tab),
         27 => Some(Key::Escape),
+        8 | 127 if matches!(modifiers, 2 | 4) => Some(Key::BackwardWordDelete),
         127 => Some(Key::Backspace),
         code => {
             let ch = char::from_u32(code)?;
@@ -194,7 +200,7 @@ fn modified(code: u32, modifiers: u32) -> Option<Key> {
                 } else {
                     Some(Key::Ctrl(ch.to_ascii_lowercase()))
                 }
-            } else if modifiers & 2 != 0 && matches!(ch.to_ascii_lowercase(), 'b' | 'f') {
+            } else if modifiers & 2 != 0 && matches!(ch.to_ascii_lowercase(), 'b' | 'd' | 'f') {
                 Some(Key::Alt(ch.to_ascii_lowercase()))
             } else if !ch.is_control() {
                 Some(Key::Text(ch.to_string()))

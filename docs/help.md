@@ -23,7 +23,10 @@ For example, ask Paper to summarize the files in the current directory.
 
 - Enter submits. Ctrl+J inserts a newline.
 - In the prompt, Ctrl+A/E move to the start or end of the line, Ctrl+B/F
-  move one character, and Alt+B/F move by word.
+  move one character, and Alt+B/F or Ctrl+Left/Right move by word.
+  Alt+D or Ctrl+Delete deletes forward by word. Ctrl+W or Alt+Backspace
+  deletes backward by word. Ctrl+D deletes the next character. Ctrl+U/K
+  delete to the start or end of the line.
 - Tab completes an `@file` path or switches to the transcript.
 - The wheel and Page Up or Page Down scroll. In the transcript, use the
   arrows to select an entry and Enter to collapse or reopen it. Double-click

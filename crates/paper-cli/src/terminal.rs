@@ -90,16 +90,10 @@ impl Terminal {
         })
     }
 
-    pub fn dimensions(&self) -> Result<[u16; 2]> {
+    pub fn dimensions() -> Result<[u16; 2]> {
         let mut size = MaybeUninit::<libc::winsize>::zeroed();
-        syscall(unsafe {
-            libc::ioctl(
-                self.input.get_ref().as_raw_fd(),
-                libc::TIOCGWINSZ,
-                size.as_mut_ptr(),
-            )
-        })
-        .context("Read terminal dimensions")?;
+        syscall(unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, size.as_mut_ptr()) })
+            .context("Read terminal dimensions")?;
         let size = unsafe { size.assume_init() };
         Ok([size.ws_col.max(1), size.ws_row.max(1)])
     }

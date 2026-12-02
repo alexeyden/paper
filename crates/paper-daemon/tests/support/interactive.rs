@@ -1139,6 +1139,101 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
 }
 
 #[tokio::test]
+async fn fragmented_history_keeps_the_sheet_filled_on_attach_scroll_and_live_updates() {
+    let env = Env::new();
+    let id = paper_core::ids::SessionId("ses_fragmented_history".into());
+    let mut journal = paper_session::Journal::create(&env.paper_state(), id.clone()).unwrap();
+    journal
+        .append(
+            None,
+            Event::SessionCreated {
+                cwd: env.cwd.to_string_lossy().into_owned(),
+                model: "deepseek-flash".into(),
+                route: None,
+            },
+        )
+        .unwrap();
+    for i in 0..45 {
+        let turn = Some(paper_core::ids::TurnId(format!("turn_frag_{i}")));
+        journal
+            .append(
+                turn.clone(),
+                Event::UserPrompt {
+                    text: format!("Prompt {i:02}"),
+                },
+            )
+            .unwrap();
+        journal.append(turn.clone(), Event::TurnStarted {}).unwrap();
+        journal
+            .append(
+                turn.clone(),
+                Event::TextDelta {
+                    text: format!("Reply {i:02} "),
+                },
+            )
+            .unwrap();
+        // Many provider deltas can occupy only a handful of screen rows.
+        if i >= 40 {
+            for _ in 0..160 {
+                journal
+                    .append(turn.clone(), Event::TextDelta { text: "x".into() })
+                    .unwrap();
+            }
+        }
+        journal
+            .append(
+                turn,
+                Event::TurnCompleted(paper_core::event::Terminal {
+                    outcome: paper_core::event::Outcome::Success,
+                    failure: None,
+                    interrupted: false,
+                    message: None,
+                }),
+            )
+            .unwrap();
+    }
+    drop(journal);
+
+    let stream = choice(json!({"content":"new reply "}), None)
+        + &choice(json!({"content":"y"}), None).repeat(300)
+        + &choice(json!({"content":" FINISHED"}), None)
+        + &done("stop");
+    let (url, _requests) = mock(vec![Response::Stream(stream)]).await;
+    let daemon = env.daemon(&url).await;
+    let mut command = env.command(cli_binary());
+    command.args(["attach", &id.0]);
+    let mut terminal = pty::Pty::spawn(command, 100, 26);
+    terminal.probe(b"").await;
+    terminal
+        .until("context above the fragmented tail", |p| {
+            p.screen.text("sheet", "Prompt 43") && p.screen.text("sheet", "Reply 44")
+        })
+        .await;
+    terminal.send(b"continue\r").await;
+    terminal
+        .until("streaming past the trim threshold preserves context", |p| {
+            p.screen.text("sheet", "FINISHED") && p.screen.text("sheet", "Prompt 44")
+        })
+        .await;
+    terminal.send(b"\t").await;
+    for _ in 0..12 {
+        terminal.send(b"\x1b[5~").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    terminal
+        .until("older history includes multiple consecutive replies", |p| {
+            (0..40).any(|i| {
+                p.screen.text("sheet", &format!("Prompt {i:02}"))
+                    && p.screen.text("sheet", &format!("Prompt {:02}", i + 2))
+            })
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn interactive_pages_image_history_and_searches_older_windows() {
     let cli = cli_binary();
     let env = Env::new();

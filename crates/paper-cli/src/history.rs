@@ -79,10 +79,11 @@ impl History {
         }
         if let Some(token) = self.token.clone() {
             let session = tail.session.clone();
+            let end = tail.sequence;
             self.job = Some((
                 position,
                 tokio::spawn(async move {
-                    live::history(session, token, after, through)
+                    live::history(session, token, after, through, Some(end))
                         .await
                         .map(Some)
                 }),
@@ -90,13 +91,22 @@ impl History {
         }
     }
 
-    pub(crate) fn earlier(&mut self, tail: &Transcript) {
+    pub(crate) fn earlier(&mut self, tail: &Transcript, rows: usize) {
         let view = self.displaying(tail);
         if view.before != 0 {
-            let through = view.before.saturating_add(OVERLAP).min(view.sequence);
+            let overlap = view.before.saturating_add(OVERLAP).min(view.sequence);
+            // Preserve all visible content, including streamed updates to a block.
+            let through = view
+                .blocks()
+                .iter()
+                .take(rows + 1)
+                .map(|block| block.revision)
+                .max()
+                .unwrap_or(overlap)
+                .max(overlap);
             self.request(
                 tail,
-                through.saturating_sub(HISTORY_WINDOW),
+                overlap.saturating_sub(HISTORY_WINDOW),
                 through,
                 Position::Anchor,
             );
@@ -104,18 +114,25 @@ impl History {
     }
 
     // Returns true when the latest window already contains the desired range.
-    pub(crate) fn later(&mut self, tail: &Transcript) -> bool {
+    pub(crate) fn later(&mut self, tail: &Transcript, rows: usize) -> bool {
         let Some(window) = &self.window else {
             return false;
         };
-        let after = window.sequence.saturating_sub(OVERLAP);
-        if after >= tail.before {
+        let overlap = window.sequence.saturating_sub(OVERLAP);
+        let blocks = window.blocks();
+        let after = blocks
+            .get(blocks.len().saturating_sub(rows + 1))
+            .map_or(overlap, |block| {
+                overlap.min(block.id.sequence.saturating_sub(1))
+            })
+            .max(window.before);
+        if after >= tail.before || window.sequence == tail.sequence {
             return true;
         }
         self.request(
             tail,
             after,
-            (after + HISTORY_WINDOW).min(tail.sequence),
+            (window.sequence + OVERLAP).min(tail.sequence),
             Position::Anchor,
         );
         false
@@ -155,7 +172,8 @@ impl History {
                             Direction::Later => (start, (start + HISTORY_WINDOW).min(end)),
                         };
                         let (window, preferences) =
-                            live::history(session.clone(), token.clone(), after, through).await?;
+                            live::history(session.clone(), token.clone(), after, through, None)
+                                .await?;
                         if window.blocks().iter().any(|block| {
                             Text::new(Layout::search_source(block, geometry))
                                 .matches(&query)

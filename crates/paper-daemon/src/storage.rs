@@ -578,7 +578,8 @@ impl Recovery {
                     monitor.progress = monitor.progress.or(previous.progress);
                     monitor.outcome = monitor.outcome.or_else(|| previous.outcome.clone());
                     if previous.status == MonitorStatus::Running
-                        && monitor.completion == Some(CompletionMode::Exit)
+                        && (monitor.expired.is_some()
+                            || monitor.completion == Some(CompletionMode::Exit))
                         && matches!(
                             monitor.status,
                             MonitorStatus::Exited | MonitorStatus::Failed

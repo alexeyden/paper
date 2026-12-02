@@ -363,6 +363,8 @@ pub(crate) struct Baseline {
     pub question: Option<paper_core::question::WaitingQuestion>,
     #[serde(default)]
     pub tasks: Vec<paper_core::monitor::Monitor>,
+    #[serde(default)]
+    pub schedule_count: usize,
     #[serde(skip)]
     pub history_windows: bool,
 }

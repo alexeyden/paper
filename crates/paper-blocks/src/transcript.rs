@@ -42,6 +42,13 @@ struct ToolLocation {
 }
 
 #[derive(Clone)]
+struct MonitorBlock {
+    index: usize,
+    name: String,
+    signalled: bool,
+}
+
+#[derive(Clone)]
 pub struct Transcript {
     pub session: SessionId,
     pub sequence: u64,
@@ -60,7 +67,7 @@ pub struct Transcript {
     todo_block: Option<usize>,
     goal_block: Option<usize>,
     goal: Option<paper_core::work::Goal>,
-    monitors: HashMap<MonitorId, usize>,
+    monitors: HashMap<MonitorId, MonitorBlock>,
     schedules: HashMap<ScheduleId, usize>,
     blocks: Vec<Block>,
     changed: Vec<usize>,
@@ -170,7 +177,7 @@ impl Transcript {
         ] {
             *index = index.and_then(|index| index.checked_sub(first));
         }
-        self.monitors.retain(|_, index| shift(index));
+        self.monitors.retain(|_, block| shift(&mut block.index));
         self.schedules.retain(|_, index| shift(index));
         self.tools.retain(|_, tool| shift(&mut tool.block));
         if self
@@ -276,6 +283,14 @@ impl Transcript {
                 source: paper_core::schedule::InputSource::Message { .. },
                 ..
             } => {}
+            Event::InputAccepted {
+                source: paper_core::schedule::InputSource::Monitor { .. },
+                ..
+            } => {
+                if let Some(turn) = turn {
+                    self.prompts.insert(turn.clone());
+                }
+            }
             Event::UserPrompt { text }
             | Event::PromptAccepted { text, .. }
             | Event::InputAccepted { text, .. } => {
@@ -329,10 +344,6 @@ impl Transcript {
                             source: paper_core::schedule::InputSource::Session { origin, .. },
                             ..
                         } => Some(format!("Session {}", origin.0)),
-                        Event::InputAccepted {
-                            source: paper_core::schedule::InputSource::Monitor { id, .. },
-                            ..
-                        } => Some(format!("Background task · {}", id.0)),
                         _ => None,
                     };
                     self.push(match label {
@@ -421,9 +432,9 @@ impl Transcript {
             Event::MonitorChanged(monitor) => {
                 use paper_core::monitor::MonitorStatus::*;
                 self.passage = None;
-                let state = match monitor.status {
+                let state = match monitor.task_status() {
                     Running => "Running",
-                    Exited => "Exited",
+                    Exited => "Completed",
                     Failed => "Failed",
                     Interrupted => "Interrupted",
                     Cancelled => "Cancelled",
@@ -442,14 +453,17 @@ impl Transcript {
                 if let Some(detail) = &monitor.detail {
                     details.push_str(&format!("\n{detail}"));
                 }
-                if let Some(&index) = self.monitors.get(&monitor.id) {
+                if let Some(block) = self.monitors.get(&monitor.id) {
+                    let index = block.index;
                     if let Content::Disclosure {
                         title: existing,
                         text,
                         ..
                     } = &mut self.blocks[index].content
                     {
-                        *existing = title;
+                        if !block.signalled {
+                            *existing = title;
+                        }
                         text.push_str(&details);
                     }
                     self.touch(index);
@@ -460,14 +474,36 @@ impl Transcript {
                         tone: Tone::Normal,
                         open: false,
                     });
-                    self.monitors.insert(monitor.id.clone(), index);
+                    self.monitors.insert(
+                        monitor.id.clone(),
+                        MonitorBlock {
+                            index,
+                            name: monitor.name.clone(),
+                            signalled: false,
+                        },
+                    );
                 }
             }
-            Event::MonitorProgress { .. }
-            | Event::MonitorTail { .. }
-            | Event::MonitorFinished { .. } => {}
+            Event::MonitorFinished { id, outcome } => {
+                if let Some(block) = self.monitors.get_mut(id).filter(|block| !block.signalled) {
+                    block.signalled = true;
+                    let index = block.index;
+                    if let Content::Disclosure { title, text, .. } = &mut self.blocks[index].content
+                    {
+                        let state = if outcome.ok { "Completed" } else { "Failed" };
+                        *title = format!("{} · {state}", block.name);
+                        if let Some(detail) = &outcome.detail {
+                            text.push('\n');
+                            text.push_str(detail);
+                        }
+                    }
+                    self.touch(index);
+                }
+            }
+            Event::MonitorProgress { .. } | Event::MonitorTail { .. } => {}
             Event::MonitorOutput { id, lines } => {
-                if let Some(&index) = self.monitors.get(id) {
+                if let Some(block) = self.monitors.get(id) {
+                    let index = block.index;
                     if let Content::Disclosure { text, .. } = &mut self.blocks[index].content {
                         for line in lines {
                             text.push_str(&format!(
@@ -595,6 +631,7 @@ impl Transcript {
             | Event::RoundCommitted { .. }
             | Event::OpenAiReplay { .. }
             | Event::ContextCalibrated { .. }
+            | Event::ScheduleCount { .. }
             | Event::ContextCompacted { .. } => {}
             Event::Usage(usage) => self.usage = Some(usage.clone()),
             Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {

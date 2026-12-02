@@ -2400,3 +2400,99 @@ async fn interactive_help_preserves_session_and_receives_peer_messages() {
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
+
+#[tokio::test]
+async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
+    let cli = cli_binary();
+    let env = Env::new();
+    let at = "2026-11-22T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let clock = Arc::new(std::sync::Mutex::new(at));
+    let move_clock = clock.clone();
+    let server = Server::bind(
+        &env.socket(),
+        env.paper_state(),
+        "scripted".into(),
+        Arc::new(GatedProvider(Arc::new(tokio::sync::Semaphore::new(2)))),
+        1,
+        vec![],
+    )
+    .unwrap()
+    .with_clock(move || *move_clock.lock().unwrap());
+    let shutdown = CancellationToken::new();
+    let serve = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let session = m3::create(&env).await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let open = || {
+        let mut command = env.command(cli);
+        command.args(["attach", session.as_str().unwrap()]);
+        pty::Pty::spawn(command, 100, 24)
+    };
+    let mut first = open();
+    first.probe(b"").await;
+    first
+        .until("initial sheet", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+
+    let monitor = rpc.call("shell.monitor", json!({
+        "session_id":session, "action":"start", "name":"unrelated monitor", "command":"exec sleep 60",
+    })).await;
+    assert!(monitor["result"]["id"].is_string(), "{monitor}");
+    let once = rpc.call("schedule.create", json!({
+        "session_id":session, "kind":"once", "at":at + chrono::Duration::seconds(15), "prompt":"One-time action",
+    })).await;
+    let cron = rpc.call("schedule.create", json!({
+        "session_id":session, "kind":"cron", "cron":"* * * * *", "timezone":"UTC", "prompt":"Recurring action",
+    })).await;
+    let once = once["result"]["id"].as_str().unwrap();
+    let cron = cron["result"]["id"].as_str().unwrap();
+    let both = |pty: &pty::Pty| {
+        pty.screen
+            .text("chrome", "1 active monitor · 2 scheduled actions")
+    };
+    first.until("both pending schedules", both).await;
+    first.send(b"/quit\r").await;
+    verify_pty_exit(first).await;
+
+    let mut resumed = open();
+    resumed.probe(b"").await;
+    resumed.until("both scheduled actions restored", both).await;
+    for (offset, id, prompt) in [
+        (15, once, "One-time action"),
+        (60, cron, "Recurring action"),
+    ] {
+        *clock.lock().unwrap() = at + chrono::Duration::seconds(offset);
+        let turn = m3::wait_for(&env, &session, |record| matches!(&record.event,
+            Event::InputAccepted { source: paper_core::schedule::InputSource::Schedule {schedule_id, ..}, .. }
+            if schedule_id.0 == id
+        )).await.turn_id;
+        m3::wait_for(&env, &session, |record| {
+            record.turn_id == turn && matches!(record.event, Event::TurnCompleted(_))
+        })
+        .await;
+        resumed
+            .until("one recurring schedule remains", |pty| {
+                pty.screen
+                    .text("chrome", "Ready · 1 active monitor · 1 scheduled action")
+                    && pty.screen.text("sheet", prompt)
+            })
+            .await;
+    }
+
+    let deleted = rpc
+        .call("schedule.delete", json!({"session_id":session,"id":cron}))
+        .await;
+    assert_eq!(deleted["result"]["deleted"], true);
+    resumed
+        .until("only the monitor count remains", |pty| {
+            pty.screen.text("chrome", "Ready · 1 active monitor")
+                && !pty.screen.text("chrome", "scheduled action")
+        })
+        .await;
+    resumed.send(b"/quit\r").await;
+    verify_pty_exit(resumed).await;
+    shutdown.cancel();
+    serve.await.unwrap().unwrap();
+}

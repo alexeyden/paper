@@ -52,6 +52,7 @@ pub struct Opened {
     pub cursor_token: Option<SessionId>,
     pub history_windows: bool,
     pub tasks: Vec<paper_core::monitor::Monitor>,
+    pub schedule_count: usize,
 }
 
 enum Pending {
@@ -208,6 +209,7 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
                 cursor_token: None,
                 history_windows: false,
                 tasks: Vec::new(),
+                schedule_count: 0,
             },
         ));
     }
@@ -225,6 +227,7 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
             cursor_token: Some(baseline.cursor_token),
             history_windows: baseline.history_windows,
             tasks: baseline.tasks,
+            schedule_count: baseline.schedule_count,
         },
     ))
 }

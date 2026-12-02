@@ -152,6 +152,12 @@ To report transfer progress, a monitored command can print
 indeterminate transfer. The assistant can also report observed counts using
 the monitor's task ID. The task list and vstatus use the same progress.
 
+When starting a monitor, the assistant can set `max_runtime_secs`,
+`inactivity_timeout_secs`, or both. The runtime limit includes retries.
+Subprocess output, WebSocket data messages, and advancing progress restart
+the inactivity timer. The first limit reached stops the monitor, and
+`/tasks` shows which limit expired.
+
 Paper wakes the owning session once when a monitored command completes or
 fails. For a long-lived watcher, use `/monitor watch` or set
 `completion = "signal"` in the monitor tool call. A watcher can report the

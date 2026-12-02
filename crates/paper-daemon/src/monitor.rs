@@ -9,7 +9,7 @@ use paper_core::{
     monitor::{CompletionMode, Monitor, MonitorLine, MonitorStatus, Progress},
     rpc::RpcError,
 };
-use paper_tools::monitor::{RecentOutput, Source, Updates};
+use paper_tools::monitor::{Activity, Limits, RecentOutput, Source, Updates};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -33,6 +33,7 @@ struct Job {
     session: SessionId,
     cancel: CancellationToken,
     recent: RecentOutput,
+    activity: Activity,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +60,8 @@ struct Request {
     bytes: Option<u64>,
     total: Option<u64>,
     completion: Option<CompletionMode>,
+    max_runtime_secs: Option<u32>,
+    inactivity_timeout_secs: Option<u32>,
 }
 
 impl Session {
@@ -74,6 +77,18 @@ impl Session {
             .ok_or_else(|| invalid("Daemon is stopping"))?;
         let monitors = &owner.monitors;
         let session = self.stored.meta.id.clone();
+        let limits = Limits {
+            max_runtime: monitor_duration(request.max_runtime_secs, "max_runtime_secs")?,
+            inactivity: monitor_duration(
+                request.inactivity_timeout_secs,
+                "inactivity_timeout_secs",
+            )?,
+        };
+        if !matches!(request.action, Action::Start)
+            && (limits.max_runtime.is_some() || limits.inactivity.is_some())
+        {
+            return Err(invalid("Monitor limits apply only when starting a task"));
+        }
         match request.action {
             Action::Tasks => Ok(json!({"tasks":self.stored.tasks()})),
             Action::Inspect => {
@@ -200,6 +215,7 @@ impl Session {
                     progress: None,
                     completion: Some(completion),
                     outcome: None,
+                    expired: None,
                     status: MonitorStatus::Running,
                     exit_code: None,
                     detail: None,
@@ -210,12 +226,14 @@ impl Session {
                 self.append(turn, Event::MonitorChanged(monitor.clone()))?;
                 let cancel = monitors.stop.child_token();
                 let recent = RecentOutput::default();
+                let activity = Activity::new(limits);
                 jobs.insert(
                     id,
                     Job {
                         session: session.clone(),
                         cancel: cancel.clone(),
                         recent: recent.clone(),
+                        activity: activity.clone(),
                     },
                 );
                 let state = owner.clone();
@@ -230,7 +248,7 @@ impl Session {
                 monitors.tasks.spawn(async move {
                     let (output, mut lines) = mpsc::channel(64);
                     let (updates_tx, mut updates_rx) = watch::channel(Updates::default());
-                    let run = paper_tools::monitor::run(monitor, source, cwd.as_ref(), path.as_deref(), retry, cancel, output, updates_tx, recent.clone());
+                    let run = paper_tools::monitor::run(monitor, source, cwd.as_ref(), path.as_deref(), retry, cancel, output, updates_tx, recent.clone(), activity);
                     tokio::pin!(run);
                     let mut pending = Vec::new();
                     let tick = tokio::time::sleep(Duration::from_millis(100));
@@ -291,6 +309,11 @@ impl Session {
                 .is_some_and(|old| old == progress || old.bytes > progress.bytes)
         {
             return Ok(false);
+        }
+        if let Some(owner) = self.owner.upgrade() {
+            if let Some(job) = owner.monitors.jobs.lock().expect("monitor jobs").get(&id) {
+                job.activity.progress(progress.bytes);
+            }
         }
         self.append(None, Event::MonitorProgress { id, progress })?;
         Ok(true)
@@ -386,6 +409,16 @@ impl State {
             reply,
         })
         .await
+    }
+}
+
+fn monitor_duration(seconds: Option<u32>, field: &str) -> Result<Option<Duration>, RpcError> {
+    match seconds {
+        Some(0) => Err(invalid(format!(
+            "{field} must be a positive number of seconds"
+        ))),
+        Some(seconds) => Ok(Some(Duration::from_secs(u64::from(seconds)))),
+        None => Ok(None),
     }
 }
 

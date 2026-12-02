@@ -352,6 +352,7 @@ async fn websocket_monitor_reconnects_and_cancel_stops_backoff() {
                 completion: None,
                 outcome: None,
                 status: MonitorStatus::Running,
+                expired: None,
                 exit_code: None,
                 detail: None,
                 dropped_bytes: 0,
@@ -365,6 +366,7 @@ async fn websocket_monitor_reconnects_and_cancel_stops_backoff() {
             sender,
             tokio::sync::watch::channel(Default::default()).0,
             Default::default(),
+            paper_tools::monitor::Activity::new(Default::default()),
         )
         .await
     });

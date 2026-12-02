@@ -1,7 +1,7 @@
 use crate::shell;
 use futures_util::StreamExt;
 use paper_core::monitor::{
-    Completion, CompletionMode, Monitor, MonitorLine, MonitorStatus, Progress,
+    Completion, CompletionMode, Limit, Monitor, MonitorLine, MonitorStatus, Progress,
 };
 use std::{
     collections::VecDeque,
@@ -14,10 +14,12 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     sync::{mpsc, watch},
+    time::{sleep_until, Instant},
 };
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_util::sync::CancellationToken;
 
+const PROGRESS_PREFIX: &[u8] = b"PAPER_PROGRESS ";
 const MAX_LINE: usize = 4096;
 const MAX_RETAINED: usize = 128 * 1024;
 const MAX_LINES: usize = 512;
@@ -35,6 +37,86 @@ pub struct Updates {
     pub completion: Option<Completion>,
 }
 
+#[derive(Clone)]
+pub struct Activity {
+    updates: watch::Sender<(Instant, u64)>,
+    start: Instant,
+    limits: Limits,
+}
+
+impl Activity {
+    pub fn new(limits: Limits) -> Self {
+        let start = Instant::now();
+        Self {
+            updates: watch::channel((start, 0)).0,
+            start,
+            limits,
+        }
+    }
+
+    fn observed(&self) {
+        self.record(None);
+    }
+
+    pub fn progress(&self, bytes: u64) {
+        self.record(Some(bytes));
+    }
+
+    fn record(&self, bytes: Option<u64>) {
+        if let Some(inactivity) = self.limits.inactivity {
+            self.updates.send_if_modified(|(last, highest)| {
+                let now = Instant::now();
+                if now >= *last + inactivity || bytes.is_some_and(|bytes| bytes <= *highest) {
+                    return false;
+                }
+                if let Some(bytes) = bytes {
+                    *highest = bytes;
+                }
+                *last = now;
+                true
+            });
+        }
+    }
+
+    async fn expired(&self) -> Limit {
+        let mut updates = self.updates.subscribe();
+        let runtime = self
+            .limits
+            .max_runtime
+            .map(|duration| self.start + duration);
+        loop {
+            let last = updates.borrow_and_update().0;
+            let deadline = runtime
+                .map(|at| (at, Limit::MaxRuntime))
+                .into_iter()
+                .chain(
+                    self.limits
+                        .inactivity
+                        .map(|duration| (last + duration, Limit::Inactivity)),
+                )
+                .min_by_key(|(at, _)| *at);
+            let Some((at, limit)) = deadline else {
+                return std::future::pending().await;
+            };
+            if at <= Instant::now()
+                && (limit == Limit::MaxRuntime || !updates.has_changed().unwrap_or(false))
+            {
+                return limit;
+            }
+            tokio::select! {
+                _ = updates.changed() => {}
+                _ = sleep_until(at) => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Limits {
+    pub max_runtime: Option<Duration>,
+    pub inactivity: Option<Duration>,
+}
+
 pub async fn run(
     mut monitor: Monitor,
     source: Source,
@@ -45,9 +127,11 @@ pub async fn run(
     output: mpsc::Sender<MonitorLine>,
     updates: watch::Sender<Updates>,
     recent: RecentOutput,
+    activity: Activity,
 ) -> Monitor {
     let mut capture = Capture {
         output,
+        activity: activity.clone(),
         updates,
         signal_completion: monitor.completion == Some(CompletionMode::Signal),
         recent,
@@ -57,11 +141,57 @@ pub async fn run(
         dropped_bytes: 0,
         notice_sent: false,
     };
+    let expired = {
+        let work = supervise(
+            &mut monitor,
+            &source,
+            cwd,
+            path,
+            retry,
+            &cancel,
+            &mut capture,
+        );
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            limit = activity.expired() => {
+                if cancel.is_cancelled() {
+                    work.await;
+                    None
+                } else {
+                    cancel.cancel();
+                    work.await;
+                    Some(limit)
+                }
+            }
+            () = &mut work => None,
+        }
+    };
+    if let Some(limit) = expired {
+        monitor.status = MonitorStatus::Failed;
+        monitor.expired = Some(limit);
+        monitor.exit_code = None;
+        monitor.detail = Some(limit.detail().into());
+    }
+    monitor.dropped_bytes = capture.dropped_bytes;
+    monitor.dropped_lines = capture.dropped_lines;
+    monitor
+}
+
+async fn supervise(
+    monitor: &mut Monitor,
+    source: &Source,
+    cwd: &Path,
+    path: Option<&OsStr>,
+    retry: bool,
+    cancel: &CancellationToken,
+    capture: &mut Capture,
+) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        let result = match &source {
-            Source::Shell(script) => command(cwd, path, script, &cancel, &mut capture).await,
-            Source::WebSocket(url) => websocket(url, &cancel, &mut capture).await,
+        let result = match source {
+            Source::Shell(script) => command(cwd, path, script, cancel, capture).await,
+            Source::WebSocket(url) => websocket(url, cancel, capture).await,
         };
         match result {
             _ if cancel.is_cancelled() => {
@@ -93,12 +223,10 @@ pub async fn run(
         monitor.exit_code = None;
         monitor.detail = None;
     }
-    monitor.dropped_bytes = capture.dropped_bytes;
-    monitor.dropped_lines = capture.dropped_lines;
-    monitor
 }
 
 struct Capture {
+    activity: Activity,
     output: mpsc::Sender<MonitorLine>,
     updates: watch::Sender<Updates>,
     signal_completion: bool,
@@ -118,6 +246,7 @@ impl Capture {
                 .filter(|_| self.signal_completion)
             {
                 if let Ok(completion) = serde_json::from_slice::<Completion>(frame) {
+                    self.activity.observed();
                     self.updates.send_if_modified(|update| {
                         if update.completion.is_some() {
                             return false;
@@ -128,9 +257,10 @@ impl Capture {
                     return;
                 }
             }
-            if let Some(frame) = bytes.strip_prefix(b"PAPER_PROGRESS ") {
+            if let Some(frame) = bytes.strip_prefix(PROGRESS_PREFIX) {
                 if let Ok(progress) = serde_json::from_slice::<Progress>(frame) {
                     if progress.valid() {
+                        self.activity.progress(progress.bytes);
                         self.updates
                             .send_modify(|update| update.progress = Some(progress));
                         return;
@@ -138,6 +268,7 @@ impl Capture {
                 }
             }
         }
+        self.activity.observed();
         self.notice();
         let text = String::from_utf8_lossy(bytes);
         let mut end = text.len().min(MAX_LINE);
@@ -209,6 +340,12 @@ impl Line {
                 );
                 self.bytes.clear();
                 self.omitted = 0;
+            } else if self.omitted > 0
+                || !(PROGRESS_PREFIX.starts_with(&self.bytes)
+                    || self.bytes.starts_with(PROGRESS_PREFIX))
+            {
+                // A subprocess can stay active without ever writing a newline.
+                capture.activity.observed();
             }
         }
     }
@@ -310,6 +447,7 @@ async fn websocket(
         };
         match message {
             Some(Ok(Message::Text(text))) => {
+                capture.activity.observed();
                 for line in text.split('\n') {
                     let take = line.len().min(MAX_LINE);
                     capture.push(
@@ -319,6 +457,7 @@ async fn websocket(
                     );
                 }
             }
+            Some(Ok(Message::Binary(_))) => capture.activity.observed(),
             Some(Ok(Message::Close(_))) | None => {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,

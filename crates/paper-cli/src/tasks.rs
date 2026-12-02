@@ -157,6 +157,9 @@ impl Tasks {
 }
 
 pub(crate) fn label(task: &Monitor) -> String {
+    if let Some(limit) = task.expired {
+        return limit.detail().into();
+    }
     match task.task_status() {
         MonitorStatus::Running => match task.progress {
             Some(p) => match p.percent() {

@@ -281,6 +281,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                             opened.transcript.sequence, opened.cursor_token));
                         app.transcript = opened.transcript;
                         app.tasks.replace(opened.tasks);
+                        app.schedule_count = opened.schedule_count;
                         app.history.reset(history_token, app.transcript.before);
                         app.preferences(&opened.preferences);
                         app.setup = None;
@@ -352,6 +353,7 @@ fn attach(config: UiConfig, caps: Caps, client: Client, opened: live::Opened) ->
     );
     let mut app = App::new(opened.transcript, config, caps);
     app.tasks.replace(opened.tasks);
+    app.schedule_count = opened.schedule_count;
     app.history.reset(history_token, app.transcript.before);
     app.preferences(&opened.preferences);
     (app, live)
@@ -647,6 +649,7 @@ impl Element {
 struct App {
     transcript: Transcript,
     tasks: Tasks,
+    schedule_count: usize,
     history: History,
     composer: Composer,
     prompt_top: usize,
@@ -695,6 +698,7 @@ impl App {
         Self {
             transcript,
             tasks: Tasks::default(),
+            schedule_count: 0,
             history: History::default(),
             composer: Composer::default(),
             prompt_top: 0,
@@ -852,6 +856,7 @@ impl App {
                         self.transcript = opened.transcript;
                         self.tasks = Tasks::default();
                         self.tasks.replace(opened.tasks);
+                        self.schedule_count = opened.schedule_count;
                         self.history.reset(
                             opened.cursor_token.filter(|_| opened.history_windows),
                             self.transcript.before,
@@ -902,6 +907,7 @@ impl App {
             Message::Reconnected(baseline) => {
                 self.connected = true;
                 self.tasks.replace(baseline.tasks);
+                self.schedule_count = baseline.schedule_count;
                 self.transcript.status = baseline.status;
                 self.transcript.active = baseline.active_turn_id;
                 if baseline.history_windows {
@@ -957,6 +963,11 @@ impl App {
                 }
                 self.transcript.apply(&record)?;
                 self.tasks.event(&record.event);
+                match record.event {
+                    Event::ScheduleCount { count } => self.schedule_count = count,
+                    Event::SessionArchive { archived: true } => self.schedule_count = 0,
+                    _ => {}
+                }
                 if matches!(record.event, Event::TurnCompleted(_) | Event::TurnFailed(_)) {
                     if let Some(completed_turn) = record.turn_id {
                         match &mut self.turn {
@@ -2820,14 +2831,17 @@ impl App {
                 _ => "Ready",
             }
         };
-        let monitors = self.tasks.active_monitors();
-        let status = if monitors == 0 {
-            status.to_owned()
-        } else {
-            let separator = if status.is_empty() { "" } else { " · " };
-            let suffix = if monitors == 1 { "" } else { "s" };
-            format!("{status}{separator}{monitors} active monitor{suffix}")
-        };
+        let mut status = status.to_owned();
+        for (count, label) in [
+            (self.tasks.active_monitors(), "active monitor"),
+            (self.schedule_count, "scheduled action"),
+        ] {
+            if count > 0 {
+                let separator = if status.is_empty() { "" } else { " · " };
+                let suffix = if count == 1 { "" } else { "s" };
+                status.push_str(&format!("{separator}{count} {label}{suffix}"));
+            }
+        }
         let details = if self.history.loading() {
             Some("Loading session history…")
         } else {

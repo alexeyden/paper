@@ -236,3 +236,46 @@ fn groups_consecutive_calls_without_moving_late_results_after_conversation() {
     assert_eq!(second.calls[0].status, ToolStatus::Unknown);
     assert_eq!(second.calls[0].preview.as_deref(), Some("other.txt"));
 }
+
+#[test]
+fn monitor_wake_updates_the_task_without_showing_an_agent_prompt() {
+    let template = records(include_str!("../../paper-session/tests/fixtures/m0.jsonl")).remove(0);
+    for signal in [false, true] {
+        let mut view = Transcript::new(template.session_id.clone());
+        let id = "mon_fixture";
+        let mut task = json!({"version":1,"id":id,"name":"Stage recovery","status":"running",
+            "completion":if signal {"signal"} else {"exit"}, "dropped_bytes":0,"dropped_lines":0});
+        let apply = |view: &mut Transcript, kind, data| {
+            let event = serde_json::from_value(json!({"type":kind,"data":data})).unwrap();
+            view.apply(&Record {
+                seq: view.sequence + 1,
+                event,
+                ..template.clone()
+            })
+            .unwrap();
+        };
+        apply(&mut view, "monitor.changed", task.clone());
+        if signal {
+            apply(
+                &mut view,
+                "monitor.finished",
+                json!({"id":id,"outcome":{"ok":true,"detail":"ready"}}),
+            );
+            // The watcher process can exit with its own status after reporting success.
+            task["status"] = json!("failed");
+        } else {
+            task["status"] = json!("exited");
+        }
+        apply(&mut view, "monitor.changed", task);
+        apply(
+            &mut view,
+            "input.accepted",
+            json!({"submission_id":"wake","text":"internal wake instructions",
+            "source":{"kind":"monitor","id":id,"intended_at":template.at}}),
+        );
+        assert_eq!(view.blocks().len(), 1);
+        assert!(
+            matches!(&view.blocks()[0].content, Content::Disclosure { title, .. } if title == "Stage recovery · Completed")
+        );
+    }
+}

@@ -45,6 +45,22 @@ impl Progress {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Limit {
+    MaxRuntime,
+    Inactivity,
+}
+
+impl Limit {
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::MaxRuntime => "Maximum runtime expired",
+            Self::Inactivity => "Inactivity timeout expired",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Monitor {
     pub version: u32,
@@ -58,6 +74,8 @@ pub struct Monitor {
     pub completion: Option<CompletionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Completion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<Limit>,
     pub status: MonitorStatus,
     pub exit_code: Option<i32>,
     pub detail: Option<String>,
@@ -67,6 +85,9 @@ pub struct Monitor {
 
 impl Monitor {
     pub fn task_status(&self) -> MonitorStatus {
+        if self.expired.is_some() {
+            return MonitorStatus::Failed;
+        }
         self.outcome.as_ref().map_or(self.status, |outcome| {
             if outcome.ok {
                 MonitorStatus::Exited

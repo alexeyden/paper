@@ -24,6 +24,7 @@ pub struct ScheduleListing {
 pub struct FiringBatch {
     pub scanned: usize,
     pub failures: Vec<ScheduleFailure>,
+    pub count_changed_sessions: std::collections::HashSet<SessionId>,
 }
 
 struct ScheduleRow {
@@ -181,6 +182,14 @@ impl Catalog {
         Ok(self.schedule_listing(session)?.schedules)
     }
 
+    pub fn schedule_count(&self, session: &SessionId) -> rusqlite::Result<usize> {
+        self.0.query_row(
+            "SELECT count(*) FROM schedules WHERE session_id=?1 AND failure IS NULL",
+            [&session.0],
+            |row| row.get(0),
+        )
+    }
+
     pub fn schedule_listing(&self, session: &SessionId) -> rusqlite::Result<ScheduleListing> {
         let mut stmt = self.0.prepare(
             "SELECT id,session_id,due,goal_id,payload,failure,missed_at_startup
@@ -249,6 +258,7 @@ impl Catalog {
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut failures = Vec::new();
+        let mut count_changed_sessions = std::collections::HashSet::new();
         for row in &rows {
             let prepared = (|| {
                 let schedule = row.decode()?;
@@ -270,6 +280,7 @@ impl Catalog {
                         "UPDATE schedules SET failure=?2 WHERE id=?1",
                         params![row.id.0, failure.error],
                     )?;
+                    count_changed_sessions.insert(row.session_id.clone());
                     failures.push(failure);
                     continue;
                 }
@@ -289,12 +300,14 @@ impl Catalog {
                 )?;
             } else {
                 tx.execute("DELETE FROM schedules WHERE id=?1", [&schedule.id.0])?;
+                count_changed_sessions.insert(row.session_id.clone());
             }
         }
         tx.commit()?;
         Ok(FiringBatch {
             scanned: rows.len(),
             failures,
+            count_changed_sessions,
         })
     }
 

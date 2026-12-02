@@ -97,6 +97,7 @@ pub(crate) enum Command {
     },
     Drain(TurnId, bool, oneshot::Sender<Result<Vec<String>, RpcError>>),
     CheckWaiting(Reply),
+    RefreshScheduleCount(Reply),
     MonitorEvent {
         event: Event,
         reply: Reply,
@@ -703,6 +704,9 @@ impl Session {
                 };
                 let _ = reply.send(result);
             }
+            Command::RefreshScheduleCount(reply) => {
+                let _ = reply.send(self.refresh_schedule_count().map(|()| json!(null)));
+            }
             Command::CheckWaiting(reply) => {
                 let result = sender
                     .upgrade()
@@ -876,6 +880,7 @@ impl Session {
             "active_turn_id": self.active.as_ref().map(|active| &active.id).or_else(|| self.stored.waiting().map(|(turn, _)| turn)),
             "question": self.stored.waiting().map(|(_, waiting)| &waiting.question),
             "tasks": if paged { self.stored.tasks() } else { Vec::new() },
+            "schedule_count": self.schedule_count()?,
             "metadata": self.stored.meta, "preferences": preferences,
             "status": self.stored.meta.status,
             "events":events
@@ -1294,6 +1299,7 @@ impl Session {
                 }
                 | Event::ContextCompacted { .. }
         );
+        let schedules = matches!(event, Event::ScheduleChanged { .. } | Event::GoalChanged(_));
         let memory = matches!(event, Event::ContextCompacted { .. });
         let result = (|| {
             let record =
@@ -1330,6 +1336,9 @@ impl Session {
                     "session.event",
                     json!(public_record(record.clone())),
                 ));
+                if schedules {
+                    self.refresh_schedule_count()?;
+                }
                 Ok(record)
             }
             Err(error) => {
@@ -1474,6 +1483,22 @@ impl Session {
         })();
         let _ = std::fs::remove_dir_all(staging);
         result.map_err(storage_error)
+    }
+
+    fn schedule_count(&self) -> Result<usize, RpcError> {
+        self.catalog
+            .lock()
+            .expect("catalog")
+            .schedule_count(&self.stored.meta.id)
+            .map_err(storage_error)
+    }
+
+    fn refresh_schedule_count(&mut self) -> Result<(), RpcError> {
+        let count = self.schedule_count()?;
+        if !self.stored.meta.archived {
+            self.append(None, Event::ScheduleCount { count })?;
+        }
+        Ok(())
     }
 
     fn publish(&mut self, value: Value) {

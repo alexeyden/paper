@@ -226,6 +226,8 @@ pub enum Event {
         id: crate::ids::ScheduleId,
         schedule: Option<crate::schedule::Schedule>,
     },
+    #[serde(rename = "schedule.count")]
+    ScheduleCount { count: usize },
     #[serde(rename = "monitor.changed")]
     MonitorChanged(crate::monitor::Monitor),
     #[serde(rename = "monitor.progress")]

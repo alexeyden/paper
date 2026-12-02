@@ -1340,6 +1340,11 @@ impl State {
                             failure.id.0, failure.session_id.0, failure.error
                         );
                     }
+                    for id in &batch.count_changed_sessions {
+                        if let Ok(sender) = self.session(id) {
+                            let _ = forward(&sender, Command::RefreshScheduleCount).await;
+                        }
+                    }
                     batch.scanned == 32
                 }
                 Err(error) => {

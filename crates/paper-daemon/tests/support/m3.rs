@@ -1373,3 +1373,81 @@ async fn oversized_free_text_stays_editable_until_it_fits_the_byte_limit() {
     );
     stop(daemon).await;
 }
+
+#[tokio::test]
+async fn monitor_limits_stop_jobs_and_report_each_expiration_once() {
+    let env = Env::new();
+    let reply =
+        || Response::Stream(choice(json!({"content":"Task expired."}), None) + &done("stop"));
+    let (url, provider) = mock(vec![reply(), reply()]).await;
+    let daemon = env.daemon(&url).await;
+    let session = create(&env).await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+
+    let invalid = rpc.call("shell.monitor", json!({
+        "session_id":session,"action":"start","name":"zero limit","command":"true","max_runtime_secs":0
+    })).await;
+    assert!(invalid["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("max_runtime_secs"));
+
+    let quiet = rpc.call("shell.monitor", json!({
+        "session_id":session, "action":"start", "name":"stalled transfer", "completion":"signal",
+        "inactivity_timeout_secs":1, "max_runtime_secs":4, "retry":true,
+        "command":r#"while true; do printf '%s\n' 'PAPER_PROGRESS {"bytes":1}'; sleep .1; done"#
+    })).await["result"]["id"].as_str().unwrap().to_owned();
+    let active = rpc.call("shell.monitor", json!({
+        "session_id":session, "action":"start", "name":"active transfer",
+        "inactivity_timeout_secs":1, "max_runtime_secs":2, "retry":true,
+        "command":r#"i=0; while true; do i=$((i + 1)); printf 'PAPER_PROGRESS {"bytes":%s}\n' "$i"; sleep .1; done"#
+    })).await["result"]["id"].as_str().unwrap().to_owned();
+
+    for (id, reason, detail) in [
+        (quiet, "inactivity", "Inactivity timeout expired"),
+        (active, "max_runtime", "Maximum runtime expired"),
+    ] {
+        wait_for(&env, &session, |record| {
+            matches!(&record.event,
+                Event::MonitorChanged(task) if task.id.0 == id && task.expired.is_some()
+            )
+        })
+        .await;
+        let reply = rpc
+            .call(
+                "shell.monitor",
+                json!({
+                    "session_id":session, "action":"inspect", "id":id
+                }),
+            )
+            .await;
+        assert_eq!(reply["result"]["task"]["expired"], reason);
+        assert_eq!(reply["result"]["task"]["detail"], detail);
+        assert_eq!(reply["result"]["task"]["status"], "failed");
+        wait_for(&env, &session, |record| {
+            matches!(&record.event,
+                Event::InputAccepted {
+                    source:paper_core::schedule::InputSource::Monitor {id: monitor, ..}, text, ..
+                } if monitor.0 == id && text.contains(detail)
+            )
+        })
+        .await;
+    }
+
+    assert_eq!(provider.await.unwrap().len(), 2);
+    let records = Journal::read_path_after(&journal_path(&env, &session), 0).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(
+                &record.event,
+                Event::InputAccepted {
+                    source: paper_core::schedule::InputSource::Monitor { .. },
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    stop(daemon).await;
+}

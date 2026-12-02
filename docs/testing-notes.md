@@ -309,3 +309,19 @@ Terminal tests cover wrapping after resize, the scrollbar at ten and eleven rows
 Show a compact count such as `1 active monitor` or `2 active monitors` in the session status line. Keep it visible while the assistant is idle and while the user scrolls. Derive the count from the current session’s task state and hide it when the last monitor stops. The existing `/tasks` view provides names and details.
 
 The terminal test starts two monitors on an idle sheet, reopens the session, and verifies that the count drops to one on exit and disappears when the remaining monitor is cancelled.
+
+## 44. Let the model set monitor runtime and inactivity limits
+
+**Feature request · Closed**
+
+The model can pass either or both of `max_runtime_secs` and `inactivity_timeout_secs` to `shell.monitor` when starting a task. The runtime limit includes retries. Subprocess output, WebSocket data messages, and advancing progress reset the inactivity timer. Status polls and repeated progress values leave the deadline unchanged.
+
+The first limit reached stops the task, ends retries, and records the reason in `/tasks`. Expiration uses the owning session's existing one-time task notification. A regression test covers a stalled transfer reporting the same progress and an active transfer that reaches its maximum runtime.
+
+## 45. Show active scheduled actions in the session status line
+
+**Feature request · Closed**
+
+The status line shows the current session’s pending one-time actions and active recurring schedules alongside its monitor count. The count survives resume, stays visible while scrolling, and disappears at zero. Use `/cron list` for details.
+
+A terminal regression test uses a controlled clock to verify that the count drops when a one-time action fires, stays steady when a recurring schedule fires, and disappears when the recurring schedule is deleted.

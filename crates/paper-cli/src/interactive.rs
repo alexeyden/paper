@@ -105,10 +105,15 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
         Err(error)
             if !show_picker
                 && name.is_none()
-                && (startup.created.is_some() || setup_error(&error)) =>
+                && (startup.created.is_some()
+                    || setup_error(&error)
+                    || last_model_unavailable(&error)) =>
         {
             let mut app = App::new(Transcript::new(SessionId::fresh()), config, caps);
             app.notice = Some(setup_notice(&startup, &error));
+            if last_model_unavailable(&error) {
+                app.login = Some(Login::available_models());
+            }
             app.setup = Some(startup);
             app.connected = false;
             (app, None)
@@ -285,6 +290,9 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     }
                     Err(error) => {
                         app.notice = Some(setup_notice(&startup, &error));
+                        if last_model_unavailable(&error) {
+                            app.login = Some(Login::available_models());
+                        }
                         app.setup = Some(startup);
                     }
                 }
@@ -347,6 +355,16 @@ fn attach(config: UiConfig, caps: Caps, client: Client, opened: live::Opened) ->
     app.history.reset(history_token, app.transcript.before);
     app.preferences(&opened.preferences);
     (app, live)
+}
+
+fn last_model_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<RemoteError>().is_some_and(|error| {
+        error
+            .0
+            .data
+            .as_ref()
+            .is_some_and(|data| data["kind"] == "last_model_unavailable")
+    })
 }
 
 fn setup_error(error: &anyhow::Error) -> bool {

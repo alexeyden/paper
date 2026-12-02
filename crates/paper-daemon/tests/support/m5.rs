@@ -580,3 +580,103 @@ async fn scheduled_goal_charges_zero_for_http_rejection_but_estimates_after_ambi
         serve.await.unwrap().unwrap();
     }
 }
+
+#[tokio::test]
+async fn startup_reuses_a_successful_model_and_offers_replacements_when_removed() {
+    let env = Env::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        for available in [true, false, false] {
+            if available {
+                let (socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+                let mut socket = BufReader::new(socket);
+                let request = read_request(&mut socket, "POST /v1/responses HTTP/1.1\r\n").await;
+                assert_eq!(request["model"], "gpt-remembered");
+                send_sse(socket.get_mut(), &answer("First response")).await;
+                socket.get_mut().write_all(b"0\r\n\r\n").await.unwrap();
+            }
+            let (socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            }
+            let model = if available {
+                "gpt-remembered"
+            } else {
+                "gpt-replacement"
+            };
+            let body = json!({"data":[{"id":model}]}).to_string();
+            socket.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+            ).as_bytes()).await.unwrap();
+            if available {
+                let (socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+                let mut socket = BufReader::new(socket);
+                let request = read_request(&mut socket, "POST /v1/responses HTTP/1.1\r\n").await;
+                assert_eq!(request["model"], "gpt-remembered");
+                send_sse(socket.get_mut(), &answer("Remembered response")).await;
+                socket.get_mut().write_all(b"0\r\n\r\n").await.unwrap();
+            }
+        }
+    });
+    let daemon = daemon(&env, "http://127.0.0.1:1/v1/", &url, "deepseek").await;
+    let first = output(
+        env.command(cli_binary())
+            .args(["--model", "openai/gpt-remembered", "-p", "First prompt"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(first.status.success(), "{first:?}");
+
+    let mut terminal = interactive::pty::Pty::spawn(env.command(cli_binary()), 120, 32);
+    terminal.probe(b"").await;
+    terminal
+        .until("startup picker", |pty| {
+            pty.screen.text("chrome", "New session")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("remembered session", |pty| {
+            pty.screen.text("chrome", "Session ready")
+        })
+        .await;
+    terminal.send(b"Second prompt\r").await;
+    terminal
+        .until("reply on remembered model", |pty| {
+            pty.contains_raw(b"Remembered response")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    interactive::verify_pty_exit(terminal).await;
+
+    let mut terminal = interactive::pty::Pty::spawn(env.command(cli_binary()), 120, 32);
+    terminal.probe(b"").await;
+    terminal
+        .until("startup picker", |pty| {
+            pty.screen.text("chrome", "New session")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("replacement model", |pty| {
+            pty.screen.text("chrome", "openai/gpt-replacement")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("replacement session", |pty| {
+            pty.screen.text("chrome", "Session ready")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    interactive::verify_pty_exit(terminal).await;
+    fixture.await.unwrap();
+    stop(daemon).await;
+}

@@ -111,8 +111,18 @@ impl Login {
                         .any(|entry| entry["id"] == *id && entry["signed_in"] == true)
                 })
                 .context("No saved ChatGPT sign-in for this account. Use /login to sign in.")?;
-            catalog(plan(account.into())).await
+            catalog(Some(plan(account.into()))).await
         });
+        login
+    }
+
+    pub fn available_models() -> Self {
+        let mut login = Self {
+            page: Page::Busy("Finding available models…"),
+            model_picker: true,
+            job: None,
+        };
+        login.run(catalog(None));
         login
     }
 
@@ -209,7 +219,7 @@ impl Login {
             Ok(Update::Account(account)) => self.page = Page::Account(account),
             Ok(Update::SignedIn(route)) if creation.is_some() => {
                 self.page = Page::Busy("Finding models for this sign-in…");
-                self.run(catalog(route));
+                self.run(catalog(Some(route)));
             }
             Ok(Update::SignedIn(_)) => {
                 return Some("Signed in. Use /model to select a model and billing mode.".into());
@@ -532,7 +542,7 @@ impl Login {
     }
 }
 
-async fn catalog(route: Route) -> Result<Update> {
+async fn catalog(route: Option<Route>) -> Result<Update> {
     let response = rpc("model.list", json!({"route":route})).await?;
     let models: Vec<Model> = serde_json::from_value(response["models"].clone())?;
     ensure!(
@@ -540,7 +550,7 @@ async fn catalog(route: Route) -> Result<Update> {
         "{}",
         response["errors"][0]
             .as_str()
-            .unwrap_or("This sign-in has no available models.")
+            .unwrap_or("No models are available. Use /login to sign in.")
     );
     Ok(Update::Models(models))
 }

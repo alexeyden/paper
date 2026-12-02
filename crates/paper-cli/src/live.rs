@@ -129,7 +129,7 @@ impl Startup {
             (Some(id), _) => client.resume(&id.0, &self.selection).await?.id,
             (None, Some(id)) => id.clone(),
             (None, None) => {
-                let id = client.create(&self.selection).await?;
+                let id = client.create_session(&self.selection, true).await?;
                 self.created = Some(id.clone());
                 id
             }

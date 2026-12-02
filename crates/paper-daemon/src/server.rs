@@ -968,6 +968,7 @@ impl Connection {
                     task_class,
                     auth,
                     account,
+                    reuse_last_model,
                 } = params(request.params)?;
                 if name
                     .as_ref()
@@ -986,17 +987,49 @@ impl Connection {
                 }
                 let cwd = fs::canonicalize(cwd)
                     .map_err(|error| RpcError::new(-32602, format!("Invalid cwd: {error}")))?;
-                let selection = state
-                    .settings
-                    .select(
-                        &state.selection,
-                        provider.as_deref(),
-                        model.as_deref(),
-                        task_class,
-                        auth,
-                        account.as_deref(),
-                    )
-                    .map_err(selection_error)?;
+                let saved: Option<Selection> = (reuse_last_model
+                    && provider.is_none()
+                    && model.is_none()
+                    && task_class.is_none()
+                    && auth.is_none()
+                    && account.is_none())
+                .then(|| fs::read(state.state_dir.join("last-model.json")).ok())
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                let selection = if let Some(saved) = saved {
+                    let unavailable = || {
+                        RpcError::new(-32602, "The last-used model is no longer available")
+                            .with_data(json!({"kind":"last_model_unavailable"}))
+                    };
+                    let adapter = state
+                        .settings
+                        .provider(&saved.route)
+                        .map_err(|_| unavailable())?;
+                    if let Ok(Ok(models)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), adapter.models())
+                            .await
+                    {
+                        if !models
+                            .iter()
+                            .any(|name| name == saved.slug() || name == &saved.model)
+                        {
+                            return Err(unavailable());
+                        }
+                    }
+                    saved
+                } else {
+                    state
+                        .settings
+                        .select(
+                            &state.selection,
+                            provider.as_deref(),
+                            model.as_deref(),
+                            task_class,
+                            auth,
+                            account.as_deref(),
+                        )
+                        .map_err(selection_error)?
+                };
                 let id = SessionId::fresh();
                 Session::create(
                     id.clone(),
@@ -1489,6 +1522,8 @@ struct ClientInfo {
 
 #[derive(Deserialize)]
 struct Create {
+    #[serde(default)]
+    reuse_last_model: bool,
     cwd: PathBuf,
     model: Option<String>,
     name: Option<String>,

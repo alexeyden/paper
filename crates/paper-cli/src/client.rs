@@ -435,6 +435,14 @@ impl Client {
     }
 
     pub(crate) async fn create(&mut self, selection: &Selection) -> Result<SessionId> {
+        self.create_session(selection, false).await
+    }
+
+    pub(crate) async fn create_session(
+        &mut self,
+        selection: &Selection,
+        reuse_last_model: bool,
+    ) -> Result<SessionId> {
         let cwd = match &selection.cwd {
             Some(cwd) => std::fs::canonicalize(cwd).context("Invalid cwd")?,
             None => env::current_dir()?,
@@ -444,6 +452,9 @@ impl Client {
             .context("Working directory must be valid UTF-8")?;
         let mut params = serde_json::to_value(selection)?;
         params["cwd"] = json!(cwd);
+        if reuse_last_model {
+            params["reuse_last_model"] = json!(true);
+        }
         let created = self.call("session.create", params).await?;
         Ok(serde_json::from_value(created["session_id"].clone())?)
     }

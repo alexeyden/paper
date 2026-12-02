@@ -276,13 +276,11 @@ The integration test covers success and failure without another user prompt, rep
 
 ## 39. Remember the last-used model and provider for New session at startup
 
-**Bug · Open**
+**Bug · Closed**
 
-With only a ChatGPT plan account configured, choosing **New session** from the startup picker opens an empty sheet reporting a missing DeepSeek API key. The user has to select their GPT model again before the session is created.
+Paper remembers the model, provider, billing mode, and account after a successful turn. New session at startup reuses this selection when no route was supplied. If the account is unavailable or the model is missing from its catalog, Paper opens the model picker.
 
-Remember the last successfully used model, provider, billing mode, and account across launches. When the user chooses **New session** without an explicit model or provider, open a fresh sheet with that selection. If the saved selection is no longer available, open the model picker with available choices. This covers startup, where there is no attached session to inherit from as in #14.
-
-Verify by using a GPT model with ChatGPT plan billing, quitting Paper, relaunching it, and choosing **New session**. With no DeepSeek key configured, the new sheet should accept its first prompt on the same GPT model and account without another model selection.
+A terminal regression test uses an OpenAI fixture to verify the first prompt on a fresh startup sheet and model selection after the saved model is removed.
 
 ## 40. Support word deletion in the prompt
 

@@ -1308,8 +1308,19 @@ impl Session {
                 self.stored.write_memory()?;
             }
             if index {
-                self.stored
-                    .index(&mut self.catalog.lock().expect("catalog"))?;
+                let mut catalog = self.catalog.lock().expect("catalog");
+                self.stored.index(&mut catalog)?;
+                if matches!(record.event, Event::TurnCompleted(_)) {
+                    if let Some(owner) = self.owner.upgrade() {
+                        let selection = serde_json::to_vec(&self.stored.meta.selection())?;
+                        if let Err(error) = paper_session::atomic_write(
+                            &owner.state_dir.join("last-model.json"),
+                            &selection,
+                        ) {
+                            eprintln!("paperd: could not remember model selection: {error}");
+                        }
+                    }
+                }
             }
             Ok::<_, std::io::Error>(record)
         })();

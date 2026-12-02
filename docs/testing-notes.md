@@ -1,0 +1,215 @@
+# Paper manual testing notes
+
+## 1. Complete ChatGPT sign-in over SSH
+
+**Feature request · Closed**
+
+Paper was running on a PC over SSH. After granting permission in Firefox on the laptop, the browser redirected to `127.0.0.1:44581` and reported that it could not connect. Paper opens its callback listener on the PC, while Firefox follows the redirect on the laptop. The port varies per attempt.
+
+Requested behavior: offer **Paste redirect URL** in the login sheet. Pasting the full URL from Firefox’s address bar should complete the pending sign-in over SSH. Keep the pasted value out of the transcript and logs.
+
+## 2. Veter highlights hidden text behind Paper
+
+**Bug · Closed**
+
+With Paper showing the OpenAI authorization URL, press Veter’s `Ctrl+Shift+Space`, then `Tab` to highlight links and files. Veter placed hints over the Paper pane for text hidden behind the UI.
+
+Expected behavior: hint labels correspond only to links and paths the user can see. To verify, print a distinctive file path before launching Paper, open the login sheet, and activate hints. The covered path should receive no label. Check that hints work again on the shell text after Paper exits.
+
+Veter builds hints from the terminal text grid. The original report left the cause unconfirmed.
+
+## 3. Start the daemon when launching Paper
+
+**Feature request · Closed**
+
+At the time of the report, launching `paper` with the daemon stopped asked the user to run `paper daemon start` and retry. Launching `paper` should start `paperd` automatically when needed and continue into the normal interactive flow.
+
+To verify, stop the daemon and launch `paper`. The session or first-run login sheet should open without a second command. Launch `paper` in another terminal and confirm both clients use the same daemon PID.
+
+## 4. Missing input caret on the signed-out welcome screen
+
+**Bug · Closed**
+
+Launch `paper` without a configured API key or ChatGPT login. The welcome screen appears, but its command input shows no caret. The caret should be visible at the insertion point before the first keystroke and follow the text as the user types `/login`.
+
+## 5. Redirect paste reports a bad URL when the daemon lacks support
+
+**Bug · Closed**
+
+During SSH login, pasting the browser’s full loopback callback URL produced “Couldn't submit the redirect URL. Copy the full URL from your browser and try again.” The example had the expected callback path and query fields. Credential values are omitted.
+
+The running daemon returned JSON-RPC error `-32601` (unknown method) for an empty `auth.redirect` probe. The client maps every submission error to the same copy-again prompt. When the daemon lacks this method, the sheet should explain that a matching daemon must be installed and restarted, then prompt for a fresh sign-in.
+
+## 6. Simplify the lower panel
+
+**Feature request · Closed**
+
+Show only the current status and prompt text in the lower panel. Remove the persistent slash-command list (including `/model` and `/quit`) and keyboard hints such as `Ctrl+J Newline` and `Tab Sheet / @file`.
+
+## 7. Remove clickable copy icons from sheet blocks
+
+**Feature request · Closed**
+
+Remove each block’s copy icon and its mouse click target. Keep the existing `c` and `C` keybindings for copying the selected block.
+
+## 8. Search the current sheet
+
+**Feature request · Closed**
+
+Find text anywhere in the current sheet’s transcript, including earlier blocks above the viewport. Bring the matching passage into view, highlight it, and let the user move to the next or previous match. Closing search should preserve any draft in the prompt.
+
+## 9. Highlight syntax in code blocks
+
+**Feature request · Closed**
+
+Use the language tag on a fenced code block to highlight its syntax in the sheet. Keep unrecognized or untagged code readable as plain text and preserve the original text when copying.
+
+## 10. Make sheet entries collapsible
+
+**Feature request · Closed**
+
+Let the user collapse and reopen individual sheet entries with the same interaction used for thinking blocks. A collapsed entry should remain identifiable and selectable in the transcript. Reopening it should reveal its full contents.
+
+## 11. Make the sheet scrollbar slightly wider
+
+**Feature request · Closed**
+
+The current scrollbar is hard to spot. Make it wider and use a darker shade of the sheet background for the thumb. Place it in the side margin so it has room even in wide mode and does not overlap transcript text.
+
+## 12. Default to a pane-filling sheet with a narrow reading mode
+
+**Feature request · Closed**
+
+Open Paper in wide mode by default. Wrap the transcript to the available pane width and reflow it when the pane is resized. Follow vmd’s interaction: with the transcript focused, press `w` to toggle between the full pane width and a narrower reading column. Typing `w` in the prompt should still enter text.
+
+## 13. Create and rename named sessions from the sheet
+
+**Feature request · Closed**
+
+`/new release review` should create a session named `release review`, just as `paper --name "release review"` does from the shell. Treat the full text after the command as the name, including spaces. Bare `/new` should still create an unnamed session.
+
+`/rename release notes` should rename the current session in place. Its ID and transcript should stay intact, and the new name should appear in the session list and work with `/resume release notes` after restarting Paper.
+
+## 14. Inherit the active model and account on /new
+
+**Bug · Closed**
+
+From a working GPT session, enter `/new` with DeepSeek as the daemon default and no DeepSeek key configured. Paper asks for a DeepSeek key because the client sends an empty model selection. Starting a fresh conversation from the sheet should carry over the current model, provider, authentication mode, and account, including changes made through `/model`.
+
+## 15. Open the model picker from the welcome screen
+
+**Feature request · Closed**
+
+With a saved ChatGPT login and no session attached, entering `/model` on the welcome screen gives no feedback. Let the user pick an available model for the saved account and start a session. If the picker cannot open, explain why in the sheet.
+
+## 16. Load project instructions automatically
+
+**Feature request · Closed**
+
+Follow Claude Code’s default project-file discovery. Before the first model request, check the session’s working directory and its ancestors. Prefer project `CLAUDE.md`, `.claude/CLAUDE.md`, and `CLAUDE.local.md` files. If that search finds none, load applicable `AGENTS.md` and `.claude/AGENTS.md` files. Load nested instructions on demand when Paper reads a file in that subtree. Support the common `@AGENTS.md` import in `CLAUDE.md` and include the shared instructions only once. [Claude Code’s documented behavior](https://code.claude.com/docs/en/memory#when-claude-code-reads-agentsmd)
+
+Verify with a repository containing only a root `AGENTS.md`, then with a root `CLAUDE.md` that imports it. Start Paper in a subdirectory and inspect the first model request. Read a file in a deeper directory with its own instructions and check that they reach the next model request.
+
+## 17. Discover Claude Code skills and custom Paper skills
+
+**Feature request · Closed**
+
+Automatically discover personal skills in `~/.claude/skills/` and project skills in `.claude/skills/`, including when Paper starts in a subdirectory of the repository. Use Claude Code’s `<skill-name>/SKILL.md` layout so existing skills work in place. [Claude Code skill locations](https://code.claude.com/docs/en/skills#where-skills-live)
+
+Use the same layout for custom skills in `${XDG_CONFIG_HOME:-$HOME/.config}/paper/skills/`. For example, a user can put a skill in `~/.config/paper/skills/review/SKILL.md`. Make the name and description available for discovery and load the instructions when the skill is invoked. Resolve references to supporting files relative to the skill directory.
+
+## 18. Wrap sheet prose at word boundaries
+
+**Bug · Closed**
+
+Ordinary words split across lines even when they would fit on the next line. Wrap at word boundaries and split a word only when it is wider than the available line. Verify by narrowing and widening the pane around a multiword paragraph.
+
+## 19. Support Emacs-style navigation in the prompt
+
+**Bug · Closed**
+
+Match the navigation keys in the vmux rename editor. Ctrl+A and Ctrl+E move to the start and end of the line, Alt+B and Alt+F move by word, and Ctrl+B and Ctrl+F move by character. Verify the insertion point by typing after each movement in a multiline draft.
+
+## 20. Match the vmux edit-box caret
+
+**Bug · Closed**
+
+The typing caret appears as a block with a line through its middle. Match the caret in the vmux pane-rename edit box. Compare the two in the same terminal with the insertion point at the beginning, in the middle, and at the end of the text.
+
+## 21. Show argument previews for tool calls
+
+**Feature request · Closed**
+
+Show a short argument preview alongside the tool name as soon as the call starts. For a shell call, show the beginning of the command. For other tools, show the relevant argument, such as the path being read. Truncate long previews with an ellipsis and apply the existing secret redaction before display.
+
+## 22. Group consecutive tool calls and inspect them in a full-screen view
+
+**Feature request · Closed**
+
+Render consecutive tool calls and their results as one compact, selectable sheet block. While a call is running, show its name, its argument preview from #21, and a running indicator. For example, the block might read `3 tool calls · Running: git diff --stat`. Update that block in place as calls finish. An intervening conversation entry ends the group so transcript order stays clear.
+
+Select the group and press Enter to open a full-screen inspector like `/help`. Show each call in order with its arguments, status, and output, preserving secret redaction. Let the user scroll through the calls and press Esc to return to the same block in the sheet.
+
+## 23. Place the status line below the prompt and align their edges
+
+**Feature request · Closed**
+
+Place the status line at the bottom of the sheet, directly below the prompt box. Give both the same left and right margins so their outer edges line up. Keep that alignment when the pane resizes or the prompt grows to multiple lines. This complements the lower-panel cleanup in #6.
+
+## 24. Show the expand arrow only on collapsed sheet blocks
+
+**Feature request · Closed**
+
+Hide the margin arrow on expanded blocks. Double-click an expanded block to collapse it. Once collapsed, show an expand arrow roughly twice the original size so it is easy to spot. A single click on the arrow reopens the block. Enter still toggles the selected block in either state.
+
+## 25. Increase horizontal sheet padding in wide mode
+
+**Feature request · Closed**
+
+Leave more space between the transcript and both pane edges in wide mode. On resize, retain the side padding and wrap the text within the remaining width.
+
+## 26. Remove the “You” label from sent messages
+
+**Feature request · Closed**
+
+Remove the “You” label from user-sent messages and give those messages an accent background color.
+
+## 27. Show live activity in the sheet
+
+**Feature request · Closed**
+
+Remove the generic “Working” text from the status line. Show the current activity at the active turn in the sheet, for example “Thinking…” or the name and argument preview of a running tool. Use the existing tool-call group described in #22 for tool activity, and clear the running indicator when the work finishes.
+
+## 28. Choose a new or recent session on startup
+
+**Feature request · Closed**
+
+Launching `paper` with no arguments opens a session picker. **New session** appears first, followed by up to 10 recently active sessions, newest first. The picker shows each session’s custom name when available and its ID otherwise. Use the arrow keys and Enter to start a new session or resume the selected conversation.
+
+Paper creates a session only when the user chooses **New session**. Press Esc to close the picker and leave the recent list intact. With no history, the picker shows **New session** on its own.
+
+## 29. Handle links in local and SSH sessions
+
+**Feature request · Open**
+
+Preserve the destination of each Markdown link. Clicking a link or activating it by keyboard should show its destination and offer two choices: open with a terminal tool appropriate to the target (such as vmd, `$EDITOR`, or vplay), or open with `xdg-open`.
+
+Add a link navigation mode scoped to the selected sheet block. Let the user move between links and act on the focused destination. Enter opens the chooser, `o` opens directly with a TUI tool, `O` opens directly with `xdg-open`, and `c` copies the link’s path or URL. Esc returns focus to the same block. Outside link navigation, `c` still copies the block.
+
+Resolve relative paths against the Paper session’s working directory. Over SSH, a TUI tool can open the file on the session host, while a web URL opened graphically should reach the desktop running Veter. How to make a remote file available to a local graphical opener remains a design question. Verify both opening modes and copying with a block containing multiple links whose labels differ from their destinations.
+
+## 30. Page long sessions and bound memory use for image-heavy sheets
+
+**Feature request · Open**
+
+Open a long session at its latest entries and fetch older transcript pages on demand as the user scrolls. Keep a bounded window in memory, preserve the scroll position as pages load or are evicted, and reload earlier entries and their images when revisited. Today the client fetches history in pages but builds the entire transcript before displaying it. It already drops off-screen terminal images and prunes its local image cache.
+
+Verify with a session containing many distinct large images. Resume it, scroll through several cache windows, and revisit the first page. Check that the images redisplay, the viewport stays anchored, and retained transcript and image memory stays bounded as more history is visited. Measure both the Paper client and the terminal host.
+
+## 31. Remember project decisions across sessions in the same repository
+
+**Feature request · Open**
+
+Add optional repository-level memory so a fresh session can recall project decisions and preferences saved during earlier sessions. Scope each saved item to its repository, including when a session starts in a subdirectory.
+
+To verify, save a project decision in one session, close it, and start a fresh session in the same repository. Ask about the decision without restating it. Repeat in an unrelated repository and check that its session receives only its own project memory.

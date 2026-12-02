@@ -113,16 +113,45 @@ pub async fn open(
 pub struct Startup {
     pub selection: Selection,
     pub created: Option<SessionId>,
+    pub resume: Option<SessionId>,
 }
 
 impl Startup {
+    pub fn session(&self) -> Option<&SessionId> {
+        self.resume.as_ref().or(self.created.as_ref())
+    }
+
     pub async fn open(&mut self) -> Result<(Client, Opened)> {
         let mut client = connect().await?;
-        if self.created.is_none() {
-            self.created = Some(client.create(&self.selection).await?);
-        }
-        attach(client, self.created.clone().expect("created session")).await
+        let id = match (&self.resume, &self.created) {
+            (Some(id), _) => client.resume(&id.0, &self.selection).await?.id,
+            (None, Some(id)) => id.clone(),
+            (None, None) => {
+                let id = client.create(&self.selection).await?;
+                self.created = Some(id.clone());
+                id
+            }
+        };
+        attach(client, id).await
     }
+}
+
+pub async fn recent_sessions(limit: usize) -> Result<Vec<SessionMeta>> {
+    let mut client = connect().await?;
+    let reply = timeout(
+        Duration::from_secs(3),
+        client.call("session.list", json!({})),
+    )
+    .await
+    .context("Timed out listing recent sessions")??;
+    let mut sessions = session_list(&reply)?;
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
+    sessions.truncate(limit);
+    Ok(sessions)
 }
 
 async fn connect() -> Result<Client> {

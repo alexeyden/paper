@@ -205,11 +205,15 @@ async fn interactive_cold_launches_share_daemon_and_isolate_login_screen() {
     let mut first = Pty::spawn(env.command(cli_binary()), 96, 24);
     let mut second = Pty::spawn(env.command(cli_binary()), 96, 24);
     tokio::join!(first.probe(b""), second.probe(b""));
+    show(&mut first, "New session").await;
+    first.send(b"\r").await;
     show(&mut first, "Welcome to Paper").await;
 
     let mut client = RpcClient::connect(&env.socket()).await;
     let pid = client.call("daemon.status", json!({})).await["result"]["pid"].clone();
     assert!(pid.as_u64().is_some());
+    show(&mut second, "New session").await;
+    second.send(b"\r").await;
     show(&mut second, "Welcome to Paper").await;
     second.send(b"/login\r\r").await;
     show(&mut second, "Waiting for browser sign-in").await;

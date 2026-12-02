@@ -45,8 +45,9 @@ const ESCAPE_TIME: Duration = Duration::from_millis(30);
 const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const DOUBLE_INTERRUPT: Duration = Duration::from_secs(1);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const RECENT_SESSION_LIMIT: usize = 10;
 
-pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
+pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) -> Result<u8> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -66,12 +67,18 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
     let mut startup = Startup {
         selection,
         created: None,
+        resume: None,
     };
+    let mut recent = None;
     let opened = tokio::select! {
         result = async {
-            match name.as_deref() {
-                Some(name) => live::open(Some(name), false, &startup.selection).await,
-                None => startup.open().await,
+            if show_picker {
+                recent = Some(live::recent_sessions(RECENT_SESSION_LIMIT).await?);
+                Ok(None)
+            } else if let Some(name) = name.as_deref() {
+                live::open(Some(name), false, &startup.selection).await.map(Some)
+            } else {
+                startup.open().await.map(Some)
             }
         } => result,
         _ = terminate.recv() => return Ok(143),
@@ -80,11 +87,22 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
         _ = quit.recv() => return Ok(131),
     };
     let (mut app, mut live) = match opened {
-        Ok((client, opened)) => {
+        Ok(Some((client, opened))) => {
             let (app, live) = attach(config, caps, client, opened);
             (app, Some(live))
         }
-        Err(error) if name.is_none() && (startup.created.is_some() || setup_error(&error)) => {
+        Ok(None) => {
+            let mut app = App::new(Transcript::new(SessionId::fresh()), config, caps);
+            app.picker = recent.map(|sessions| (sessions, 0));
+            app.setup = Some(startup);
+            app.connected = false;
+            (app, None)
+        }
+        Err(error)
+            if !show_picker
+                && name.is_none()
+                && (startup.created.is_some() || setup_error(&error)) =>
+        {
             let mut app = App::new(Transcript::new(SessionId::fresh()), config, caps);
             app.notice = Some(setup_notice(&startup, &error));
             app.setup = Some(startup);
@@ -212,7 +230,7 @@ pub async fn run(name: Option<String>, selection: Selection) -> Result<u8> {
                         app.setup = None;
                         app.connected = true;
                         app.composer.clear();
-                        app.notice = Some("Session ready. Enter a prompt to begin.".into());
+                        app.notice = startup.resume.is_none().then(|| "Session ready. Enter a prompt to begin.".into());
                     }
                     Err(error) => {
                         app.notice = Some(setup_notice(&startup, &error));
@@ -259,7 +277,9 @@ fn setup_error(error: &anyhow::Error) -> bool {
 type Admission = JoinHandle<(Startup, Result<(Client, live::Opened)>)>;
 
 fn setup_notice(startup: &Startup, error: &anyhow::Error) -> String {
-    if startup.created.is_some() {
+    if startup.resume.is_some() {
+        format!("Could not open the selected session. Enter /retry to attach. {error:#}")
+    } else if startup.created.is_some() {
         format!("Session created. Enter /retry to attach. {error:#}")
     } else if error.is::<ConnectionError>() {
         format!("{error:#}. Enter /retry to try again.")
@@ -1219,16 +1239,15 @@ impl App {
                 if self
                     .setup
                     .as_ref()
-                    .is_some_and(|setup| setup.created.is_some()) =>
+                    .is_some_and(|setup| setup.session().is_some()) =>
             {
-                self.notice = Some("Enter /retry to attach to the session already created.".into());
+                self.notice = Some("Enter /retry to attach to the session.".into());
             }
             "/login" => self.login = Some(Login::new()),
             "/model" if self.setup.is_some() => {
                 let startup = self.setup.as_ref().expect("welcome screen");
-                if startup.created.is_some() {
-                    self.notice =
-                        Some("Enter /retry to attach to the session already created.".into());
+                if startup.session().is_some() {
+                    self.notice = Some("Enter /retry to attach to the session.".into());
                 } else {
                     self.login = Some(Login::model_picker(startup.selection.account.clone()));
                 }
@@ -1296,6 +1315,23 @@ impl App {
                 continue;
             }
             let Some(live) = live else {
+                if let Some((sessions, selected)) = &mut self.picker {
+                    match key {
+                        Key::Up => *selected = selected.saturating_sub(1),
+                        Key::Down => *selected = (*selected + 1).min(sessions.len()),
+                        Key::Escape | Key::Ctrl('c') => return Ok(true),
+                        Key::Enter => {
+                            let startup = self.setup.as_mut().expect("startup picker");
+                            startup.resume = selected
+                                .checked_sub(1)
+                                .map(|index| sessions[index].id.clone());
+                            self.picker = None;
+                            self.start_admission(admission);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key {
                     Key::Ctrl('c') if self.interrupt.is_some() => return Ok(true),
                     Key::Ctrl('c') => self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT),
@@ -1794,7 +1830,7 @@ impl App {
             let (title, lines, footer) = login.dialog(page.width, rows);
             return paint_dialog(page, rows, self.theme, title, lines.iter(), footer);
         }
-        if let Some(startup) = &self.setup {
+        if let Some(startup) = self.setup.as_ref().filter(|_| self.picker.is_none()) {
             let room = usize::from(rows.saturating_sub(3));
             let editor_height = editor_height.min(room);
             let first = caret[1].saturating_sub(editor_height.saturating_sub(1));
@@ -1824,7 +1860,7 @@ impl App {
                 self.theme,
                 "Welcome to Paper",
                 lines.iter(),
-                if startup.created.is_some() {
+                if startup.session().is_some() {
                     "/retry Attach · /help Manual · /quit"
                 } else {
                     "/login Sign in · /model Pick model · /help Manual · /quit"
@@ -1915,19 +1951,33 @@ impl App {
             );
         }
         if let Some((sessions, selected)) = &self.picker {
+            let startup = self.setup.is_some();
             return paint_picker(
                 page,
                 rows,
                 self.theme,
-                "Resume session",
+                if startup {
+                    "Choose a session"
+                } else {
+                    "Resume session"
+                },
                 "↑/↓ Select   Enter Open   Esc Close",
-                sessions.len(),
+                sessions.len() + usize::from(startup),
                 *selected,
                 |i| {
-                    let meta = &sessions[i];
+                    if startup && i == 0 {
+                        return PickerRow {
+                            name: "New session".into(),
+                            right: String::new(),
+                            path: String::new(),
+                            detail: String::new(),
+                            compact: String::new(),
+                        };
+                    }
+                    let meta = &sessions[i - usize::from(startup)];
                     let status = commands::status(meta);
                     let model = meta.model.strip_prefix("deepseek/").unwrap_or(&meta.model);
-                    let name = if meta.name == meta.id.0 {
+                    let name = if !startup && meta.name == meta.id.0 {
                         format!(
                             "{} · {}",
                             directory_name(&meta.cwd),

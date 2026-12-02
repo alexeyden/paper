@@ -7,7 +7,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 async fn interactive_peer(env: &Env) -> (pty::Pty, BufReader<UnixStream>) {
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
     let listener = UnixListener::bind(env.socket()).unwrap();
-    let mut pty = pty::Pty::spawn(env.command(cli_binary()), 80, 24);
+    let mut command = env.command(cli_binary());
+    command.arg("--cwd").arg(&env.cwd);
+    let mut pty = pty::Pty::spawn(command, 80, 24);
     pty.probe(b"A").await;
     let (peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     let mut peer = BufReader::new(peer);
@@ -769,6 +771,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     contents.push_str("\n[ui]\ntheme = 'dark'\ncontent_width = 64\n");
     fs::write(config, contents).unwrap();
     let mut command = env.command(cli_binary());
+    command.arg("--cwd").arg(&env.cwd);
     command.env_remove("M0_FIXTURE_KEY");
     let mut terminal = pty::Pty::spawn(command, 80, 30);
     terminal.probe(b"").await;
@@ -951,11 +954,98 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
 }
 
 #[tokio::test]
+async fn interactive_startup_lists_recent_sessions_and_resumes_without_creating() {
+    let env = Env::new();
+    let (url, fixture) = mock(vec![Response::Stream(
+        choice(json!({"content":"Startup picker stored reply"}), None) + &done("stop"),
+    )])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let empty = rpc.call("session.list", json!({})).await;
+    assert_eq!(empty["result"]["sessions"], json!([]));
+
+    let mut terminal = pty::Pty::spawn(env.command(cli_binary()), 120, 32);
+    terminal.probe(b"").await;
+    terminal
+        .until("empty startup picker", |pty| {
+            pty.screen.text("chrome", "New session")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    verify_pty_exit(terminal).await;
+    assert_eq!(
+        rpc.call("session.list", json!({})).await["result"],
+        empty["result"]
+    );
+
+    for i in 0..10 {
+        let result = rpc
+            .call(
+                "session.create",
+                json!({"cwd":env.cwd,"name":format!("Older entry {i}")}),
+            )
+            .await;
+        assert!(result["result"]["session_id"].is_string(), "{result:?}");
+    }
+    let unnamed = rpc.call("session.create", json!({"cwd":env.cwd})).await;
+    let unnamed = unnamed["result"]["session_id"].as_str().unwrap();
+    let latest = output(
+        env.command(cli_binary())
+            .args(["--name", "Latest named entry", "-p", "Fixture"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(latest.status.success(), "{latest:?}");
+    let before = rpc.call("session.list", json!({})).await;
+
+    let mut terminal = pty::Pty::spawn(env.command(cli_binary()), 120, 32);
+    terminal.probe(b"").await;
+    terminal
+        .until("recent sessions", |pty| {
+            pty.screen.text("chrome", "Latest named entry") && pty.screen.text("chrome", unnamed)
+        })
+        .await;
+    assert!(terminal.screen.text("chrome", "New session"));
+    assert!(terminal.screen.text("chrome", "Older entry 2"));
+    assert!(!terminal.screen.text("chrome", "Older entry 1"));
+    assert!(!terminal.screen.text("chrome", "Older entry 0"));
+    assert_eq!(
+        rpc.call("session.list", json!({})).await["result"],
+        before["result"]
+    );
+    terminal.send(b"\x1b[B\r").await;
+    terminal
+        .until("resumed latest session", |pty| {
+            pty.screen.text("sheet", "Startup picker stored reply")
+        })
+        .await;
+    terminal.send(b"/quit\r").await;
+    verify_pty_exit(terminal).await;
+    assert_eq!(
+        rpc.call("session.list", json!({})).await["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    fixture.await.unwrap();
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn interactive_new_opens_a_focused_empty_session() {
     let env = Env::new();
     let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
     let mut terminal = pty::Pty::spawn(env.command(cli_binary()), 80, 24);
     terminal.probe(b"").await;
+    terminal
+        .until("startup picker", |pty| {
+            pty.screen.text("chrome", "New session")
+        })
+        .await;
+    terminal.send(b"\r").await;
     terminal
         .until("initial composer", |pty| {
             pty.screen.text("chrome", "Write a prompt")
@@ -1034,7 +1124,9 @@ async fn interactive_attach_picker_and_reconnect_preserve_draft() {
         100,
         27,
     );
-    let mut second = pty::Pty::spawn(env.command(cli_binary()), 100, 27);
+    let mut command = env.command(cli_binary());
+    command.arg("--cwd").arg(&env.cwd);
+    let mut second = pty::Pty::spawn(command, 100, 27);
     first.probe(b"").await;
     second.probe(b"").await;
     first

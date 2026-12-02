@@ -25,7 +25,9 @@ use tokio::{
 
 pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8> {
     match operation {
-        Operation::Attach { session } => return interactive::run(Some(session), selection).await,
+        Operation::Attach { session } => {
+            return interactive::run(Some(session), selection, false).await;
+        }
         Operation::Daemon { operation } => return daemon(operation).await,
         Operation::Doctor => return doctor().await,
         _ => {}

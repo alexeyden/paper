@@ -190,7 +190,7 @@ async fn main() -> ExitCode {
         (_, Some(prompt)) => {
             client::run(prompt, args.resume, args.selection, args.output_format).await
         }
-        _ => interactive::run(None, args.selection).await,
+        _ => interactive::run(None, args.selection, std::env::args_os().nth(1).is_none()).await,
     };
     match result {
         Ok(code) => ExitCode::from(code),

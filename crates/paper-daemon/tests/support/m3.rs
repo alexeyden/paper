@@ -652,6 +652,15 @@ async fn monitor_completion_wakes_the_owner_once_for_each_task() {
 
     let requests = providers.await.unwrap();
     assert_eq!(requests.len(), 5);
+    assert!(requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == "tool"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("end your turn")
+                    && text.contains("No polling or scheduled wake"))));
     assert!(requests[2].to_string().contains("successful transfer"));
     assert!(requests[3].to_string().contains("Exit code 7"));
     assert!(requests[4].to_string().contains("download finished"));

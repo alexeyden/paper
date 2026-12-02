@@ -20,6 +20,8 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+const WAIT_FOR_MONITOR: &str = "When your next step depends on this task, end your turn. Paper will wake this session with the outcome. No polling or scheduled wake is needed.";
+
 #[derive(Default)]
 pub(crate) struct Monitors {
     jobs: Mutex<HashMap<MonitorId, Job>>,
@@ -104,7 +106,14 @@ impl Session {
                         .collect(),
                 };
                 redact_lines(&mut lines, &self.settings.redactor);
-                Ok(json!({"task":task,"output":lines}))
+                let mut result = json!({"task":task,"output":lines});
+                if start_seq.is_some()
+                    && task.status == MonitorStatus::Running
+                    && task.outcome.is_none()
+                {
+                    result["next_step"] = json!(WAIT_FOR_MONITOR);
+                }
+                Ok(result)
             }
             Action::Progress => {
                 let id = request.id.ok_or_else(|| invalid("Expected a task ID"))?;
@@ -213,7 +222,10 @@ impl Session {
                 let cwd = self.stored.meta.cwd.clone();
                 let path = self.settings.shell_path();
                 let redactor = self.settings.redactor.clone();
-                let started = json!(monitor);
+                let mut started = json!(monitor);
+                if start_seq.is_some() {
+                    started["next_step"] = json!(WAIT_FOR_MONITOR);
+                }
                 let monitor_id = monitor.id.clone();
                 monitors.tasks.spawn(async move {
                     let (output, mut lines) = mpsc::channel(64);

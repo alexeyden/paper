@@ -286,6 +286,16 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 frame_due = None;
             }
             changed = app.images.complete() => app.dirty |= changed,
+            result = async {
+                match &mut app.picker_deletion {
+                    Some(job) => job.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                app.picker_deletion = None;
+                let (id, result) = result?;
+                app.finish_picker_deletion(id, result);
+            }
             Some(result) = graphical_openers.join_next(), if !graphical_openers.is_empty() => {
                 if let Err(error) = result? {
                     app.link_message(format!("{error:#}"));
@@ -320,6 +330,7 @@ fn setup_error(error: &anyhow::Error) -> bool {
 }
 
 type Admission = JoinHandle<(Startup, Result<(Client, live::Opened)>)>;
+type PickerDeletion = JoinHandle<(SessionId, Result<Result<Vec<SessionMeta>>>)>;
 
 fn setup_notice(startup: &Startup, error: &anyhow::Error) -> String {
     if startup.resume.is_some() {
@@ -568,6 +579,9 @@ struct App {
     send_pending: bool,
     sending: Option<(String, SessionId)>,
     picker: Option<(Vec<SessionMeta>, usize)>,
+    picker_confirmation: Option<SessionMeta>,
+    picker_deletion: Option<PickerDeletion>,
+    picker_notice: Option<String>,
     retry: Option<(SessionId, String)>,
     sheet_focus: bool,
     selected: Option<usize>,
@@ -613,6 +627,9 @@ impl App {
             send_pending: false,
             sending: None,
             picker: None,
+            picker_confirmation: None,
+            picker_deletion: None,
+            picker_notice: None,
             retry: None,
             sheet_focus: false,
             selected: None,
@@ -751,6 +768,7 @@ impl App {
             }
             Message::List(result) => {
                 self.connecting = false;
+                self.picker_notice = None;
                 match result {
                     Ok(rows) if rows.is_empty() => self.notice = Some("No stored sessions".into()),
                     Ok(rows) => self.picker = Some((rows, 0)),
@@ -1328,6 +1346,9 @@ impl App {
             if !matches!(key, Key::Click(..)) {
                 self.last_sheet_click = None;
             }
+            if self.picker.is_some() && self.picker_delete_key(&key) {
+                continue;
+            }
             if self.links.is_some() {
                 self.link_key(key, terminal)?;
                 if self.link_open.is_some() {
@@ -1494,9 +1515,9 @@ impl App {
             if let Some((sessions, selected)) = &mut self.picker {
                 match key {
                     Key::Up => *selected = selected.saturating_sub(1),
-                    Key::Down => *selected = (*selected + 1).min(sessions.len() - 1),
+                    Key::Down => *selected = (*selected + 1).min(sessions.len().saturating_sub(1)),
                     Key::Escape | Key::Ctrl('c') => self.picker = None,
-                    Key::Enter => {
+                    Key::Enter if !sessions.is_empty() => {
                         let id = sessions[*selected].id.0.clone();
                         self.picker = None;
                         self.connecting = self.dispatch(live, Command::Resume(id));
@@ -1633,6 +1654,59 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn picker_delete_key(&mut self, key: &Key) -> bool {
+        if self.picker_deletion.is_some() {
+            return true;
+        }
+        if let Some(session) = self.picker_confirmation.as_ref() {
+            match key {
+                Key::Escape | Key::Ctrl('c') => self.picker_confirmation = None,
+                Key::Enter => {
+                    let id = session.id.clone();
+                    let limit = self.setup.is_some().then_some(RECENT_SESSION_LIMIT);
+                    self.picker_deletion = Some(tokio::spawn(async move {
+                        let result = live::delete_session(&id, limit).await;
+                        (id, result)
+                    }));
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if *key != Key::Delete {
+            return false;
+        }
+        self.picker_notice = None;
+        let (sessions, selected) = self.picker.as_ref().expect("session picker");
+        let offset = usize::from(self.setup.is_some());
+        self.picker_confirmation = selected
+            .checked_sub(offset)
+            .and_then(|index| sessions.get(index))
+            .cloned();
+        true
+    }
+
+    fn finish_picker_deletion(&mut self, id: SessionId, result: Result<Result<Vec<SessionMeta>>>) {
+        self.picker_confirmation = None;
+        let (sessions, selected) = self.picker.as_mut().expect("session picker");
+        self.picker_notice = match result {
+            Ok(Ok(rows)) => {
+                *sessions = rows;
+                None
+            }
+            Ok(Err(error)) => {
+                sessions.retain(|session| session.id != id);
+                Some(format!(
+                    "Session deleted. Could not refresh the list. {error}"
+                ))
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        *selected =
+            (*selected).min((sessions.len() + usize::from(self.setup.is_some())).saturating_sub(1));
+        self.dirty = true;
     }
 
     fn link_message(&mut self, message: String) {
@@ -2129,6 +2203,25 @@ impl App {
                 },
             );
         }
+        if let Some(session) = &self.picker_confirmation {
+            let mut lines = vec![session.name.clone()];
+            if session.name != session.id.0 {
+                lines.push(session.id.0.clone());
+            }
+            let footer = if self.picker_deletion.is_some() {
+                "Deleting session…"
+            } else {
+                "Enter Delete permanently · Esc Cancel"
+            };
+            return paint_dialog(
+                page,
+                rows,
+                self.theme,
+                "Delete session?",
+                lines.iter(),
+                footer,
+            );
+        }
         if let Some((sessions, selected)) = &self.picker {
             let startup = self.setup.is_some();
             return paint_picker(
@@ -2140,7 +2233,13 @@ impl App {
                 } else {
                     "Resume session"
                 },
-                "↑/↓ Select   Enter Open   Esc Close",
+                self.picker_notice
+                    .as_deref()
+                    .unwrap_or(if !startup && sessions.is_empty() {
+                        "No stored sessions · Esc Close"
+                    } else {
+                        "↑/↓ Select   Enter Open   Del Delete   Esc Close"
+                    }),
                 sessions.len() + usize::from(startup),
                 *selected,
                 |i| {

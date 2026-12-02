@@ -205,6 +205,7 @@ impl Server {
                 })
         });
         let mut catalog = Catalog::open(&state_dir)?;
+        reap_deleted_sessions(&state_dir, &mut catalog)?;
         let damaged = discover(&state_dir, &mut catalog)?;
         Ok(Self {
             listener,
@@ -370,6 +371,35 @@ impl Server {
     }
 }
 
+pub(crate) const DELETED_SESSIONS: &str = "deleted-sessions";
+
+fn reap_deleted_sessions(root: &Path, catalog: &mut Catalog) -> Result<()> {
+    let trash = root.join(DELETED_SESSIONS);
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&trash)?;
+    File::open(root)?.sync_all()?;
+    for entry in fs::read_dir(trash)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let id = SessionId(entry.file_name().to_string_lossy().into_owned());
+            catalog.delete_session(&id)?;
+            remove_deleted_session(&entry.path());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_deleted_session(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path) {
+        eprintln!(
+            "paperd: could not clean up deleted session {}: {error}",
+            path.display()
+        );
+    }
+}
+
 fn discover(root: &Path, catalog: &mut Catalog) -> Result<HashMap<SessionId, String>> {
     let mut stale: HashSet<_> = catalog.session_ids()?.into_iter().collect();
     let sessions = root.join("sessions");
@@ -504,6 +534,7 @@ async fn connection(stream: UnixStream, state: Arc<State>, id: u64) {
             break;
         }
     }
+    conn.disconnected.cancel();
     drop(notifications);
     for attachment in conn.attached.values() {
         let _ = attachment.sender.try_send(Command::Detach(id));
@@ -881,6 +912,10 @@ impl Connection {
                 let Lookup { session_id } = params(request.params)?;
                 let meta = state.resolve(&session_id.0)?;
                 forward(&state.session(&meta.id)?, Command::Close).await
+            }
+            "session.delete" => {
+                let Lookup { session_id } = params(request.params)?;
+                forward(&state.session(&session_id)?, Command::Delete).await
             }
             "session.fork" => {
                 let Fork {

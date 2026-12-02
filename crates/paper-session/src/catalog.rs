@@ -86,6 +86,27 @@ impl Catalog {
         tx.commit()
     }
 
+    pub fn delete_session(&mut self, id: &SessionId) -> rusqlite::Result<()> {
+        let tx = self.0.transaction()?;
+        for sql in [
+            "DELETE FROM checkpoints WHERE session_id=?1",
+            "DELETE FROM view_preferences WHERE session_id=?1",
+            "DELETE FROM schedules WHERE session_id=?1",
+            "DELETE FROM pending_inputs WHERE session_id=?1",
+            "DELETE FROM schedule_operations WHERE session_id=?1",
+            "DELETE FROM peer_projection WHERE session=?1",
+            "DELETE FROM claims WHERE owner=?1",
+            "DELETE FROM waits WHERE caller=?1 OR target=?1",
+            "DELETE FROM notices WHERE recipient=?1",
+            "DELETE FROM peer_receipts WHERE caller=?1",
+            "DELETE FROM spawns WHERE child=?1 OR parent=?1",
+            "DELETE FROM sessions WHERE id=?1",
+        ] {
+            tx.execute(sql, [&id.0])?;
+        }
+        tx.commit()
+    }
+
     pub fn indexed(&self, id: &SessionId) -> io::Result<Option<IndexedSession>> {
         let row = self
             .0

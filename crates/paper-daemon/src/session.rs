@@ -61,6 +61,7 @@ pub(crate) enum Command {
         reply: Reply,
     },
     Close(Reply),
+    Delete(Reply),
     Fork {
         through: u64,
         state: PathBuf,
@@ -381,6 +382,30 @@ impl Session {
                     }
                     command = rx.recv() => {
                         let Some(command) = command else { break };
+                        if let Command::Delete(reply) = command {
+                            let Some(registry) = registry.upgrade() else { break };
+                            let mut registry = registry.lock().expect("session registry");
+                            match self.stage_deletion() {
+                                Ok(path) => {
+                                    let id = self.stored.meta.id.clone();
+                                    let result = self.finish_deletion(&path);
+                                    if result.is_ok() {
+                                        registry.remove(&id);
+                                    } else {
+                                        registry.insert(id, SessionEntry::Failed);
+                                    }
+                                    drop(self);
+                                    drop(registry);
+                                    if result.is_ok() {
+                                        background.spawn_blocking(move || crate::server::remove_deleted_session(&path));
+                                    }
+                                    let _ = reply.send(result.map(|()| json!({"deleted":true})));
+                                    return;
+                                }
+                                Err(error) => { let _ = reply.send(Err(error)); }
+                            }
+                            continue;
+                        }
                         self.handle(command, &weak, shutting_down, &background);
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                     }
@@ -408,6 +433,42 @@ impl Session {
         tx
     }
 
+    fn stage_deletion(&mut self) -> Result<PathBuf, RpcError> {
+        if self.active.is_some()
+            || self
+                .subscribers
+                .iter()
+                .any(|reader| !reader.disconnected.is_cancelled())
+        {
+            return Err(RpcError::new(-32002, "Session is open or running. Close its sheets and wait for active work before deleting it."));
+        }
+        let owner = self
+            .owner
+            .upgrade()
+            .ok_or_else(|| RpcError::new(-32005, "Daemon is stopping"))?;
+        let id = &self.stored.meta.id;
+        let trash = owner
+            .state_dir
+            .join(crate::server::DELETED_SESSIONS)
+            .join(&id.0);
+        std::fs::rename(self.stored.journal.directory(), &trash).map_err(storage_error)?;
+        owner.monitors.cancel_session(id);
+        Ok(trash)
+    }
+
+    fn finish_deletion(&self, trash: &Path) -> Result<(), RpcError> {
+        for directory in [self.stored.journal.directory().parent(), trash.parent()] {
+            File::open(directory.expect("session parent directory"))
+                .and_then(|file| file.sync_all())
+                .map_err(storage_error)?;
+        }
+        self.catalog
+            .lock()
+            .expect("catalog")
+            .delete_session(&self.stored.meta.id)
+            .map_err(storage_error)
+    }
+
     fn handle(
         &mut self,
         command: Command,
@@ -416,6 +477,7 @@ impl Session {
         background: &TaskTracker,
     ) {
         match command {
+            Command::Delete(_) => unreachable!("deletion is handled by the actor loop"),
             Command::Attach {
                 after,
                 tail,

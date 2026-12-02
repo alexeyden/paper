@@ -213,3 +213,11 @@ Verify with a session containing many distinct large images. Resume it, scroll t
 Add optional repository-level memory so a fresh session can recall project decisions and preferences saved during earlier sessions. Scope each saved item to its repository, including when a session starts in a subdirectory.
 
 To verify, save a project decision in one session, close it, and start a fresh session in the same repository. Ask about the decision without restating it. Repeat in an unrelated repository and check that its session receives only its own project memory.
+
+## 33. Delete a session from the resume screen
+
+**Feature request · Closed**
+
+Select a saved session in the startup or resume picker and press Delete. The confirmation shows its name and ID. Press Enter to delete it permanently or Esc to cancel. The picker refreshes and stays open. Close any open sheets for the session and let active work finish before deleting it.
+
+The integration test covers cancellation, confirmed deletion, picker refresh, and recovery after a daemon restart.

@@ -1124,6 +1124,113 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
 }
 
 #[tokio::test]
+async fn interactive_resume_picker_confirms_and_deletes_a_saved_session() {
+    let cli = cli_binary();
+    let env = Env::new();
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let keep = rpc
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"name":"Keep this sheet"}),
+        )
+        .await;
+    let keep_id = keep["result"]["session_id"].as_str().unwrap();
+    let mut command = env.command(cli);
+    command.args(["attach", keep_id]);
+    let mut terminal = pty::Pty::spawn(command, 100, 24);
+    terminal.probe(b"").await;
+    terminal
+        .until("attached sheet", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+
+    let target = rpc
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"name":"Delete this sheet"}),
+        )
+        .await;
+    let target_id = target["result"]["session_id"].as_str().unwrap();
+    let target_dir = env.paper_state().join("sessions").join(target_id);
+    terminal.send(b"/resume\r").await;
+    terminal
+        .until("sessions listed", |pty| {
+            pty.screen.text("chrome", "Resume session")
+                && pty.screen.text("chrome", "Keep this sheet")
+                && pty.screen.text("chrome", "Delete this sheet")
+        })
+        .await;
+    terminal.send(b"\x1b[3~").await;
+    terminal
+        .until("delete confirmation", |pty| {
+            pty.screen.text("chrome", "Delete session?")
+                && pty.screen.text("chrome", "Delete this sheet")
+                && pty.screen.text("chrome", target_id)
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("cancel returns to picker", |pty| {
+            pty.screen.text("chrome", "Resume session")
+                && pty.screen.text("chrome", "Delete this sheet")
+        })
+        .await;
+    assert!(target_dir.is_dir());
+    assert_eq!(
+        rpc.call("session.resolve", json!({"session_id":target_id}))
+            .await["result"]["id"],
+        target_id
+    );
+
+    terminal.send(b"\x1b[3~\r").await;
+    terminal
+        .until("picker refreshed after confirmed deletion", |pty| {
+            pty.screen.text("chrome", "Resume session")
+                && pty.screen.text("chrome", "Keep this sheet")
+                && !pty.screen.text("chrome", "Delete this sheet")
+        })
+        .await;
+    assert!(!target_dir.exists());
+    let active = rpc
+        .call("session.delete", json!({"session_id":keep_id}))
+        .await;
+    assert_eq!(active["error"]["code"], -32002);
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("picker closed", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+    terminal.send(b"\x15/quit\r").await;
+    verify_pty_exit(terminal).await;
+
+    let interrupted = rpc
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"name":"Interrupted deletion"}),
+        )
+        .await;
+    let interrupted_id = interrupted["result"]["session_id"].as_str().unwrap();
+    stop(daemon).await;
+    // Simulate a stop after moving the journal but before removing its catalog row.
+    let tombstone = env
+        .paper_state()
+        .join("deleted-sessions")
+        .join(interrupted_id);
+    fs::rename(
+        env.paper_state().join("sessions").join(interrupted_id),
+        &tombstone,
+    )
+    .unwrap();
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let listed = rpc.call("session.list", json!({})).await;
+    let sessions = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["id"], keep_id);
+    assert!(!tombstone.exists());
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn interactive_startup_lists_recent_sessions_and_resumes_without_creating() {
     let env = Env::new();
     let (url, fixture) = mock(vec![Response::Stream(

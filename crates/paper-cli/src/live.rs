@@ -138,6 +138,10 @@ impl Startup {
 
 pub async fn recent_sessions(limit: usize) -> Result<Vec<SessionMeta>> {
     let mut client = connect().await?;
+    list_sessions(&mut client, Some(limit)).await
+}
+
+async fn list_sessions(client: &mut Client, limit: Option<usize>) -> Result<Vec<SessionMeta>> {
     let reply = timeout(
         Duration::from_secs(3),
         client.call("session.list", json!({})),
@@ -145,13 +149,29 @@ pub async fn recent_sessions(limit: usize) -> Result<Vec<SessionMeta>> {
     .await
     .context("Timed out listing recent sessions")??;
     let mut sessions = session_list(&reply)?;
-    sessions.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.id.0.cmp(&b.id.0))
-    });
-    sessions.truncate(limit);
+    if let Some(limit) = limit {
+        sessions.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        sessions.truncate(limit);
+    }
     Ok(sessions)
+}
+
+pub async fn delete_session(
+    id: &SessionId,
+    limit: Option<usize>,
+) -> Result<Result<Vec<SessionMeta>>> {
+    let mut client = handshake().await?;
+    timeout(
+        Duration::from_secs(5),
+        client.call("session.delete", json!({"session_id":id})),
+    )
+    .await
+    .context("Timed out deleting the session")??;
+    Ok(list_sessions(&mut client, limit).await)
 }
 
 async fn connect() -> Result<Client> {

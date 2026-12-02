@@ -228,6 +228,16 @@ pub enum Event {
     },
     #[serde(rename = "monitor.changed")]
     MonitorChanged(crate::monitor::Monitor),
+    #[serde(rename = "monitor.progress")]
+    MonitorProgress {
+        id: crate::ids::MonitorId,
+        progress: crate::monitor::Progress,
+    },
+    #[serde(rename = "monitor.tail")]
+    MonitorTail {
+        id: crate::ids::MonitorId,
+        lines: Vec<crate::monitor::MonitorLine>,
+    },
     #[serde(rename = "monitor.output")]
     MonitorOutput {
         id: crate::ids::MonitorId,

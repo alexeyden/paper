@@ -39,7 +39,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("session.info", "Read session metadata and current goal usage.", json!({}), &[]),
         ("session.goal", "Read, set, complete or clear the goal. Set requires text and accepts a positive token budget.", json!({"action":{"type":"string","enum":["get","set","complete","clear"]},"text":string,"token_budget":positive}), &["action"]),
         ("schedule.wake", "Replace the current goal's next wake with a one-shot time in RFC 3339.", json!({"at":string,"prompt":string}), &["at","prompt"]),
-        ("shell.monitor", "Start, list or cancel a background monitor. Start requires a name and exactly one shell command or ws/wss URL.", json!({"action":{"type":"string","enum":["start","list","cancel"]},"id":string,"name":string,"command":string,"url":string,"retry":{"type":"boolean"}}), &["action"]),
+        ("shell.monitor", "Start, list, inspect or cancel a background task. Start requires a name and one shell command or WebSocket URL. A monitored command can emit lines beginning with PAPER_PROGRESS followed by a JSON object with bytes and an optional total. Use progress to report an observed byte count for a task ID.", json!({"action":{"type":"string","enum":["start","list","tasks","inspect","progress","cancel"]},"id":string,"name":string,"command":string,"url":string,"retry":{"type":"boolean"},"bytes":{"type":"integer","minimum":0},"total":positive}), &["action"]),
         ("shell.run", "Run a shell command in the working directory. Timeout is in seconds.", json!({"command":string,"timeout":positive}), &["command"]),
     ].into_iter().map(|(name, description, properties, required)| definition(name, description, properties, required)).collect()
 }

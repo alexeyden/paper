@@ -347,6 +347,8 @@ async fn websocket_monitor_reconnects_and_cancel_stops_backoff() {
                 id: MonitorId("test".into()),
                 version: 1,
                 name: "socket".into(),
+                source: None,
+                progress: None,
                 status: MonitorStatus::Running,
                 exit_code: None,
                 detail: None,
@@ -359,6 +361,8 @@ async fn websocket_monitor_reconnects_and_cancel_stops_backoff() {
             true,
             worker_cancel,
             sender,
+            tokio::sync::watch::channel(None).0,
+            Default::default(),
         )
         .await
     });

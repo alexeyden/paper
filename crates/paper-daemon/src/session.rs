@@ -635,7 +635,13 @@ impl Session {
                 let _ = reply.send(result);
             }
             Command::MonitorEvent { event, reply } => {
-                let _ = reply.send(self.append(None, event).map(|_| json!(null)));
+                let result = match event {
+                    Event::MonitorProgress { id, progress } => {
+                        self.monitor_progress(id, progress).map(|_| json!(null))
+                    }
+                    _ => self.append(None, event).map(|_| json!(null)),
+                };
+                let _ = reply.send(result);
             }
             Command::Drain(turn, incorporate, reply) => {
                 let cancelled = self
@@ -811,6 +817,7 @@ impl Session {
             "session_id":self.stored.meta.id, "watermark":watermark, "after":after,
             "cursor_token": self.stored.cursor_token(), "reset": reset,
             "active_turn_id": self.active.as_ref().map(|active| &active.id).or_else(|| self.stored.waiting().map(|(turn, _)| turn)),
+            "tasks": if paged { self.stored.tasks() } else { Vec::new() },
             "metadata": self.stored.meta, "preferences": preferences,
             "status": self.stored.meta.status,
             "events":events

@@ -229,3 +229,19 @@ The integration test displays an image from a temporary directory, removes the o
 Select a saved session in the startup or resume picker and press Delete. The confirmation shows its name and ID. Press Enter to delete it permanently or Esc to cancel. The picker refreshes and stays open. Close any open sheets for the session and let active work finish before deleting it.
 
 The integration test covers cancellation, confirmed deletion, picker refresh, and recovery after a daemon restart.
+
+## 36. Report background process progress through vstatus
+
+**Feature request · Closed**
+
+Monitored commands can report transfer progress on a line beginning with `PAPER_PROGRESS` followed by a JSON object with `bytes` and an optional `total`. The assistant can also use the progress action of `shell.monitor` to report observed bytes for a task ID. Each task updates its own vstatus item. Known totals show a percentage. Unknown totals show a busy indicator and any reported byte count.
+
+The integration test drives two concurrent transfer fixtures and checks distinct vstatus keys, determinate and indeterminate progress, completion, failure, and cancellation.
+
+## 37. Make background tasks visible in Paper
+
+**Feature request · Closed**
+
+Use `/tasks` to see running and recent background tasks in the current session. Each task uses its monitor ID and appears when it starts. Select a task and press Enter to inspect its command, recent output, progress, and outcome.
+
+The task list and vstatus use the same progress and final state. The integration test also checks that a build with no progress reports appears immediately and that its inspector shows recent output after the transcript capture limit is reached.

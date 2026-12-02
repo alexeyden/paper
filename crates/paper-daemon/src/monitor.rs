@@ -6,10 +6,10 @@ use crate::{
 use paper_core::{
     event::Event,
     ids::{MonitorId, SessionId},
-    monitor::{Monitor, MonitorLine, MonitorStatus},
+    monitor::{Monitor, MonitorLine, MonitorStatus, Progress},
     rpc::RpcError,
 };
-use paper_tools::monitor::Source;
+use paper_tools::monitor::{RecentOutput, Source};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -17,14 +17,20 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Default)]
 pub(crate) struct Monitors {
-    jobs: Mutex<HashMap<MonitorId, (SessionId, CancellationToken)>>,
+    jobs: Mutex<HashMap<MonitorId, Job>>,
     stop: CancellationToken,
     tasks: TaskTracker,
+}
+
+struct Job {
+    session: SessionId,
+    cancel: CancellationToken,
+    recent: RecentOutput,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +39,9 @@ enum Action {
     Start,
     List,
     Cancel,
+    Tasks,
+    Inspect,
+    Progress,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +54,8 @@ struct Request {
     url: Option<String>,
     #[serde(default)]
     retry: Option<bool>,
+    bytes: Option<u64>,
+    total: Option<u64>,
 }
 
 impl Session {
@@ -61,6 +72,50 @@ impl Session {
         let monitors = &owner.monitors;
         let session = self.stored.meta.id.clone();
         match request.action {
+            Action::Tasks => Ok(json!({"tasks":self.stored.tasks()})),
+            Action::Inspect => {
+                let id = request.id.ok_or_else(|| invalid("Expected a task ID"))?;
+                let task = self
+                    .stored
+                    .monitors()
+                    .get(&id)
+                    .ok_or_else(|| invalid("Unknown task ID"))?;
+                let recent = monitors
+                    .jobs
+                    .lock()
+                    .expect("monitor jobs")
+                    .get(&id)
+                    .filter(|job| job.session == session)
+                    .map(|job| job.recent.clone());
+                let mut lines: Vec<_> = match recent {
+                    Some(recent) => recent
+                        .lock()
+                        .expect("monitor recent output")
+                        .iter()
+                        .cloned()
+                        .collect(),
+                    None => self
+                        .stored
+                        .monitor_recent(&id)
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                };
+                redact_lines(&mut lines, &self.settings.redactor);
+                Ok(json!({"task":task,"output":lines}))
+            }
+            Action::Progress => {
+                let id = request.id.ok_or_else(|| invalid("Expected a task ID"))?;
+                let progress = Progress {
+                    bytes: request
+                        .bytes
+                        .ok_or_else(|| invalid("Expected transferred bytes"))?,
+                    total: request.total,
+                };
+                let updated = self.monitor_progress(id, progress)?;
+                Ok(json!({"updated":updated}))
+            }
             Action::List => {
                 let mut list: Vec<_> = self.stored.monitors().values().collect();
                 list.sort_by(|a, b| a.id.0.cmp(&b.id.0));
@@ -69,9 +124,9 @@ impl Session {
             Action::Cancel => {
                 let id = request.id.ok_or_else(|| invalid("Expected a monitor ID"))?;
                 let jobs = monitors.jobs.lock().expect("monitor jobs");
-                let job = jobs.get(&id).filter(|(owner, _)| *owner == session);
-                if let Some((_, cancel)) = job {
-                    cancel.cancel();
+                let job = jobs.get(&id).filter(|job| job.session == session);
+                if let Some(job) = job {
+                    job.cancel.cancel();
                 }
                 Ok(json!({"cancelled":job.is_some()}))
             }
@@ -116,7 +171,7 @@ impl Session {
                     return Err(invalid("Daemon is closing"));
                 }
                 if jobs.len() >= 64
-                    || jobs.values().filter(|(owner, _)| *owner == session).count() >= 8
+                    || jobs.values().filter(|job| job.session == session).count() >= 8
                 {
                     return Err(invalid("Monitor limit reached"));
                 }
@@ -125,6 +180,10 @@ impl Session {
                     version: 1,
                     id: id.clone(),
                     name,
+                    source: Some(self.settings.redactor.text(match &source {
+                        Source::Shell(command) | Source::WebSocket(command) => command,
+                    })),
+                    progress: None,
                     status: MonitorStatus::Running,
                     exit_code: None,
                     detail: None,
@@ -134,7 +193,15 @@ impl Session {
                 let turn = start_seq.and_then(|_| self.active_id().cloned());
                 self.append(turn, Event::MonitorChanged(monitor.clone()))?;
                 let cancel = monitors.stop.child_token();
-                jobs.insert(id, (session.clone(), cancel.clone()));
+                let recent = RecentOutput::default();
+                jobs.insert(
+                    id,
+                    Job {
+                        session: session.clone(),
+                        cancel: cancel.clone(),
+                        recent: recent.clone(),
+                    },
+                );
                 let state = owner.clone();
                 let cwd = self.stored.meta.cwd.clone();
                 let path = self.settings.shell_path();
@@ -143,7 +210,8 @@ impl Session {
                 let monitor_id = monitor.id.clone();
                 monitors.tasks.spawn(async move {
                     let (output, mut lines) = mpsc::channel(64);
-                    let run = paper_tools::monitor::run(monitor, source, cwd.as_ref(), path.as_deref(), retry, cancel, output);
+                    let (progress_tx, mut progress_rx) = watch::channel(None);
+                    let run = paper_tools::monitor::run(monitor, source, cwd.as_ref(), path.as_deref(), retry, cancel, output, progress_tx, recent.clone());
                     tokio::pin!(run);
                     let mut pending = Vec::new();
                     let tick = tokio::time::sleep(Duration::from_millis(100));
@@ -154,12 +222,27 @@ impl Session {
                             Some(line) = lines.recv(), if pending.len() < 64 => pending.push(line),
                             _ = &mut tick => {
                                 state.monitor_output(&session, &monitor_id, std::mem::take(&mut pending), &redactor).await;
+                                if progress_rx.has_changed().unwrap_or(false) {
+                                    let progress = *progress_rx.borrow_and_update();
+                                    if let Some(progress) = progress {
+                                        let _ = state.monitor_event(&session, Event::MonitorProgress {id:monitor_id.clone(), progress}).await;
+                                    }
+                                }
                                 tick.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(100));
                             }
                         }
                     };
                     while let Ok(line) = lines.try_recv() { pending.push(line); }
                     state.monitor_output(&session, &monitor_id, pending, &redactor).await;
+                    let progress = *progress_rx.borrow_and_update();
+                    if let Some(progress) = progress {
+                        let _ = state.monitor_event(&session, Event::MonitorProgress {id:monitor_id.clone(), progress}).await;
+                    }
+                    let mut tail: Vec<_> = recent.lock().expect("monitor recent output").iter().cloned().collect();
+                    if !tail.is_empty() {
+                        redact_lines(&mut tail, &redactor);
+                        let _ = state.monitor_event(&session, Event::MonitorTail {id:monitor_id.clone(), lines:tail}).await;
+                    }
                     let mut terminal = terminal;
                     terminal.detail = terminal.detail.map(|detail| redactor.text(&detail));
                     let _ = state.monitor_event(&session, Event::MonitorChanged(terminal)).await;
@@ -170,13 +253,39 @@ impl Session {
             }
         }
     }
+
+    pub(super) fn monitor_progress(
+        &mut self,
+        id: MonitorId,
+        progress: Progress,
+    ) -> Result<bool, RpcError> {
+        if !progress.valid() {
+            return Err(invalid(
+                "Progress requires a positive total at least as large as transferred bytes",
+            ));
+        }
+        let task = self
+            .stored
+            .monitors()
+            .get(&id)
+            .ok_or_else(|| invalid("Unknown task ID"))?;
+        if task.status != MonitorStatus::Running
+            || task
+                .progress
+                .is_some_and(|old| old == progress || old.bytes > progress.bytes)
+        {
+            return Ok(false);
+        }
+        self.append(None, Event::MonitorProgress { id, progress })?;
+        Ok(true)
+    }
 }
 
 impl Monitors {
     pub(crate) fn cancel_session(&self, session: &SessionId) {
-        for (owner, cancel) in self.jobs.lock().expect("monitor jobs").values() {
-            if owner == session {
-                cancel.cancel();
+        for job in self.jobs.lock().expect("monitor jobs").values() {
+            if &job.session == session {
+                job.cancel.cancel();
             }
         }
     }
@@ -202,17 +311,7 @@ impl State {
         if lines.is_empty() {
             return;
         }
-        for line in &mut lines {
-            let mut end = line.text.len();
-            line.text = redactor.text(&line.text);
-            if line.text.len() > end {
-                while !line.text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                line.text.truncate(end);
-                line.truncated = true;
-            }
-        }
+        redact_lines(&mut lines, redactor);
         let _ = self
             .monitor_event(
                 session,
@@ -234,5 +333,16 @@ impl State {
             reply,
         })
         .await
+    }
+}
+
+fn redact_lines(lines: &mut [MonitorLine], redactor: &crate::redact::Redactor) {
+    for line in lines {
+        let length = line.text.len();
+        line.text = redactor.text(&line.text);
+        if line.text.len() > length {
+            line.text.truncate(line.text.floor_char_boundary(length));
+            line.truncated = true;
+        }
     }
 }

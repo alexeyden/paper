@@ -8,6 +8,7 @@ use crate::{
     live::{self, Command, Live, Message, Startup},
     login::{self, Login},
     search::Search,
+    tasks::{self, Tasks},
     terminal::Terminal,
     Selection,
 };
@@ -203,6 +204,11 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 if let Some(login) = &mut app.login {
                     login.poll();
                 }
+                if let Some(live) = &live {
+                    if let Some(id) = app.tasks.refresh_id() {
+                        app.inspect_task(live, id);
+                    }
+                }
             }
             result = terminal.read(&mut bytes) => { result?; }
             _ = deadline(app.turn.ack_deadline()) => {
@@ -267,6 +273,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                         live = Some(Live::new(client, opened.transcript.session.clone(),
                             opened.transcript.sequence, opened.cursor_token));
                         app.transcript = opened.transcript;
+                        app.tasks.replace(opened.tasks);
                         app.preferences(&opened.preferences);
                         app.setup = None;
                         app.connected = true;
@@ -314,6 +321,7 @@ fn attach(config: UiConfig, caps: Caps, client: Client, opened: live::Opened) ->
         opened.cursor_token,
     );
     let mut app = App::new(opened.transcript, config, caps);
+    app.tasks.replace(opened.tasks);
     app.preferences(&opened.preferences);
     (app, live)
 }
@@ -553,6 +561,7 @@ impl Element {
 
 struct App {
     transcript: Transcript,
+    tasks: Tasks,
     composer: Composer,
     answer: Option<AnswerEditor>,
     info: Option<(String, Vec<String>, usize)>,
@@ -598,6 +607,7 @@ impl App {
     fn new(transcript: Transcript, config: UiConfig, caps: Caps) -> Self {
         Self {
             transcript,
+            tasks: Tasks::default(),
             composer: Composer::default(),
             answer: None,
             info: None,
@@ -751,6 +761,8 @@ impl App {
                         self.send_pending = false;
                         self.sending = None;
                         self.transcript = opened.transcript;
+                        self.tasks = Tasks::default();
+                        self.tasks.replace(opened.tasks);
                         self.composer = Composer::default();
                         self.viewport = Viewport::default();
                         self.reader = None;
@@ -793,6 +805,7 @@ impl App {
             }
             Message::Reconnected(baseline) => {
                 self.connected = true;
+                self.tasks.replace(baseline.tasks);
                 self.transcript.status = baseline.status;
                 self.transcript.active = baseline.active_turn_id;
                 self.preferences(&baseline.preferences);
@@ -831,6 +844,7 @@ impl App {
                     return Ok(());
                 }
                 self.transcript.apply(&record)?;
+                self.tasks.event(&record.event);
                 if matches!(record.event, Event::TurnCompleted(_) | Event::TurnFailed(_)) {
                     if let Some(completed_turn) = record.turn_id {
                         match &mut self.turn {
@@ -1079,6 +1093,11 @@ impl App {
                 }
             }
             self.info = Some(("Schedules".into(), rows, 0));
+        } else if let Ok(task) =
+            serde_json::from_value::<paper_core::monitor::Monitor>(value["task"].clone())
+        {
+            let lines = serde_json::from_value(value["output"].clone()).unwrap_or_default();
+            self.tasks.output(&task.id, lines);
         } else if let Some(items) = value["monitors"].as_array() {
             let rows = items
                 .iter()
@@ -1305,6 +1324,7 @@ impl App {
     fn local_command(&mut self, command: &str) -> bool {
         match command {
             "/help" => self.reader = Some(Reader::manual()),
+            "/tasks" if self.setup.is_none() => self.tasks.open(),
             "/login"
                 if self
                     .setup
@@ -1433,6 +1453,12 @@ impl App {
                 }
                 continue;
             };
+            if self.tasks.panel.is_some() {
+                if let Some(id) = self.tasks.key(key) {
+                    self.inspect_task(live, id);
+                }
+                continue;
+            }
             if let Some(search) = &mut self.search {
                 if matches!(key, Key::Escape | Key::Ctrl('c')) {
                     self.search = None;
@@ -1575,6 +1601,18 @@ impl App {
             }
         }
         Ok(false)
+    }
+
+    fn inspect_task(&mut self, live: &Live, id: paper_core::ids::MonitorId) {
+        if self.connected {
+            self.dispatch(
+                live,
+                Command::Operation {
+                    method: "shell.monitor",
+                    args: json!({"action":"inspect","id":id}),
+                },
+            );
+        }
     }
 
     fn scroll(&mut self, offset: f64) {
@@ -2038,6 +2076,11 @@ impl App {
             packet.anchor_to_viewport(&format!("{prefix}sheet"));
             packet.anchor_to_viewport(&format!("{prefix}chrome"));
         }
+        if self.connected {
+            terminal.vstatus.update(self.tasks.items());
+        } else {
+            terminal.vstatus.clear();
+        }
         terminal.send(packet)?;
         Ok(())
     }
@@ -2050,6 +2093,81 @@ impl App {
         editor: &[String],
         caret: [usize; 2],
     ) -> Vec<Draw> {
+        if let Some(panel) = &self.tasks.panel {
+            if let Some(detail) = &panel.detail {
+                let mut lines = vec![detail.id.0.clone()];
+                if let Some(task) = self.tasks.get(&detail.id) {
+                    lines.push(tasks::label(task));
+                    if let Some(source) = &task.source {
+                        lines.extend(layout::hard_wrap(source, page.width));
+                    }
+                    if let Some(error) = &task.detail {
+                        lines.extend(layout::hard_wrap(error, page.width));
+                    }
+                }
+                if detail.lines.is_empty() {
+                    lines.push("No captured output.".into());
+                }
+                for line in &detail.lines {
+                    let suffix = if line.truncated { " …" } else { "" };
+                    lines.extend(layout::hard_wrap(
+                        &format!("[{}] {}{suffix}", line.stream, line.text),
+                        page.width,
+                    ));
+                }
+                let title = self
+                    .tasks
+                    .get(&detail.id)
+                    .map_or_else(|| "Background task".into(), |task| task.name.clone());
+                let detail = self
+                    .tasks
+                    .panel
+                    .as_mut()
+                    .and_then(|panel| panel.detail.as_mut())
+                    .expect("task detail");
+                detail.scroll_limit = lines
+                    .len()
+                    .saturating_sub(usize::from(rows.saturating_sub(3)).max(1));
+                detail.offset = detail.offset.min(detail.scroll_limit);
+                return paint_dialog(
+                    page,
+                    rows,
+                    self.theme,
+                    &title,
+                    lines.iter().skip(detail.offset),
+                    "↑/↓ Scroll · Esc Tasks",
+                );
+            }
+            if self.tasks.items().is_empty() {
+                return paint_dialog(
+                    page,
+                    rows,
+                    self.theme,
+                    "Background tasks",
+                    ["No background tasks.".into()].iter(),
+                    "Esc Close",
+                );
+            }
+            return paint_picker(
+                page,
+                rows,
+                self.theme,
+                "Background tasks",
+                "↑/↓ Select · Enter Inspect · Esc Close",
+                self.tasks.items().len(),
+                panel.selected,
+                |i| {
+                    let task = &self.tasks.items()[i];
+                    PickerRow {
+                        name: task.name.clone(),
+                        right: tasks::label(task),
+                        path: task.id.0.clone(),
+                        detail: String::new(),
+                        compact: tasks::label(task),
+                    }
+                },
+            );
+        }
         if let Some(navigation) = &self.links {
             let graphical = links::graphical_available();
             let mut options = Vec::new();

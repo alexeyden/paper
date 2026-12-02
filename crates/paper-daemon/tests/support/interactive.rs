@@ -902,6 +902,156 @@ async fn interactive_probe_timeout_and_signal_restore_terminal() {
 }
 
 #[tokio::test]
+async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let cli = cli_binary();
+    let env = Env::new();
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let session = rpc
+        .call("session.create", json!({"cwd":env.cwd,"name":"work"}))
+        .await["result"]["session_id"]
+        .clone();
+    let bin = env.cwd.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let stub = bin.join("vstatus");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$VSTATUS_LOG\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = env.cwd.join("vstatus.log");
+    let mut command = env.command(cli);
+    command
+        .args(["attach", "work"])
+        .env("PATH", &bin)
+        .env("VSTATUS_LOG", &log);
+    let mut terminal = pty::Pty::spawn(command, 124, 36);
+    terminal.probe(b"").await;
+    terminal
+        .until("task sheet ready", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+    let known = rpc.call("shell.monitor", json!({
+        "session_id":session,"action":"start","name":"Known download",
+        "command":r#"printf '%s\n' 'PAPER_PROGRESS {"bytes":30,"total":100}'; echo known.log; while [ ! -f done-known ]; do sleep .05; done; printf '%s\n' 'PAPER_PROGRESS {"bytes":100,"total":100}'"#
+    })).await["result"]["id"].as_str().unwrap().to_owned();
+    let unknown = rpc.call("shell.monitor", json!({
+        "session_id":session,"action":"start","name":"Unknown download",
+        "command":r#"printf '%s\n' 'PAPER_PROGRESS {"bytes":42}'; echo unknown.log; while [ ! -f done-unknown ]; do sleep .05; done; exit 7"#
+    })).await["result"]["id"].as_str().unwrap().to_owned();
+    let build = rpc.call("shell.monitor", json!({
+        "session_id":session,"action":"start","name":"Build job",
+        "command":r#"i=0; while [ "$i" -lt 600 ]; do echo "recent-build-$i"; i=$((i + 1)); done; while [ ! -f done-build ]; do sleep .05; done"#
+    })).await["result"]["id"].as_str().unwrap().to_owned();
+
+    terminal.send(b"/tasks\r").await;
+    terminal
+        .until("live task list with known and unknown totals", |pty| {
+            pty.screen.text("chrome", "Background tasks")
+                && pty.screen.text("chrome", "Known download")
+                && pty.screen.text("chrome", "Unknown download")
+                && pty.screen.text("chrome", "30%")
+                && pty.screen.text("chrome", "42 bytes")
+                && pty.screen.text("chrome", "Build job")
+        })
+        .await;
+    let indicator = |id: &str, content: &str| {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(" set ") && line.contains(id))
+            .next_back()
+            .is_some_and(|line| line.contains(content))
+    };
+    terminal
+        .until("separate vstatus indicators", |_| {
+            indicator(&known, "-p 30")
+                && indicator(&unknown, "--spin")
+                && indicator(&build, "--spin")
+        })
+        .await;
+    terminal.send(b"\x1b[B\x1b[B\r").await;
+    terminal
+        .until(
+            "build inspector shows recent output beyond transcript cap",
+            |pty| {
+                pty.screen.text("chrome", "Build job")
+                    && pty.screen.text("chrome", "recent-build-599")
+            },
+        )
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("back to task list", |pty| {
+            pty.screen.text("chrome", "Background tasks")
+        })
+        .await;
+
+    fs::write(env.cwd.join("done-known"), "").unwrap();
+    terminal
+        .until("only the known download finished", |pty| {
+            pty.screen.text("chrome", "Completed") && pty.screen.text("chrome", "42 bytes")
+        })
+        .await;
+    terminal
+        .until(
+            "completed vstatus item has no spinner or percentage argument",
+            |_| {
+                indicator(&known, "-l info -- Known download · Completed")
+                    && indicator(&unknown, "--spin")
+            },
+        )
+        .await;
+    fs::write(env.cwd.join("done-unknown"), "").unwrap();
+    terminal
+        .until("failure status visible in list", |pty| {
+            pty.screen.text("chrome", "Failed · exit 7")
+        })
+        .await;
+    terminal
+        .until("failure status visible through vstatus", |_| {
+            indicator(&unknown, "-l error -- Unknown download · Failed · exit 7")
+        })
+        .await;
+    let cancel = rpc
+        .call(
+            "shell.monitor",
+            json!({"session_id":session,"action":"cancel","id":build}),
+        )
+        .await;
+    assert_eq!(cancel["result"]["cancelled"], true);
+    terminal
+        .until("cancelled task visible", |pty| {
+            pty.screen.text("chrome", "Cancelled")
+        })
+        .await;
+    terminal
+        .until("cancelled vstatus task", |_| {
+            indicator(&build, "-l warn -- Build job · Cancelled")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("task panel closed", |pty| {
+            pty.screen.text("chrome", "Ready")
+        })
+        .await;
+    terminal.send(b"/quit\r").await;
+    verify_pty_exit(terminal).await;
+
+    let inspection = rpc
+        .call(
+            "shell.monitor",
+            json!({"session_id":session,"action":"inspect","id":known}),
+        )
+        .await;
+    assert_eq!(inspection["result"]["task"]["progress"]["bytes"], 100);
+    assert_eq!(inspection["result"]["output"][0]["text"], "known.log");
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn interactive_image_artifacts_survive_restart_and_redisplay_after_scrolling() {
     let cli = cli_binary();
     let env = Env::new();

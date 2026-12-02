@@ -50,6 +50,7 @@ pub struct Opened {
     pub transcript: Transcript,
     pub preferences: HashMap<String, bool>,
     pub cursor_token: Option<SessionId>,
+    pub tasks: Vec<paper_core::monitor::Monitor>,
 }
 
 enum Pending {
@@ -204,6 +205,7 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
                 transcript,
                 preferences: HashMap::new(),
                 cursor_token: None,
+                tasks: Vec::new(),
             },
         ));
     }
@@ -216,6 +218,7 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
             transcript,
             preferences: baseline.preferences,
             cursor_token: Some(baseline.cursor_token),
+            tasks: baseline.tasks,
         },
     ))
 }

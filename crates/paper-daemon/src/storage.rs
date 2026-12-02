@@ -34,6 +34,11 @@ struct Recovery {
     #[serde(default)]
     monitors: HashMap<MonitorId, Monitor>,
     #[serde(default)]
+    monitor_order: std::collections::VecDeque<MonitorId>,
+    #[serde(default)]
+    monitor_recent:
+        HashMap<MonitorId, std::collections::VecDeque<paper_core::monitor::MonitorLine>>,
+    #[serde(default)]
     goal: Option<Goal>,
     #[serde(default)]
     usage: Option<Usage>,
@@ -53,6 +58,8 @@ impl Default for Recovery {
             active: None,
             todos: Vec::new(),
             monitors: HashMap::new(),
+            monitor_order: Default::default(),
+            monitor_recent: HashMap::new(),
             goal: None,
             usage: Some(Usage::default()),
             usage_by_selection: Some(Vec::new()),
@@ -107,6 +114,31 @@ impl Stored {
     }
     pub fn monitors(&self) -> &HashMap<MonitorId, Monitor> {
         &self.recovery.monitors
+    }
+
+    pub fn tasks(&self) -> Vec<&Monitor> {
+        let mut running: Vec<_> = self
+            .monitors()
+            .values()
+            .filter(|task| task.status == MonitorStatus::Running)
+            .collect();
+        running.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        running.extend(
+            self.recovery
+                .monitor_order
+                .iter()
+                .rev()
+                .filter_map(|id| self.monitors().get(id))
+                .filter(|task| task.status != MonitorStatus::Running),
+        );
+        running
+    }
+
+    pub fn monitor_recent(
+        &self,
+        id: &MonitorId,
+    ) -> Option<&std::collections::VecDeque<paper_core::monitor::MonitorLine>> {
+        self.recovery.monitor_recent.get(id)
     }
 
     pub fn interrupt_monitors(&mut self) -> io::Result<()> {
@@ -535,7 +567,43 @@ impl Recovery {
                 }
             }
             Event::MonitorChanged(monitor) if monitor.version == 1 => {
-                self.monitors.insert(monitor.id.clone(), monitor.clone());
+                let mut monitor = monitor.clone();
+                if let Some(previous) = self.monitors.get(&monitor.id) {
+                    monitor.progress = monitor.progress.or(previous.progress);
+                }
+                self.monitor_order.retain(|id| *id != monitor.id);
+                self.monitor_order.push_back(monitor.id.clone());
+                if self.monitor_order.len() > 32 {
+                    let old = self.monitor_order.pop_front().expect("oldest monitor");
+                    if self
+                        .monitors
+                        .get(&old)
+                        .is_none_or(|task| task.status != MonitorStatus::Running)
+                    {
+                        self.monitor_recent.remove(&old);
+                    }
+                }
+                self.monitors.insert(monitor.id.clone(), monitor);
+            }
+            Event::MonitorProgress { id, progress } => {
+                if let Some(monitor) = self.monitors.get_mut(id) {
+                    monitor.progress = Some(*progress);
+                }
+            }
+            Event::MonitorOutput { id, lines } if self.monitors.contains_key(id) => {
+                let recent = self.monitor_recent.entry(id.clone()).or_default();
+                for line in lines {
+                    if recent.len() >= 24 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(line.clone());
+                }
+            }
+            Event::MonitorTail { id, lines } if self.monitors.contains_key(id) => {
+                self.monitor_recent.insert(
+                    id.clone(),
+                    lines.iter().rev().take(24).rev().cloned().collect(),
+                );
             }
             Event::TodoChanged { version: 1, items } => self.todos.clone_from(items),
             Event::GoalChanged(goal) if goal.version == 1 => self.goal = Some(goal.clone()),

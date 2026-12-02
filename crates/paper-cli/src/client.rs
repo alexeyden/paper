@@ -358,6 +358,8 @@ pub(crate) struct Baseline {
     pub reset: bool,
     pub status: Status,
     pub active_turn_id: Option<TurnId>,
+    #[serde(default)]
+    pub tasks: Vec<paper_core::monitor::Monitor>,
     pub preferences: HashMap<String, bool>,
 }
 

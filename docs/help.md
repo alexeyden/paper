@@ -120,11 +120,21 @@ files by paths relative to the skill directory.
 /monitor ws feed | ws://localhost:9000
 /monitor list
 /monitor cancel ID
+/tasks
 /goal set --budget=10000 Audit the repository
 /goal get
 /goal complete
 /goal clear
 ```
+
+Use `/tasks` to see running and recent background tasks. Select one and press
+Enter to inspect its command and recent output. Each task has its own vstatus
+item in supported panes when `vstatus` is installed on Paper's host.
+
+To report transfer progress, a monitored command can print
+`PAPER_PROGRESS {"bytes":30,"total":100}` on its own line. Omit `total` for an
+indeterminate transfer. The assistant can also report observed counts using
+the monitor's task ID. The task list and vstatus use the same progress.
 
 Schedules and monitors keep running when a sheet detaches. For recurring
 schedules, add `--catch-up` before the pipe to run one missed occurrence

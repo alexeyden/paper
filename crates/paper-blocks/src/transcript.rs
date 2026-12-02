@@ -375,6 +375,7 @@ impl Transcript {
                     self.monitors.insert(monitor.id.clone(), index);
                 }
             }
+            Event::MonitorProgress { .. } | Event::MonitorTail { .. } => {}
             Event::MonitorOutput { id, lines } => {
                 if let Some(&index) = self.monitors.get(id) {
                     if let Content::Disclosure { text, .. } = &mut self.blocks[index].content {

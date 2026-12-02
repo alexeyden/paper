@@ -20,6 +20,7 @@ const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b
 const LEAVE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h";
 
 pub struct Terminal {
+    pub(crate) vstatus: crate::vstatus::Vstatus,
     input: AsyncFd<File>,
     saved: libc::termios,
     output: io::Stdout,
@@ -47,6 +48,7 @@ impl Terminal {
         let saved = unsafe { saved.assume_init() };
         set_raw(fd, saved)?;
         Ok(Self {
+            vstatus: Default::default(),
             input,
             saved,
             output: io::stdout(),
@@ -149,6 +151,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.vstatus.clear();
         if self.enabled {
             let _ = self.suspend();
         }

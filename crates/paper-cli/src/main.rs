@@ -8,7 +8,9 @@ mod links;
 mod live;
 mod login;
 mod search;
+mod tasks;
 mod terminal;
+mod vstatus;
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use std::{path::PathBuf, process::ExitCode};

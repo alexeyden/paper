@@ -1,8 +1,18 @@
 use crate::shell;
 use futures_util::StreamExt;
-use paper_core::monitor::{Monitor, MonitorLine, MonitorStatus};
-use std::{ffi::OsStr, io, path::Path, time::Duration};
-use tokio::{io::AsyncReadExt, sync::mpsc};
+use paper_core::monitor::{Monitor, MonitorLine, MonitorStatus, Progress};
+use std::{
+    collections::VecDeque,
+    ffi::OsStr,
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{mpsc, watch},
+};
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +25,8 @@ pub enum Source {
     WebSocket(String),
 }
 
+pub type RecentOutput = Arc<Mutex<VecDeque<MonitorLine>>>;
+
 pub async fn run(
     mut monitor: Monitor,
     source: Source,
@@ -23,9 +35,13 @@ pub async fn run(
     retry: bool,
     cancel: CancellationToken,
     output: mpsc::Sender<MonitorLine>,
+    progress: watch::Sender<Option<Progress>>,
+    recent: RecentOutput,
 ) -> Monitor {
     let mut capture = Capture {
         output,
+        progress,
+        recent,
         bytes: 0,
         lines: 0,
         dropped_lines: 0,
@@ -75,6 +91,8 @@ pub async fn run(
 
 struct Capture {
     output: mpsc::Sender<MonitorLine>,
+    progress: watch::Sender<Option<Progress>>,
+    recent: RecentOutput,
     bytes: usize,
     lines: usize,
     dropped_lines: u64,
@@ -84,6 +102,16 @@ struct Capture {
 
 impl Capture {
     fn push(&mut self, stream: &str, bytes: &[u8], omitted: u64) {
+        if omitted == 0 {
+            if let Some(frame) = bytes.strip_prefix(b"PAPER_PROGRESS ") {
+                if let Ok(progress) = serde_json::from_slice::<Progress>(frame) {
+                    if progress.valid() {
+                        self.progress.send_replace(Some(progress));
+                        return;
+                    }
+                }
+            }
+        }
         self.notice();
         let text = String::from_utf8_lossy(bytes);
         let mut end = text.len().min(MAX_LINE);
@@ -92,12 +120,19 @@ impl Capture {
         }
         let omitted = omitted.saturating_add((text.len() - end) as u64);
         let text = &text[..end];
+        let line = MonitorLine {
+            stream: stream.into(),
+            text: text.to_owned(),
+            truncated: omitted > 0,
+        };
+        {
+            let mut recent = self.recent.lock().expect("monitor recent output");
+            if recent.len() >= 24 {
+                recent.pop_front();
+            }
+            recent.push_back(line.clone());
+        }
         if self.lines < MAX_LINES - 1 && self.bytes + text.len() <= MAX_RETAINED - 64 {
-            let line = MonitorLine {
-                stream: stream.into(),
-                text: text.to_owned(),
-                truncated: omitted > 0,
-            };
             let len = line.text.len();
             if self.output.try_send(line).is_ok() {
                 self.bytes += len;

@@ -190,13 +190,13 @@ Paper creates a session only when the user chooses **New session**. Press Esc to
 
 ## 29. Handle links in local and SSH sessions
 
-**Feature request · Open**
+**Feature request · Closed**
 
-Preserve the destination of each Markdown link. Clicking a link or activating it by keyboard should show its destination and offer two choices: open with a terminal tool appropriate to the target (such as vmd, `$EDITOR`, or vplay), or open with `xdg-open`.
+Click a Markdown link to see its destination and choose a terminal tool or `xdg-open`. With a sheet block selected, press `l` and use the arrow keys to focus a link. Enter opens the chooser, `o` opens directly in the terminal, `O` opens directly with `xdg-open`, and `c` copies the link’s path or URL. Esc returns focus to the same block. Outside link navigation, `c` copies the block.
 
-Add a link navigation mode scoped to the selected sheet block. Let the user move between links and act on the focused destination. Enter opens the chooser, `o` opens directly with a TUI tool, `O` opens directly with `xdg-open`, and `c` copies the link’s path or URL. Esc returns focus to the same block. Outside link navigation, `c` still copies the block.
+Relative file links resolve against the session’s working directory. Terminal tools run on the Paper host. Local sessions can invoke `xdg-open` directly. In SSH sessions, the chooser disables graphical opening and the `O` shortcut. Terminal opening and copying remain available.
 
-Resolve relative paths against the Paper session’s working directory. Over SSH, a TUI tool can open the file on the session host, while a web URL opened graphically should reach the desktop running Veter. How to make a remote file available to a local graphical opener remains a design question. Verify both opening modes and copying with a block containing multiple links whose labels differ from their destinations.
+PTY coverage exercises the chooser, shortcuts, and opener arguments with a web URL and a workspace file whose labels differ from their destinations. The SSH case sets `SSH_CONNECTION` and checks that graphical opening is disabled.
 
 ## 30. Page long sessions and bound memory use for image-heavy sheets
 

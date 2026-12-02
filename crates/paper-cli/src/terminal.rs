@@ -45,9 +45,7 @@ impl Terminal {
         let mut saved = MaybeUninit::uninit();
         syscall(unsafe { libc::tcgetattr(fd, saved.as_mut_ptr()) })?;
         let saved = unsafe { saved.assume_init() };
-        let mut raw = saved;
-        unsafe { libc::cfmakeraw(&mut raw) };
-        syscall(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) })?;
+        set_raw(fd, saved)?;
         Ok(Self {
             input,
             saved,
@@ -72,10 +70,22 @@ impl Terminal {
     }
 
     pub fn enter(&mut self) -> io::Result<()> {
+        set_raw(self.input.get_ref().as_raw_fd(), self.saved)?;
         // Veter indexes the active text grid for hints. Preserve the shell
         // grid on the main screen while the graphics sheet is visible.
         self.enabled = true;
         self.write(ENTER)
+    }
+
+    pub fn suspend(&mut self) -> io::Result<()> {
+        let mut packet = Packet::default();
+        packet.delete_prefix(&self.prefix);
+        self.send(packet)?;
+        self.write(LEAVE)?;
+        self.enabled = false;
+        syscall(unsafe {
+            libc::tcsetattr(self.input.get_ref().as_raw_fd(), libc::TCSANOW, &self.saved)
+        })
     }
 
     pub fn dimensions(&self) -> Result<[u16; 2]> {
@@ -139,15 +149,12 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        if self.enabled {
+            let _ = self.suspend();
+        }
         let _ = unsafe {
             libc::tcsetattr(self.input.get_ref().as_raw_fd(), libc::TCSANOW, &self.saved)
         };
-        if self.enabled {
-            let mut packet = Packet::default();
-            packet.delete_prefix(&self.prefix);
-            let _ = self.send(packet);
-            let _ = self.write(LEAVE);
-        }
     }
 }
 
@@ -157,6 +164,11 @@ fn syscall(result: libc::c_int) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn set_raw(fd: libc::c_int, mut attributes: libc::termios) -> io::Result<()> {
+    unsafe { libc::cfmakeraw(&mut attributes) };
+    syscall(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &attributes) })
 }
 
 #[derive(Default)]

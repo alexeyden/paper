@@ -4,6 +4,7 @@ use crate::{
     composer::Composer,
     images::{Images, VIEW_LIMIT},
     input::{Input, Key},
+    links,
     live::{self, Command, Live, Message, Startup},
     login::{self, Login},
     search::Search,
@@ -35,7 +36,7 @@ use std::{
 };
 use tokio::{
     signal::unix::{signal, SignalKind},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::{interval, sleep_until, Instant, MissedTickBehavior},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -117,6 +118,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
     let mut frame_due = Some(Instant::now());
     let mut dimensions = terminal.dimensions()?;
     let mut reanchor = false;
+    let mut graphical_openers = JoinSet::new();
     // A multiplexer can update the PTY without a SIGWINCH reaching this client.
     let mut size_check = interval(Duration::from_millis(250));
     size_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -132,6 +134,44 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 return Ok(0);
             }
             bytes.clear();
+        }
+        if let Some(mut opener) = app.link_open.take() {
+            if opener.graphical {
+                match opener.spawn() {
+                    Ok(child) => {
+                        graphical_openers.spawn(async move { opener.wait(child).await });
+                    }
+                    Err(error) => app.link_message(format!("{error:#}")),
+                }
+            } else {
+                terminal.suspend()?;
+                let result = match opener.spawn() {
+                    Ok(child) => {
+                        let wait = opener.wait(child);
+                        tokio::pin!(wait);
+                        loop {
+                            tokio::select! {
+                                result = &mut wait => break result,
+                                _ = terminate.recv() => return Ok(143),
+                                _ = hangup.recv() => return Ok(129),
+                                _ = quit.recv() => return Ok(131),
+                                _ = interrupt.recv() => {}
+                            }
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                terminal.enter()?;
+                keys = Input::default();
+                app.sheet = Element::default();
+                app.chrome = Element::default();
+                app.images.forget_uploads();
+                dimensions = terminal.dimensions()?;
+                reanchor = true;
+                if let Err(error) = result {
+                    app.link_message(format!("{error:#}"));
+                }
+            }
         }
         if terminal.pending_escape() || keys.waiting_escape() {
             escape.get_or_insert_with(|| Instant::now() + ESCAPE_TIME);
@@ -246,6 +286,11 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 frame_due = None;
             }
             changed = app.images.complete() => app.dirty |= changed,
+            Some(result) = graphical_openers.join_next(), if !graphical_openers.is_empty() => {
+                if let Err(error) = result? {
+                    app.link_message(format!("{error:#}"));
+                }
+            }
         }
     }
 }
@@ -499,6 +544,8 @@ struct App {
     info: Option<(String, Vec<String>, usize)>,
     reader: Option<Reader>,
     search: Option<Search>,
+    links: Option<links::Navigation>,
+    link_open: Option<links::Open>,
     login: Option<Login>,
     setup: Option<Startup>,
     viewport: Viewport,
@@ -539,6 +586,8 @@ impl App {
             info: None,
             reader: None,
             search: None,
+            links: None,
+            link_open: None,
             login: None,
             setup: None,
             viewport: Viewport::default(),
@@ -1279,6 +1328,13 @@ impl App {
             if !matches!(key, Key::Click(..)) {
                 self.last_sheet_click = None;
             }
+            if self.links.is_some() {
+                self.link_key(key, terminal)?;
+                if self.link_open.is_some() {
+                    break;
+                }
+                continue;
+            }
             if let Some(reader) = &mut self.reader {
                 if reader.key(key) {
                     let group = reader.group.take();
@@ -1556,6 +1612,76 @@ impl App {
         Ok(())
     }
 
+    fn link_key(&mut self, key: Key, terminal: &mut Terminal) -> Result<()> {
+        let navigation = self.links.as_mut().expect("link navigation");
+        let cwd = Path::new(&self.transcript.cwd);
+        match navigation.key(key) {
+            links::Action::None => {}
+            links::Action::Close => self.links = None,
+            links::Action::Copy => {
+                terminal.copy(&links::copy_destination(navigation.destination(), cwd))?;
+                navigation.message = Some("Copied link destination".into());
+            }
+            links::Action::Open { graphical } => {
+                match links::Open::new(navigation.destination(), cwd, graphical) {
+                    Ok(opener) => {
+                        navigation.message = None;
+                        self.link_open = Some(opener);
+                    }
+                    Err(error) => navigation.message = Some(format!("{error:#}")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn link_message(&mut self, message: String) {
+        if let Some(navigation) = &mut self.links {
+            navigation.message = Some(message);
+        } else {
+            self.notice = Some(message);
+        }
+        self.dirty = true;
+    }
+
+    fn navigate_links(&mut self, index: usize, terminal: &Terminal) -> Result<()> {
+        let Some(block) = self.transcript.blocks().get(index) else {
+            return Ok(());
+        };
+        if !matches!(block.content, Content::Markdown(_)) {
+            return Ok(());
+        }
+        let destinations = if let Some(laid) = self
+            .viewport
+            .layout(index)
+            .filter(|_| self.viewport.open(block))
+        {
+            laid.links.clone()
+        } else {
+            let [cols, _] = terminal.dimensions()?;
+            let width = if self.narrow {
+                Page::new(cols, 0.0, self.narrow_width, self.caps.cell).width
+            } else {
+                Page::wide(cols, 0.0, self.caps.cell).width
+            };
+            layout::Layout::build(
+                block,
+                true,
+                Geometry {
+                    width,
+                    cell: self.caps.cell,
+                },
+                self.theme,
+                &|_| None,
+            )
+            .links
+        };
+        if !destinations.is_empty() {
+            self.links = Some(links::Navigation::new(destinations, 0, false));
+        }
+        Ok(())
+    }
+
     fn sheet_key(&mut self, key: Key, terminal: &mut Terminal, live: &Live) -> Result<()> {
         let scroll = self.viewport.scroll();
         let page = self.viewport.page().max(1.0);
@@ -1594,6 +1720,14 @@ impl App {
                         'g' => self.scroll(0.0),
                         'G' => self.scroll(self.viewport.total()),
                         'w' => self.narrow = !self.narrow,
+                        'l' => {
+                            if let Some(index) = self.selected {
+                                self.navigate_links(index, terminal)?;
+                                if self.links.is_some() {
+                                    break;
+                                }
+                            }
+                        }
                         'c' => {
                             if let Some(index) = self.selected {
                                 self.action(index, Action::Copy, terminal, live)?;
@@ -1626,6 +1760,16 @@ impl App {
         live: &Live,
     ) -> Result<()> {
         let value = match action {
+            Action::Link(link) => {
+                if let Some(laid) = self
+                    .viewport
+                    .layout(index)
+                    .filter(|laid| link < laid.links.len())
+                {
+                    self.links = Some(links::Navigation::new(laid.links.clone(), link, true));
+                }
+                return Ok(());
+            }
             Action::Toggle => {
                 if let Some(block) = self.transcript.blocks().get(index) {
                     if let Content::ToolGroup(group) = &block.content {
@@ -1820,6 +1964,41 @@ impl App {
         editor: &[String],
         caret: [usize; 2],
     ) -> Vec<Draw> {
+        if let Some(navigation) = &self.links {
+            let graphical = links::graphical_available();
+            let mut options = Vec::new();
+            if let Some(choice) = navigation.choice() {
+                options.push(format!(
+                    "{} Open in terminal",
+                    if choice { " " } else { "›" }
+                ));
+                options.push(if graphical {
+                    format!("{} Open with xdg-open", if choice { "›" } else { " " })
+                } else {
+                    "  xdg-open unavailable over SSH".into()
+                });
+            }
+            let mut lines = layout::hard_wrap(navigation.destination(), page.width);
+            if let Some(message) = &navigation.message {
+                options.extend(layout::hard_wrap(message, page.width));
+            }
+            let room = usize::from(rows.saturating_sub(3));
+            lines.truncate(room.saturating_sub(options.len()).max(1));
+            lines.extend(options);
+            let footer = if graphical {
+                "↑/↓ Move · Enter · o Terminal · O Desktop · c Copy · Esc Close"
+            } else {
+                "↑/↓ Move · Enter · o Terminal · c Copy · Esc Close"
+            };
+            return paint_dialog(
+                page,
+                rows,
+                self.theme,
+                &navigation.heading(),
+                lines.iter(),
+                footer,
+            );
+        }
         if let Some(reader) = &mut self.reader {
             if reader.refresh(&self.transcript) {
                 return reader.draw(page, rows, self.theme, self.caps.commands);

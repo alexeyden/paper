@@ -4,6 +4,7 @@ mod composer;
 mod images;
 mod input;
 mod interactive;
+mod links;
 mod live;
 mod login;
 mod search;

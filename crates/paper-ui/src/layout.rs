@@ -49,6 +49,7 @@ pub enum Action {
     Toggle,
     Copy,
     CopyCode,
+    Link(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ pub struct Layout {
     pub height: f32,
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
+    pub links: Vec<String>,
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
     pub(crate) search: Option<TextMap>,
@@ -112,6 +114,7 @@ impl Layout {
                 height: 0.0,
                 items: Vec::new(),
                 hits: Vec::new(),
+                links: Vec::new(),
                 code: Vec::new(),
                 image_sizes: Vec::new(),
                 search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
@@ -218,6 +221,7 @@ impl Layout {
 struct InlineRun {
     end: usize,
     style: Style,
+    link: Option<usize>,
 }
 
 struct Builder<'a, F> {
@@ -551,6 +555,19 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             let top = self.y;
             let mut height = 1.0_f32;
             for (i, cell) in row.into_iter().enumerate() {
+                if cell.iter().any(|inline| matches!(inline, Inline::Link(_))) {
+                    self.y = top;
+                    self.inlines(
+                        cell,
+                        x + i as f32 * col,
+                        capacity as f32,
+                        1.0,
+                        u8::from(row_index == 0),
+                    );
+                    height = height.max(self.y - top);
+                    self.y = top;
+                    continue;
+                }
                 let value = markdown::plain(cell);
                 let right = row_index > 0 && value.trim().replace(',', "").parse::<f64>().is_ok();
                 let x = x + i as f32 * col + if right { col - gutter } else { 0.0 };
@@ -588,18 +605,24 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }
         for inline in inlines {
             match inline {
+                Inline::Link(destination) => self.laid.links.push(destination),
                 Inline::Text(part, mut style) => {
                     if part.is_empty() {
                         continue;
                     }
                     style.font |= font;
+                    let link = style.link.then(|| self.laid.links.len() - 1);
                     text.push_str(&clean(&part));
-                    if let Some(last) = runs.last_mut().filter(|last| last.style == style) {
+                    if let Some(last) = runs
+                        .last_mut()
+                        .filter(|last| last.style == style && last.link == link)
+                    {
                         last.end = text.len();
                     } else {
                         runs.push(InlineRun {
                             end: text.len(),
                             style,
+                            link,
                         });
                     }
                 }
@@ -615,7 +638,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         search.separate('\n');
                     }
                 }
-                Inline::Image { path, alt } => {
+                Inline::Image { path, alt, link } => {
                     self.inline_text(&text, &runs, x, scale, limit);
                     text.clear();
                     runs.clear();
@@ -642,6 +665,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         alt: shown,
                         resolved: size.is_some(),
                     });
+                    if link {
+                        self.link_hit(self.laid.links.len() - 1, [x, self.y, w, h]);
+                    }
                     self.y += h + 0.15;
                 }
             }
@@ -664,7 +690,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         &row[start..at],
                         x + row[..start].width() as f32 * scale,
                         scale,
-                        runs[run].style,
+                        &runs[run],
                     );
                     start = at;
                     while source_at >= runs[run].end {
@@ -676,17 +702,30 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 &row[start..],
                 x + row[..start].width() as f32 * scale,
                 scale,
-                runs[run].style,
+                &runs[run],
             );
             self.y += scale;
         });
     }
 
-    fn inline_run(&mut self, text: &str, x: f32, scale: f32, style: Style) {
+    fn link_hit(&mut self, index: usize, bounds: Rect) {
+        if self.mode != Mode::Index && bounds[2] > 0.0 {
+            self.laid.hits.push(Hit {
+                bounds,
+                action: Action::Link(index),
+            });
+        }
+    }
+
+    fn inline_run(&mut self, text: &str, x: f32, scale: f32, run: &InlineRun) {
         if text.is_empty() {
             return;
         }
+        let style = run.style;
         let at = [x, self.y];
+        if let Some(index) = run.link {
+            self.link_hit(index, [x, self.y, text.width() as f32 * scale, scale]);
+        }
         if style.chip {
             self.rect(
                 [at[0], at[1], text.width() as f32 * scale, scale],

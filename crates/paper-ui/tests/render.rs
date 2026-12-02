@@ -38,6 +38,30 @@ fn shape(layout: &Layout) -> Vec<(String, f32, bool)> {
 }
 
 #[test]
+fn markdown_link_hits_follow_wrapped_labels_and_table_cells() {
+    let md = markdown(1, "[One **long label**](first.md) [Again](first.md)\n\n| File |\n|---|\n| [![Icon](icon.png)](second.md) |");
+    let geometry = Geometry {
+        width: 10,
+        cell: [9, 20],
+    };
+    let laid = Layout::build(&md, true, geometry, Theme::LIGHT, &|_| None);
+    assert_eq!(laid.links, ["first.md", "first.md", "second.md"]);
+    let mut wrapped_rows: Vec<_> = laid
+        .hits
+        .iter()
+        .filter_map(|hit| matches!(hit.action, Action::Link(0)).then_some(hit.bounds[1]))
+        .collect();
+    wrapped_rows.dedup();
+    assert!(wrapped_rows.len() > 1);
+    for index in 1..laid.links.len() {
+        assert!(laid
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, Action::Link(found) if found == index)));
+    }
+}
+
+#[test]
 fn fixed_metrics_markdown_and_disclosure() {
     let md = markdown(1, "# Guide\n\nText **bold** *italic* and `chip`\n\n> A quote\n\n- First\n- Second\n\n```sh\necho 雪\n```\n\n| Label | Value |\n|---|---:|\n| Wide 猫 | 42 |\n\n![tiny](tiny.png) ![missing](bad.png)");
     let geometry = Geometry {

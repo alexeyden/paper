@@ -60,7 +60,11 @@ async fn notify_fixture(peer: &mut BufReader<UnixStream>, sequence: u64, kind: &
 
 pub(super) async fn verify_pty_exit(mut terminal: pty::Pty) {
     terminal
-        .until("terminal cleanup", |pty| pty.contains_raw(b"\x1b[?25h"))
+        .until("terminal cleanup", |pty| {
+            pty.contains_raw(b"\x1b[?25h")
+                && pty.screen.element("sheet").is_none()
+                && pty.screen.element("chrome").is_none()
+        })
         .await;
     assert!(terminal.screen.element("sheet").is_none());
     assert!(terminal.screen.element("chrome").is_none());
@@ -85,6 +89,172 @@ pub(super) fn replay_veter(mode: &str, raw: &[u8]) {
         .unwrap();
     child.stdin.take().unwrap().write_all(raw).unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+#[tokio::test]
+async fn interactive_links_open_and_copy_destinations_locally_and_over_ssh() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let cli = cli_binary();
+    let env = Env::new();
+    let reply =
+        "[Web reference](https://example.test/guide) and [Workspace file](./note%20with%20space.txt)";
+    let (url, fixture) = mock(vec![Response::Stream(
+        choice(json!({"content":reply}), None) + &done("stop"),
+    )])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let stored = output(
+        env.command(cli)
+            .args(["--name", "links", "-p", "Fixture"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(stored.status.success(), "{stored:?}");
+
+    let programs = env.cwd.join("bin");
+    fs::create_dir(&programs).unwrap();
+    let opened = env.cwd.join("opened");
+    let path = env.cwd.join("note with space.txt");
+    fs::write(&path, "fixture").unwrap();
+    for name in ["xdg-open", "editor", "browser"] {
+        let program = programs.join(name);
+        fs::write(
+            &program,
+            format!("#!/bin/sh\nprintf '%s\\n' '{name}' \"$@\" >> \"$OPENED\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    for remote in [false, true] {
+        fs::write(&opened, "").unwrap();
+        let mut command = env.command(cli);
+        command
+            .args(["attach", "links"])
+            .env("PATH", &programs)
+            .env("OPENED", &opened)
+            .env("EDITOR", "editor --fixture")
+            .env("BROWSER", "browser");
+        if remote {
+            command.env("SSH_CONNECTION", "192.0.2.1 1234 192.0.2.2 22");
+        }
+        let mut terminal = pty::Pty::spawn(command, 100, 24);
+        terminal.probe(b"").await;
+        terminal
+            .until("rendered Markdown links", |pty| {
+                pty.screen.text("sheet", "Web reference")
+                    && pty.screen.text("sheet", "Workspace file")
+            })
+            .await;
+        let at = terminal
+            .screen
+            .element("sheet")
+            .unwrap()
+            .commands
+            .iter()
+            .find_map(|draw| match draw {
+                pty::Draw::Text { at, text, .. } if text == "Web reference" => Some(*at),
+                _ => None,
+            })
+            .unwrap();
+        let (col, row) = (at[0] as u16 + 1, (at[1] - 0.5).ceil() as u16 + 1);
+        terminal
+            .send(format!("\x1b[<0;{col};{row}M").as_bytes())
+            .await;
+        terminal
+            .until("clicked web link chooser", |pty| {
+                pty.screen.text("chrome", "Open link · 1 of 2")
+                    && pty.screen.text("chrome", "https://example.test/guide")
+            })
+            .await;
+        assert!(terminal.screen.text("chrome", "Open in terminal"));
+        let web = "https://example.test/guide";
+        if remote {
+            assert!(terminal
+                .screen
+                .text("chrome", "xdg-open unavailable over SSH"));
+            terminal.send(b"O\tc").await;
+            let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(web));
+            terminal
+                .until("copied web URL over SSH", |pty| {
+                    pty.contains_raw(clipboard.as_bytes())
+                })
+                .await;
+            assert_eq!(fs::read_to_string(&opened).unwrap(), "");
+            terminal.send(b"o").await;
+            wait_for_link_opener(&opened, &format!("browser\n{web}\n")).await;
+        } else {
+            assert!(terminal.screen.text("chrome", "Open with xdg-open"));
+            terminal.send(b"\x1b[B\r").await;
+            wait_for_link_opener(&opened, &format!("xdg-open\n{web}\n")).await;
+        }
+
+        terminal.send(b"\x1b").await;
+        terminal
+            .until("returned to the transcript", |pty| {
+                pty.screen.text("sheet", "Workspace file") && pty.screen.text("chrome", "Ready")
+            })
+            .await;
+        terminal.send(b"l\x1b[B").await;
+        terminal
+            .until("selected the workspace link with the keyboard", |pty| {
+                pty.screen.text("chrome", "Links in entry · 2 of 2")
+                    && pty.screen.text("chrome", "./note%20with%20space.txt")
+            })
+            .await;
+        terminal.send(b"c").await;
+        let clipboard = format!(
+            "\x1b]52;c;{}\x1b\\",
+            STANDARD.encode(path.as_os_str().as_encoded_bytes())
+        );
+        terminal
+            .until("copied resolved workspace path", |pty| {
+                pty.contains_raw(clipboard.as_bytes())
+            })
+            .await;
+        if !remote {
+            terminal.send(b"O").await;
+            wait_for_link_opener(&opened, &format!("xdg-open\n{}\n", path.display())).await;
+        }
+        terminal.send(b"\r").await;
+        terminal
+            .until("keyboard chooser", |pty| {
+                pty.screen.text("chrome", "Open link · 2 of 2")
+            })
+            .await;
+        terminal.send(b"o").await;
+        wait_for_link_opener(&opened, &format!("editor\n--fixture\n{}\n", path.display())).await;
+
+        terminal.send(b"\x1b").await;
+        terminal
+            .until("returned to selected block after opening a file", |pty| {
+                pty.screen.text("sheet", "Workspace file") && pty.screen.text("chrome", "Ready")
+            })
+            .await;
+        terminal.send(b"c").await;
+        let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(reply));
+        terminal
+            .until("block copying still works", |pty| {
+                pty.contains_raw(clipboard.as_bytes())
+            })
+            .await;
+        terminal.send(b"\x03\x03").await;
+        verify_pty_exit(terminal).await;
+    }
+    fixture.await.unwrap();
+    stop(daemon).await;
+}
+
+async fn wait_for_link_opener(log: &Path, invocation: &str) {
+    timeout(DEADLINE, async {
+        while !fs::read_to_string(log).unwrap().contains(invocation) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(invocation);
 }
 
 #[tokio::test]

@@ -36,6 +36,15 @@ For example, ask Paper to summarize the files in the current directory.
   Esc returns to the selected entry.
 - With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.
+- Click a Markdown link to open its chooser, or press `l` on a selected entry
+  and use the arrows to focus a link. Enter opens the chooser, `o` opens in
+  the terminal, `O` uses `xdg-open`, and `c` copies the destination. Esc
+  returns to the selected entry. Over SSH, terminal opening and copying are
+  available.
+- Relative file links resolve from the session directory. The terminal uses
+  `vmd` for Markdown, `vplay` for common images and videos, `$VISUAL` or
+  `$EDITOR` for other files, and `$BROWSER` for web links. The default editor
+  is `vi` and the default browser is `w3m`.
 - Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use
   `/quit` to close the sheet. The daemon continues running.
 

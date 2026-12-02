@@ -5,13 +5,19 @@ pub struct Style {
     pub font: u8,
     pub accent: bool,
     pub chip: bool,
+    pub link: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Inline {
     Text(String, Style),
     Break,
-    Image { path: String, alt: String },
+    Link(String),
+    Image {
+        path: String,
+        alt: String,
+        link: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -180,7 +186,7 @@ fn append<'a>(
     result: &mut Vec<Inline>,
     styles: &mut Vec<Style>,
 ) {
-    let mut style = *styles.last().unwrap_or(&Style::default());
+    let mut style = styles.last().copied().unwrap_or_default();
     match event {
         Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
             result.push(Inline::Text(text.into_string(), style))
@@ -204,15 +210,18 @@ fn append<'a>(
             result.push(Inline::Image {
                 path: dest_url.into_string(),
                 alt,
+                link: style.link,
             });
         }
         Event::Start(tag) => {
             match tag {
                 Tag::Strong => style.font |= 1,
                 Tag::Emphasis => style.font |= 2,
-                Tag::Link { .. } => {
+                Tag::Link { dest_url, .. } => {
                     style.font |= 4;
                     style.accent = true;
+                    result.push(Inline::Link(dest_url.into_string()));
+                    style.link = true;
                 }
                 Tag::Strikethrough => style.font |= 8,
                 _ => {}
@@ -231,9 +240,10 @@ fn append<'a>(
 pub fn plain(inlines: Vec<Inline>) -> String {
     inlines
         .into_iter()
-        .map(|inline| match inline {
-            Inline::Text(text, _) | Inline::Image { alt: text, .. } => text,
-            Inline::Break => "\n".into(),
+        .filter_map(|inline| match inline {
+            Inline::Text(text, _) | Inline::Image { alt: text, .. } => Some(text),
+            Inline::Break => Some("\n".into()),
+            Inline::Link(_) => None,
         })
         .collect()
 }

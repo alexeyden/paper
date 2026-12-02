@@ -2,7 +2,7 @@ use crate::{
     highlight,
     markdown::{self, Inline, Node, Style},
     search::TextMap,
-    sheet::{Block, Content, Tone},
+    sheet::{Block, Content, Tone, ToolStatus},
     theme::Theme,
     wire::{Color, Draw, Rect},
 };
@@ -171,12 +171,27 @@ impl Layout {
                 }
             }
             Content::ToolGroup(group) => {
-                let (summary, tone) = group.summary();
-                view.disclosure(&summary, w, tone, open, theme.code_paper);
-                if open {
-                    for (index, call) in group.calls.iter().enumerate() {
-                        view.label(&call.heading(index), w);
-                        view.lines(&call.details(), 0.0, w, view.color(call.status.tone()));
+                if let Some((summary, tone)) = group.finished_summary() {
+                    view.disclosure(&summary, w, tone, open, theme.code_paper);
+                    if open {
+                        for (index, call) in group.calls.iter().enumerate() {
+                            if call.status != ToolStatus::Running {
+                                view.label(&call.heading(index), w);
+                                view.lines(&call.details(), 0.0, w, view.color(call.status.tone()));
+                            }
+                        }
+                    }
+                }
+                for call in &group.calls {
+                    if call.status == ToolStatus::Running {
+                        view.y += 0.25;
+                        view.lines(
+                            &format!("Running · {}", call.description()),
+                            0.0,
+                            w,
+                            theme.accent,
+                        );
+                        view.y += 0.25;
                     }
                 }
             }

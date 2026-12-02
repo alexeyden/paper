@@ -141,10 +141,11 @@ fn groups_consecutive_calls_without_moving_late_results_after_conversation() {
             let Content::ToolGroup(group) = &view.blocks()[0].content else {
                 panic!("expected a group")
             };
-            assert!(group
-                .summary()
-                .0
-                .contains("1/2 finished · Running: shell.run git diff --stat"));
+            assert_eq!(
+                group.finished_summary().unwrap().0,
+                "Completed · fs.read note.txt"
+            );
+            assert_eq!(group.calls[0].status, ToolStatus::Running);
         }
     }
     let [first, conversation, second, _] = view.blocks() else {

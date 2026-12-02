@@ -105,7 +105,7 @@ impl ToolEntry {
         format!("{}. {} · {}", index + 1, self.name, self.status.label())
     }
 
-    fn description(&self) -> String {
+    pub(crate) fn description(&self) -> String {
         self.preview.as_ref().map_or_else(
             || self.name.clone(),
             |preview| format!("{} {preview}", self.name),
@@ -125,38 +125,29 @@ pub struct ToolGroup {
 }
 
 impl ToolGroup {
-    pub fn summary(&self) -> (String, Tone) {
-        let count = self.calls.len();
-        if let [call] = self.calls.as_slice() {
-            return (
+    pub fn finished_summary(&self) -> Option<(String, Tone)> {
+        let finished = self
+            .calls
+            .iter()
+            .filter(|call| call.status != ToolStatus::Running);
+        let count = finished.clone().count();
+        if count == 0 {
+            return None;
+        }
+        if count == 1 {
+            let call = finished.clone().next().expect("one finished call");
+            return Some((
                 format!("{} · {}", call.status.label(), call.description()),
                 call.status.tone(),
-            );
+            ));
         }
-        let failed = self
-            .calls
-            .iter()
+        let failed = finished
+            .clone()
             .filter(|call| call.status == ToolStatus::Failed)
             .count();
-        let completed = self
-            .calls
-            .iter()
+        let completed = finished
             .filter(|call| call.status == ToolStatus::Completed)
             .count();
-        if let Some(call) = self
-            .calls
-            .iter()
-            .find(|call| call.status == ToolStatus::Running)
-        {
-            return (
-                format!(
-                    "{count} tool calls · {}/{count} finished · Running: {}",
-                    failed + completed,
-                    call.description()
-                ),
-                Tone::Muted,
-            );
-        }
         let mut summary = format!("{count} tool calls · {completed} completed");
         if failed > 0 {
             summary.push_str(&format!(" · {failed} failed"));
@@ -165,7 +156,7 @@ impl ToolGroup {
         if unknown > 0 {
             summary.push_str(&format!(" · {unknown} outcome unknown"));
         }
-        (
+        Some((
             summary,
             if failed > 0 {
                 Tone::Error
@@ -174,7 +165,7 @@ impl ToolGroup {
             } else {
                 Tone::Normal
             },
-        )
+        ))
     }
 }
 

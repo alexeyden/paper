@@ -31,8 +31,9 @@ For example, ask Paper to summarize the files in the current directory.
   or `C` to copy the entry or its first code block.
 - The sheet fills the pane by default. With the transcript focused, press
   `w` to toggle a narrow reading column.
-- Consecutive tool calls appear in one entry with a preview of the running
-  call. Select the entry and press Enter to inspect its calls and outputs.
+- Running tool calls show their names and argument previews in the sheet.
+  Finished calls fold into a compact group. Select the group and press Enter
+  to inspect its calls and outputs.
   Esc returns to the selected entry.
 - With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.

@@ -386,13 +386,12 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
         &mut peer,
         4,
         "tool.started",
-        json!({"call_id":"check","name":"shell.run","arguments":{"command":"git diff --stat"}}),
+        json!({"call_id":"file","name":"fs.read","arguments":{"path":"note.txt"}}),
     )
     .await;
     terminal
-        .until("shell preview before completion", |pty| {
-            pty.screen
-                .text("sheet", "Running · shell.run git diff --stat")
+        .until("file preview before completion", |pty| {
+            pty.screen.text("sheet", "Running · fs.read note.txt")
                 && !pty.screen.text("sheet", "Thinking…")
         })
         .await;
@@ -400,31 +399,40 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
         &mut peer,
         5,
         "tool.started",
-        json!({"call_id":"file","name":"fs.read","arguments":{"path":"note.txt"}}),
+        json!({"call_id":"check","name":"shell.run","arguments":{"command":"git diff --stat"}}),
     )
     .await;
-    notify_fixture(&mut peer, 6, "tool.completed", json!({"call_id":"check","name":"shell.run","result":{"ok":true,"data":{"stdout":"shell result"}}})).await;
+    terminal
+        .until("both running calls are visible", |pty| {
+            pty.screen.text("sheet", "Running · fs.read note.txt")
+                && pty
+                    .screen
+                    .text("sheet", "Running · shell.run git diff --stat")
+        })
+        .await;
+    notify_fixture(&mut peer, 6, "tool.completed", json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["file result"]}}})).await;
     terminal
         .until("group running its next call", |pty| {
-            pty.screen.text(
-                "sheet",
-                "2 tool calls · 1/2 finished · Running: fs.read note.txt",
-            )
+            pty.screen.text("sheet", "Completed · fs.read note.txt")
+                && pty
+                    .screen
+                    .text("sheet", "Running · shell.run git diff --stat")
+                && !pty.screen.text("sheet", "Running · fs.read note.txt")
         })
         .await;
     terminal.send(b"\t\x1b[B\r").await;
     terminal
         .until("tool details ordered in the inspector", |pty| {
-            pty.screen.text("chrome", "1. shell.run · Completed")
-                && pty.screen.text("chrome", "2. fs.read · Running")
+            pty.screen.text("chrome", "1. fs.read · Completed")
+                && pty.screen.text("chrome", "2. shell.run · Running")
         })
         .await;
-    notify_fixture(&mut peer, 7, "tool.completed", json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["file result"]}}})).await;
+    notify_fixture(&mut peer, 7, "tool.completed", json!({"call_id":"check","name":"shell.run","result":{"ok":false,"error":{"code":"exit","message":"shell failed"}}})).await;
     let text = "Reply after tools\n\n".repeat(45);
     notify_fixture(&mut peer, 8, "text.delta", json!({"text":text})).await;
     terminal
         .until("tool inspector updates live", |pty| {
-            pty.screen.text("chrome", "2. fs.read · Completed")
+            pty.screen.text("chrome", "2. shell.run · Failed")
                 && pty.screen.text("sheet", "Reply after tools")
                 && pty.screen.text("sheet", "Responding…")
         })
@@ -432,7 +440,7 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
     terminal.send(b"\x1b[F").await;
     terminal
         .until("scroll to the second call's output", |pty| {
-            pty.screen.text("chrome", "file result")
+            pty.screen.text("chrome", "shell failed")
         })
         .await;
     notify_fixture(
@@ -450,7 +458,9 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
     terminal.send(b"\x1b").await;
     terminal
         .until("tool group visible after closing the inspector", |pty| {
-            pty.screen.text("sheet", "2 tool calls · 2 completed")
+            pty.screen
+                .text("sheet", "2 tool calls · 1 completed · 1 failed")
+                && !pty.screen.text("sheet", "Running · shell.run")
                 && !pty.screen.text("chrome", "Tool call inspector")
         })
         .await;

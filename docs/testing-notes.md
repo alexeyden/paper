@@ -146,7 +146,7 @@ Show a short argument preview alongside the tool name as soon as the call starts
 
 **Feature request · Closed**
 
-Render consecutive tool calls and their results as one compact, selectable sheet block. While a call is running, show its name, its argument preview from #21, and a running indicator. For example, the block might read `3 tool calls · Running: git diff --stat`. Update that block in place as calls finish. An intervening conversation entry ends the group so transcript order stays clear.
+Group consecutive finished tool calls and their results in one compact, selectable sheet block. An intervening conversation entry ends the group so transcript order stays clear. See #34 for how running calls are displayed.
 
 Select the group and press Enter to open a full-screen inspector like `/help`. Show each call in order with its arguments, status, and output, preserving secret redaction. Let the user scroll through the calls and press Esc to return to the same block in the sheet.
 
@@ -229,6 +229,14 @@ The integration test displays an image from a temporary directory, removes the o
 Select a saved session in the startup or resume picker and press Delete. The confirmation shows its name and ID. Press Enter to delete it permanently or Esc to cancel. The picker refreshes and stays open. Close any open sheets for the session and let active work finish before deleting it.
 
 The integration test covers cancellation, confirmed deletion, picker refresh, and recovery after a daemon restart.
+
+## 34. Keep running tool calls expanded in the sheet
+
+**Bug · Closed**
+
+Each running call has its own expanded row with its tool name and argument preview. Finished calls fold into the consecutive tool group with their final status.
+
+The terminal test covers two running calls, a completed call beside a running shell command, and the final group after the shell command fails.
 
 ## 36. Report background process progress through vstatus
 

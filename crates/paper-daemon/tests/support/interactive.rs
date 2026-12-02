@@ -989,6 +989,88 @@ async fn interactive_probe_timeout_and_signal_restore_terminal() {
 }
 
 #[tokio::test]
+async fn active_monitor_count_survives_reopen_and_clears_after_the_last_monitor() {
+    let cli = cli_binary();
+    let env = Env::new();
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let session = rpc
+        .call("session.create", json!({"cwd":env.cwd,"name":"counts"}))
+        .await["result"]["session_id"]
+        .clone();
+    let open = || {
+        let mut command = env.command(cli);
+        command.args(["attach", "counts"]);
+        pty::Pty::spawn(command, 100, 24)
+    };
+    let mut first = open();
+    first.probe(b"").await;
+    first
+        .until("initial sheet", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+    for (name, command) in [
+        ("first", "while [ ! -f done ]; do sleep .05; done"),
+        ("second", "exec sleep 60"),
+    ] {
+        let started = rpc
+            .call(
+                "shell.monitor",
+                json!({"session_id":session,"action":"start","name":name,"command":command}),
+            )
+            .await;
+        assert!(started["result"]["id"].is_string(), "{started:?}");
+    }
+    first
+        .until("two active monitors on idle sheet", |pty| {
+            pty.screen.text("chrome", "Ready · 2 active monitors")
+        })
+        .await;
+    first.send(b"/quit\r").await;
+    verify_pty_exit(first).await;
+    let mut resumed = open();
+    resumed.probe(b"").await;
+    resumed
+        .until("two active monitors on reopened sheet", |pty| {
+            pty.screen.text("chrome", "2 active monitors")
+        })
+        .await;
+    fs::write(env.cwd.join("done"), "").unwrap();
+    resumed
+        .until("one remaining active monitor", |pty| {
+            pty.screen.text("chrome", "1 active monitor")
+        })
+        .await;
+    let list = rpc
+        .call(
+            "shell.monitor",
+            json!({"session_id":session,"action":"list"}),
+        )
+        .await;
+    let second = list["result"]["monitors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["name"] == "second")
+        .unwrap();
+    let cancel = rpc
+        .call(
+            "shell.monitor",
+            json!({"session_id":session,"action":"cancel","id":second["id"]}),
+        )
+        .await;
+    assert_eq!(cancel["result"]["cancelled"], true);
+    resumed
+        .until("no active monitor count", |pty| {
+            pty.screen.text("sheet", "second · Cancelled")
+                && !pty.screen.text("chrome", "active monitor")
+        })
+        .await;
+    resumed.send(b"/quit\r").await;
+    verify_pty_exit(resumed).await;
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
     use std::os::unix::fs::PermissionsExt as _;
     let cli = cli_binary();

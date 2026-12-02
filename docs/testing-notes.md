@@ -295,3 +295,11 @@ Alt+D now deletes forward by word. The prompt also supports Ctrl+W and Alt+Backs
 **Bug · Closed**
 
 The prompt keeps words together when they fit on a row, splits words longer than the available width, and respects explicit newlines. A composer regression test checks caret placement in a wrapped Unicode draft at two pane widths.
+
+## 43. Show active monitors in the session status line
+
+**Feature request · Closed**
+
+Show a compact count such as `1 active monitor` or `2 active monitors` in the session status line. Keep it visible while the assistant is idle and while the user scrolls. Derive the count from the current session’s task state and hide it when the last monitor stops. The existing `/tasks` view provides names and details.
+
+The terminal test starts two monitors on an idle sheet, reopens the session, and verifies that the count drops to one on exit and disappears when the remaining monitor is cancelled.

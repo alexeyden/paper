@@ -2765,6 +2765,14 @@ impl App {
                 _ => "Ready",
             }
         };
+        let monitors = self.tasks.active_monitors();
+        let status = if monitors == 0 {
+            status.to_owned()
+        } else {
+            let separator = if status.is_empty() { "" } else { " · " };
+            let suffix = if monitors == 1 { "" } else { "s" };
+            format!("{status}{separator}{monitors} active monitor{suffix}")
+        };
         let details = if self.history.loading() {
             Some("Loading session history…")
         } else {
@@ -2799,7 +2807,7 @@ impl App {
                 self.transcript.route.auth.label()
             )
         } else {
-            status.into()
+            status
         };
         if rows >= 2 {
             commands.push(paint::text(

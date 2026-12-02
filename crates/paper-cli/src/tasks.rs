@@ -30,6 +30,13 @@ impl Tasks {
         &self.items
     }
 
+    pub(crate) fn active_monitors(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|task| task.status == MonitorStatus::Running)
+            .count()
+    }
+
     pub(crate) fn replace(&mut self, items: Vec<Monitor>) {
         self.items = items;
         if let Some(panel) = &mut self.panel {

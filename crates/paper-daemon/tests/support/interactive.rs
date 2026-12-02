@@ -373,6 +373,110 @@ async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() 
 }
 
 #[tokio::test]
+async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
+    let env = Env::new();
+    let (mut terminal, _peer) = interactive_peer_with_command_limit(&env, 12).await;
+    let visible = |pty: &pty::Pty, first: usize, last: usize, rows: u16, thumb: Option<bool>| {
+        let Some(prefix) = &pty.screen.prefix else {
+            return false;
+        };
+        let chrome = format!("{prefix}chrome");
+        let draws: Vec<_> = pty
+            .screen
+            .elements
+            .iter()
+            .filter(|(id, _)| id.starts_with(&chrome))
+            .flat_map(|(_, element)| &element.commands)
+            .collect();
+        let bottom = f32::from(rows - 1);
+        let height = (last - first + 1) as f32;
+        let top = bottom - height;
+        let border = draws.iter().any(|draw| {
+            matches!(draw, pty::Draw::Rect([x, y, width, h])
+                if *x > 0.0 && *y == top && *width > 1.0 && *h == height)
+        });
+        let status = draws.iter().any(|draw| {
+            matches!(draw, pty::Draw::Text { at, text, .. }
+                if at[1] == bottom && text.starts_with("Ready"))
+        });
+        let shown = (1..=11).all(|row| {
+            let item = format!("draft {row:02}");
+            let y = top + row as f32 - first as f32;
+            let displayed = draws.iter().any(|draw| {
+                matches!(draw, pty::Draw::Text { at, text, .. }
+                    if at[1] == y && text.contains(&item))
+            });
+            displayed == (first..=last).contains(&row)
+        });
+        let scrollbar = draws.iter().find_map(|draw| match draw {
+            pty::Draw::Rect([_, y, w, h]) if *w == 0.24 => Some((*y, *h)),
+            _ => None,
+        });
+        let scrollbar = match (thumb, scrollbar) {
+            (None, None) => true,
+            (Some(false), Some((y, _))) => (y - top - 0.05).abs() < 0.001,
+            (Some(true), Some((y, h))) => (y + h - bottom + 0.05).abs() < 0.001,
+            _ => false,
+        };
+        let caret_y = if thumb == Some(false) {
+            top
+        } else {
+            bottom - 1.0
+        };
+        let caret = draws.iter().any(|draw| {
+            matches!(draw, pty::Draw::Rect([_, y, _, h])
+                if *h == 0.8 && (*y - caret_y - 0.1).abs() < 0.001)
+        });
+        border && status && shown && scrollbar && caret
+    };
+
+    let draft = (1..=10)
+        .map(|row| format!("draft {row:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    terminal
+        .send(format!("\x1b[200~{draft}\x1b[201~").as_bytes())
+        .await;
+    terminal
+        .until("ten rows without a scrollbar", |pty| {
+            visible(pty, 1, 10, 24, None)
+        })
+        .await;
+    terminal.send(b"\ndraft 11").await;
+    terminal
+        .until("eleventh row scrolls into view", |pty| {
+            visible(pty, 2, 11, 24, Some(true))
+        })
+        .await;
+    terminal.send(b"\x1b[A".repeat(10).as_slice()).await;
+    terminal
+        .until("moving the caret up scrolls to the first row", |pty| {
+            visible(pty, 1, 10, 24, Some(false))
+        })
+        .await;
+    terminal.send(b"\x1b[B".repeat(10).as_slice()).await;
+    terminal
+        .until("moving the caret down scrolls to the last row", |pty| {
+            visible(pty, 2, 11, 24, Some(true))
+        })
+        .await;
+    terminal.send(b"\x05\x15\x7f").await;
+    terminal
+        .until("deleting the eleventh row removes the scrollbar", |pty| {
+            visible(pty, 1, 10, 24, None)
+        })
+        .await;
+    terminal.resize(80, 8);
+    terminal
+        .until("short pane fits seven editor rows and status", |pty| {
+            visible(pty, 4, 10, 8, Some(true))
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn scrolling_dense_transcript_keeps_lower_rows_and_partial_lines_visible() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer_with_command_limit(&env, 12).await;

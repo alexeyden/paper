@@ -294,6 +294,14 @@ Alt+D now deletes forward by word. The prompt also supports Ctrl+W and Alt+Backs
 
 The prompt keeps words together when they fit on a row, splits words longer than the available width, and respects explicit newlines. A composer regression test checks caret placement in a wrapped Unicode draft at two pane widths.
 
+## 42. Give the prompt editor a border and scroll long drafts
+
+**Feature request · Closed**
+
+The session prompt has a visible border with status below it. The editor grows from one to ten visual rows, including wrapped text, and uses fewer rows in a short pane. A scrollbar appears inside the border when part of the draft is off screen. The editor scrolls as needed to keep the caret visible.
+
+Terminal tests cover wrapping after resize, the scrollbar at ten and eleven rows, caret movement to both ends of the draft, deletion back to ten rows, and a short pane.
+
 ## 43. Show active monitors in the session status line
 
 **Feature request · Closed**

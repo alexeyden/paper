@@ -171,8 +171,8 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 };
                 terminal.enter()?;
                 keys = Input::default();
-                app.sheet = Sheet::default();
-                app.chrome = Element::default();
+                app.sheet = Layers::default();
+                app.chrome = Layers::default();
                 app.images.forget_uploads();
                 dimensions = Terminal::dimensions()?;
                 reanchor = true;
@@ -576,41 +576,46 @@ struct Element {
 }
 
 #[derive(Default)]
-struct Sheet {
+struct Layers {
     elements: Vec<Element>,
 }
 
-impl Sheet {
+impl Layers {
+    fn discard_extra(&mut self, packet: &mut Packet, name: &str, count: usize) {
+        for index in count..self.elements.len() {
+            packet.delete_element(&layer_name(name, index));
+        }
+        self.elements.truncate(count);
+    }
+
     fn update(
         &mut self,
         packet: &mut Packet,
-        prefix: &str,
+        name: &str,
         size: [f32; 2],
-        commands: Vec<Draw>,
+        order: i32,
+        batches: Vec<Vec<Draw>>,
         caps: Caps,
         reanchor: bool,
     ) {
-        let name = |index| {
-            if index == 0 {
-                format!("{prefix}sheet")
-            } else {
-                format!("{prefix}sheet.{index}")
-            }
-        };
-        let batches = command_batches(commands, caps, caps.elements - 1);
-        for index in batches.len()..self.elements.len() {
-            packet.delete_element(&name(index));
-        }
         self.elements.resize_with(batches.len(), Element::default);
-        // VGE draws equal-order elements by creation order. Keep the
-        // sheet's layers in that order below the prompt.
+        // Equal-order elements are drawn by creation order.
         for (index, (element, commands)) in self.elements.iter_mut().zip(batches).enumerate() {
-            let name = name(index);
-            element.update(packet, &name, size, 0, commands, caps);
+            let name = layer_name(name, index);
+            element.update(packet, &name, size, order, commands, caps);
             if reanchor {
+                // A height change can pull scrollback into the live screen.
                 packet.anchor_to_viewport(&name);
             }
         }
+    }
+}
+
+fn layer_name(name: &str, index: usize) -> String {
+    if index == 0 {
+        name.to_owned()
+    } else {
+        format!("{name}.{index}")
     }
 }
 
@@ -644,6 +649,7 @@ struct App {
     tasks: Tasks,
     history: History,
     composer: Composer,
+    prompt_top: usize,
     answer: Option<AnswerEditor>,
     info: Option<(String, Vec<String>, usize)>,
     reader: Option<Reader>,
@@ -657,8 +663,8 @@ struct App {
     theme: Theme,
     narrow_width: u16,
     narrow: bool,
-    sheet: Sheet,
-    chrome: Element,
+    sheet: Layers,
+    chrome: Layers,
     images: Images,
     reset_images: bool,
     targets: Vec<Target>,
@@ -691,6 +697,7 @@ impl App {
             tasks: Tasks::default(),
             history: History::default(),
             composer: Composer::default(),
+            prompt_top: 0,
             answer: None,
             info: None,
             reader: None,
@@ -707,8 +714,8 @@ impl App {
             },
             narrow_width: config.content_width,
             narrow: false,
-            sheet: Sheet::default(),
-            chrome: Element::default(),
+            sheet: Layers::default(),
+            chrome: Layers::default(),
             images: Images::default(),
             reset_images: false,
             targets: Vec::new(),
@@ -2219,8 +2226,8 @@ impl App {
         let (editor, caret) = self.composer.rows(editor_width);
         let editor_height = editor
             .len()
-            .min(5)
-            .min(usize::from(rows.saturating_sub(2).max(1)));
+            .min(if self.setup.is_some() { 5 } else { 10 })
+            .min(usize::from(rows.saturating_sub(1).max(1)));
         let chrome_rows = if self.search.is_some() {
             2
         } else {
@@ -2275,6 +2282,14 @@ impl App {
             changes,
             |path| self.images.size(path),
         );
+        if let Some((query, direction)) = self.search.as_mut().and_then(Search::take_seek) {
+            self.history
+                .search(&self.transcript, query, direction, geometry);
+        }
+
+        let chrome = self.chrome_commands(page, rows, editor_height, &editor, caret);
+        let chrome = command_batches(chrome, self.caps, self.caps.elements - 1);
+        let sheet_limit = self.caps.elements - chrome.len();
         let prefix = terminal.prefix().to_owned();
         let mut drawn = HashSet::new();
         let mut uploads = Vec::new();
@@ -2284,7 +2299,7 @@ impl App {
             &self.viewport,
             visible,
             Controls::Interactive(self.selected),
-            self.caps.commands.saturating_mul(self.caps.elements - 1),
+            self.caps.commands.saturating_mul(sheet_limit),
             |path| {
                 let id = self.images.id(path, &prefix)?;
                 if drawn.len() >= self.caps.images.min(VIEW_LIMIT) && !drawn.contains(&id) {
@@ -2331,34 +2346,32 @@ impl App {
 
         self.images.prune();
 
-        if let Some((query, direction)) = self.search.as_mut().and_then(Search::take_seek) {
-            self.history
-                .search(&self.transcript, query, direction, geometry);
-        }
-
-        let chrome = self.chrome_commands(page, rows, editor_height, &editor, caret);
+        let sheet = command_batches(painted.commands, self.caps, sheet_limit);
+        let sheet_name = format!("{prefix}sheet");
+        let chrome_name = format!("{prefix}chrome");
         let mut packet = Packet::default();
+        self.sheet
+            .discard_extra(&mut packet, &sheet_name, sheet.len());
+        self.chrome
+            .discard_extra(&mut packet, &chrome_name, chrome.len());
         self.sheet.update(
             &mut packet,
-            &prefix,
+            &sheet_name,
             [f32::from(cols), page.height],
-            painted.commands,
+            0,
+            sheet,
             self.caps,
             reanchor,
         );
         self.chrome.update(
             &mut packet,
-            &format!("{prefix}chrome"),
+            &chrome_name,
             [f32::from(cols), f32::from(rows)],
             1,
             chrome,
             self.caps,
+            reanchor,
         );
-        if reanchor {
-            // A height change can pull scrollback into the live screen. VGE
-            // resolves a viewport origin to an absolute line when it is set.
-            packet.anchor_to_viewport(&format!("{prefix}chrome"));
-        }
         if self.connected {
             terminal.vstatus.update(self.tasks.items());
         } else {
@@ -2759,7 +2772,31 @@ impl App {
             };
             return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
         }
-        let mut commands = paint_panel(page, rows, self.theme);
+        let edit_y = page.height;
+        let edit_height = editor_height as f32;
+        let edit_right = page.x + page.width as f32;
+        let [pixel_x, pixel_y] = page.cell.map(|pixels| 1.0 / f32::from(pixels));
+        let border_x = pixel_x.min(0.2);
+        let border_y = pixel_y.min(0.2);
+        let mut commands = vec![
+            Draw::Rect {
+                bounds: [0.0, edit_y, page.columns, f32::from(rows) - edit_y],
+                color: self.theme.paper,
+            },
+            Draw::Rect {
+                bounds: [page.x, edit_y, page.width as f32, edit_height],
+                color: self.theme.rule,
+            },
+            Draw::Rect {
+                bounds: [
+                    page.x + border_x,
+                    edit_y + border_y,
+                    page.width as f32 - 2.0 * border_x,
+                    edit_height - 2.0 * border_y,
+                ],
+                color: self.theme.paper,
+            },
+        ];
         let (edit_x, edit_width) = prompt_column(page);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
@@ -2841,10 +2878,21 @@ impl App {
                 false,
             ));
         }
-        let first = caret[1]
-            .saturating_sub(editor_height - 1)
-            .min(editor.len().saturating_sub(editor_height));
-        let edit_y = page.height;
+        let hidden = editor.len() - editor_height;
+        self.prompt_top = self.prompt_top.clamp(
+            caret[1].saturating_sub(editor_height - 1),
+            caret[1].min(hidden),
+        );
+        let first = self.prompt_top;
+        if hidden > 0 {
+            let track_height = edit_height - 2.0 * border_y;
+            let thumb = (track_height * edit_height / editor.len() as f32).max(0.25);
+            let y = edit_y + border_y + (track_height - thumb) * first as f32 / hidden as f32;
+            commands.push(Draw::Rect {
+                bounds: [edit_right - 0.46, y, 0.24, thumb],
+                color: self.theme.muted,
+            });
+        }
         if self.composer.draft.is_empty() {
             commands.push(paint::text(
                 [edit_x, edit_y],
@@ -2866,7 +2914,7 @@ impl App {
             commands.push(paint_caret(
                 page,
                 self.theme,
-                edit_x + caret[0] as f32,
+                (edit_x + caret[0] as f32).min(edit_right - 0.5),
                 edit_y + (caret[1] - first) as f32,
             ));
         }

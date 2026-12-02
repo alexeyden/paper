@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const DISCLOSURE_ICON_SCALE: f32 = 2.0;
 const DISCLOSURE_HEIGHT: f32 = DISCLOSURE_ICON_SCALE;
-const BLOCK_GAP: f32 = 0.75;
+pub(crate) const BLOCK_GAP: f32 = 0.75;
 pub(crate) const COLLAPSED_HEIGHT: f64 = (DISCLOSURE_HEIGHT + BLOCK_GAP) as f64;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -483,7 +483,10 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
     }
 
     fn nodes(&mut self, nodes: Vec<Node>, x: f32, width: f32) {
-        for node in nodes {
+        for (index, node) in nodes.into_iter().enumerate() {
+            if index > 0 {
+                self.y += 0.35;
+            }
             match node {
                 Node::Paragraph(inlines) => self.inlines(inlines, x, width, 1.0, 0),
                 Node::Heading(level, text) => {
@@ -499,6 +502,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 }
                 Node::List(start, items) => {
                     for (index, item) in items.into_iter().enumerate() {
+                        if index > 0 {
+                            self.y += 0.35;
+                        }
                         let bullet = start.map_or_else(
                             || "•".into(),
                             |start| format!("{}.", start.saturating_add(index as u64)),
@@ -526,7 +532,6 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     self.y += 0.5;
                 }
             }
-            self.y += 0.35;
         }
     }
 
@@ -603,7 +608,12 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         if let Some(search) = &mut self.laid.search {
             search.separate('\n');
         }
+        let mut after_image = false;
         for inline in inlines {
+            if after_image && !matches!(&inline, Inline::Link(_)) {
+                self.y += 0.15;
+                after_image = false;
+            }
             match inline {
                 Inline::Link(destination) => self.laid.links.push(destination),
                 Inline::Text(part, mut style) => {
@@ -668,7 +678,8 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     if link {
                         self.link_hit(self.laid.links.len() - 1, [x, self.y, w, h]);
                     }
-                    self.y += h + 0.15;
+                    self.y += h;
+                    after_image = true;
                 }
             }
         }

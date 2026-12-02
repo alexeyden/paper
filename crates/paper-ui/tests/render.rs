@@ -38,6 +38,30 @@ fn shape(layout: &Layout) -> Vec<(String, f32, bool)> {
 }
 
 #[test]
+fn image_and_user_blocks_leave_equal_gaps_before_the_next_entry() {
+    let geometry = Geometry {
+        width: 40,
+        cell: [10, 28],
+    };
+    let user = block(2, Content::User("add originals too".into()));
+    let user = Layout::build(&user, true, geometry, Theme::LIGHT, &|_| None);
+    let user_bottom = user.items[0].vertical().1;
+    let gap_after_user = user.height - user_bottom;
+
+    let assistant = markdown(1, "Here are the images.\n\n![Side by side](preview.png)");
+    for size in [None, Some([120, 84])] {
+        let layout = Layout::build(&assistant, true, geometry, Theme::LIGHT, &|_| size);
+        let image = layout
+            .items
+            .iter()
+            .find(|item| matches!(item, Item::Image { .. }))
+            .unwrap();
+        let gap_before_user = layout.height - image.vertical().1;
+        assert!((gap_before_user - gap_after_user).abs() < 0.001);
+    }
+}
+
+#[test]
 fn markdown_link_hits_follow_wrapped_labels_and_table_cells() {
     let md = markdown(1, "[One **long label**](first.md) [Again](first.md)\n\n| File |\n|---|\n| [![Icon](icon.png)](second.md) |");
     let geometry = Geometry {

@@ -135,7 +135,7 @@ pub fn sheet(
                     (page.x - 0.5).max(0.0),
                     y,
                     0.16,
-                    (layout.height - 0.35).max(0.0),
+                    (layout.height - crate::layout::BLOCK_GAP).max(0.0),
                 ],
                 color: theme.accent,
             });

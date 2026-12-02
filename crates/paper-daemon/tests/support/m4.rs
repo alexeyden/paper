@@ -897,7 +897,7 @@ async fn queued_child_completion_survives_two_restarts_behind_a_question() {
         db(&env)
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
     let attached = c
         .call("session.attach", json!({"session_id":parent,"format":1}))

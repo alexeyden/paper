@@ -358,9 +358,22 @@ pub(crate) struct Baseline {
     pub reset: bool,
     pub status: Status,
     pub active_turn_id: Option<TurnId>,
+    pub preferences: HashMap<String, bool>,
+    pub metadata: Option<paper_core::session::SessionMeta>,
+    pub question: Option<paper_core::question::WaitingQuestion>,
     #[serde(default)]
     pub tasks: Vec<paper_core::monitor::Monitor>,
+    #[serde(skip)]
+    pub history_windows: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct HistoryPage {
+    through: u64,
+    pub events: Vec<Record>,
     pub preferences: HashMap<String, bool>,
+    #[serde(default)]
+    pub images: Vec<(u64, String, String)>,
 }
 
 pub(crate) struct Client {
@@ -370,6 +383,7 @@ pub(crate) struct Client {
     notifications: VecDeque<Value>,
     records: VecDeque<Record>,
     pub(crate) paged: bool,
+    pub(crate) history_windows: bool,
     generations: HashMap<SessionId, u64>,
     next_id: u64,
 }
@@ -397,6 +411,7 @@ impl Client {
         client.paged = hello["attachFormats"]
             .as_array()
             .is_some_and(|formats| formats.contains(&json!(1)));
+        client.history_windows = client.paged && hello["historyWindows"] == true;
         Ok(client)
     }
 
@@ -460,7 +475,7 @@ impl Client {
         cursor_token: Option<&SessionId>,
     ) -> Result<Baseline> {
         ensure!(self.paged, "Daemon does not support paged attach");
-        let baseline: Baseline = serde_json::from_value(
+        let mut baseline: Baseline = serde_json::from_value(
             self.call(
                 "session.attach",
                 json!({
@@ -475,6 +490,7 @@ impl Client {
         );
         self.generations
             .insert(session.clone(), baseline.generation);
+        baseline.history_windows = self.history_windows;
         Ok(baseline)
     }
 
@@ -497,6 +513,30 @@ impl Client {
             "session_id":baseline.session_id, "generation":baseline.generation, "after":baseline.watermark,
         })).await?;
         Ok(())
+    }
+
+    pub(crate) async fn history_page(
+        &mut self,
+        session: &SessionId,
+        token: &SessionId,
+        after: u64,
+        limit: u64,
+    ) -> Result<HistoryPage> {
+        let result = self
+            .call(
+                "session.history",
+                json!({
+                    "session_id":session, "cursor_token":token, "after":after, "through":limit,
+                }),
+            )
+            .await?;
+        let page: HistoryPage = serde_json::from_value(result)?;
+        ensure!(
+            page.through > after && page.through <= limit,
+            "Invalid history page range"
+        );
+        check_coverage(&page.events, session, after, page.through)?;
+        Ok(page)
     }
 
     pub(crate) async fn legacy_attach(&mut self, session: SessionId) -> Result<Attached> {
@@ -583,6 +623,7 @@ impl Client {
             records: VecDeque::new(),
             next_id: 0,
             paged: false,
+            history_windows: false,
             generations: HashMap::new(),
         })
     }

@@ -50,6 +50,19 @@ pub struct Config {
     pub pricing: HashMap<String, ModelPrice>,
     pub ui: UiConfig,
     pub web: WebConfig,
+    pub project_memory: ProjectMemoryConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct ProjectMemoryConfig {
+    pub auto_save: bool,
+}
+
+impl Default for ProjectMemoryConfig {
+    fn default() -> Self {
+        Self { auto_save: true }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

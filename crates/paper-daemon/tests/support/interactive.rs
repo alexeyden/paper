@@ -5,12 +5,19 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 async fn interactive_peer(env: &Env) -> (pty::Pty, BufReader<UnixStream>) {
+    interactive_peer_with_command_limit(env, 4096).await
+}
+
+async fn interactive_peer_with_command_limit(
+    env: &Env,
+    commands: u32,
+) -> (pty::Pty, BufReader<UnixStream>) {
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
     let listener = UnixListener::bind(env.socket()).unwrap();
     let mut command = env.command(cli_binary());
     command.arg("--cwd").arg(&env.cwd);
     let mut pty = pty::Pty::spawn(command, 80, 24);
-    pty.probe(b"A").await;
+    pty.probe_with_command_limit(b"A", commands).await;
     let (peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     let mut peer = BufReader::new(peer);
     let init = expect_cli_request(&mut peer, "initialize").await;
@@ -360,6 +367,76 @@ async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() 
         .until("prompt and status share their column after reflow", |pty| {
             rows(pty, &["A", "0123456789ab", "cdefghij"], 9.0, Some(12))
         })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn scrolling_dense_transcript_keeps_lower_rows_and_partial_lines_visible() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer_with_command_limit(&env, 12).await;
+    for batch in 0..5 {
+        let seq = (2 * batch + 2) as u64;
+        notify_fixture(&mut peer, seq, "turn.started", json!({})).await;
+        let lines: String = (batch * 10..(batch + 1) * 10)
+            .map(|row| format!("Transcript row {row:02}\n\n"))
+            .collect();
+        notify_fixture(&mut peer, seq + 1, "text.delta", json!({"text":lines})).await;
+    }
+    let transcript = |pty: &pty::Pty| {
+        let prefix = format!("{}sheet", pty.screen.prefix.as_deref().unwrap_or_default());
+        let mut rows: Vec<_> = pty
+            .screen
+            .elements
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .flat_map(|(_, element)| element.commands.iter())
+            .filter_map(|draw| match draw {
+                pty::Draw::Text {
+                    at, text, scale, ..
+                } if text.starts_with("Transcript row") => Some((text.clone(), at[1], *scale)),
+                _ => None,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows
+    };
+    terminal
+        .until("last transcript row is drawn at the tail", |pty| {
+            transcript(pty)
+                .last()
+                .is_some_and(|(text, _, _)| text == "Transcript row 49")
+        })
+        .await;
+    terminal.send(b"\t").await;
+    let mut partial = false;
+    for _ in 0..8 {
+        let previous = transcript(&terminal);
+        terminal.send(b"k").await;
+        terminal
+            .until("transcript scrolled by one row", |pty| {
+                transcript(pty) != previous
+            })
+            .await;
+        let drawn = transcript(&terminal);
+        let (_, top, height) = drawn.last().expect("visible transcript row");
+        let bottom = terminal.screen.element("sheet").unwrap().clip[1];
+        assert!(top + height >= bottom - 1.11, "{drawn:?}");
+        partial |= top + height > bottom;
+    }
+    assert!(partial, "expected a partially visible lower row");
+    terminal.resize(80, 7);
+    terminal
+        .until(
+            "unused graphics layers are released after resizing",
+            |pty| {
+                pty.screen
+                    .element("sheet")
+                    .is_some_and(|sheet| sheet.clip[1] == 5.0)
+                    && pty.screen.element("sheet.1").is_none()
+            },
+        )
         .await;
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
@@ -1058,6 +1135,166 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
         .await;
     assert_eq!(inspection["result"]["task"]["progress"]["bytes"], 100);
     assert_eq!(inspection["result"]["output"][0]["text"], "known.log");
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn interactive_pages_image_history_and_searches_older_windows() {
+    let cli = cli_binary();
+    let env = Env::new();
+    let id = paper_core::ids::SessionId("ses_image_windows".into());
+    let mut journal = paper_session::Journal::create(&env.paper_state(), id.clone()).unwrap();
+    let artifacts = journal.directory().join("artifacts");
+    fs::create_dir(&artifacts).unwrap();
+    journal
+        .append(
+            None,
+            Event::SessionCreated {
+                cwd: env.cwd.to_string_lossy().into_owned(),
+                model: "deepseek-flash".into(),
+                route: None,
+            },
+        )
+        .unwrap();
+    for i in 0..96 {
+        let turn = Some(paper_core::ids::TurnId(format!("turn_window_{i}")));
+        journal
+            .append(
+                turn.clone(),
+                Event::UserPrompt {
+                    text: format!("Image history entry {i:03}"),
+                },
+            )
+            .unwrap();
+        journal.append(turn.clone(), Event::TurnStarted {}).unwrap();
+        let mut text = format!("Image history response {i:03}");
+        if i == 0 || i == 92 {
+            text.push_str(" · Cross-window needle");
+        }
+        let image = (i % 4 == 0).then(|| {
+            let name = format!("{i:064x}");
+            let image =
+                image::RgbaImage::from_pixel(768, 512, image::Rgba([i as u8, 24, 144, 255]));
+            image
+                .save_with_format(artifacts.join(&name), image::ImageFormat::Png)
+                .unwrap();
+            let source = format!("/tmp/paper-fixture-missing-{i}.png");
+            text.push_str(&format!("\n\n![Image {i:03}]({source})"));
+            (source, format!("artifacts/{name}"))
+        });
+        let delta = journal
+            .append(turn.clone(), Event::TextDelta { text })
+            .unwrap();
+        if let Some((source, path)) = image {
+            journal
+                .append(
+                    turn.clone(),
+                    Event::ImageArtifact {
+                        first_text_seq: delta.seq,
+                        source,
+                        path,
+                    },
+                )
+                .unwrap();
+        }
+        journal
+            .append(
+                turn,
+                Event::TurnCompleted(paper_core::event::Terminal {
+                    outcome: paper_core::event::Outcome::Success,
+                    failure: None,
+                    interrupted: false,
+                    message: None,
+                }),
+            )
+            .unwrap();
+    }
+    let watermark = journal.watermark();
+    drop(journal);
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let snapshot = rpc
+        .call(
+            "session.attach",
+            json!({
+                "session_id":id, "format":1, "tail":paper_core::rpc::HISTORY_WINDOW,
+            }),
+        )
+        .await;
+    assert_eq!(
+        snapshot["result"]["after"],
+        watermark - paper_core::rpc::HISTORY_WINDOW
+    );
+    let token = &snapshot["result"]["cursor_token"];
+    let historical = rpc
+        .call(
+            "session.history",
+            json!({
+                "session_id":id, "after":0, "through":4, "cursor_token":token,
+            }),
+        )
+        .await;
+    let trailing = &historical["result"]["images"][0];
+    assert_eq!(trailing[0], 4);
+    assert_eq!(trailing[2], format!("artifacts/{:064x}", 0));
+
+    let mut command = env.command(cli);
+    command.args(["attach", &id.0]);
+    let mut terminal = pty::Pty::spawn(command, 100, 26);
+    terminal.probe(b"").await;
+    terminal
+        .until("latest history", |pty| {
+            pty.screen.text("sheet", "Image history response 095")
+        })
+        .await;
+    assert!(!terminal.screen.text("sheet", "Image history response 000"));
+    terminal.send(b"draft\t\x06cross-window needle").await;
+    terminal
+        .until("latest search match", |pty| {
+            pty.screen.text("chrome", "Match 1 of 1")
+                && pty.screen.text("sheet", "Cross-window needle")
+        })
+        .await;
+    terminal.send(b"\x1b[A").await;
+    terminal
+        .until("search loaded the earliest matching window", |pty| {
+            pty.screen.text("sheet", "Image history response 000")
+                && pty.screen.text("sheet", "Cross-window needle")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("draft preserved", |pty| pty.screen.text("chrome", "draft"))
+        .await;
+    terminal.send(b"\x1b[H").await;
+    terminal
+        .until("oldest image uploaded", |pty| {
+            pty.screen.text("sheet", "Image history response 000")
+                && pty
+                    .screen
+                    .element("sheet")
+                    .unwrap()
+                    .commands
+                    .iter()
+                    .any(|draw| matches!(draw, pty::Draw::Image { .. }))
+        })
+        .await;
+    let uploads = terminal.screen.total_uploads;
+    terminal.send(b"\x1b[F").await;
+    terminal
+        .until("returned to latest history", |pty| {
+            pty.screen.text("sheet", "Image history response 095")
+        })
+        .await;
+    terminal.send(b"\x1b[H").await;
+    terminal
+        .until("oldest history reloaded and image uploaded again", |pty| {
+            pty.screen.text("sheet", "Image history response 000")
+                && pty.screen.total_uploads > uploads
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
     stop(daemon).await;
 }
 

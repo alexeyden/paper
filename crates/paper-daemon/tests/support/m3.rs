@@ -552,6 +552,118 @@ async fn missed_firings_coalesce_and_schedule_limit_is_transactional() {
 }
 
 #[tokio::test]
+async fn monitor_completion_wakes_the_owner_once_for_each_task() {
+    let cli = cli_binary();
+    let env = Env::new();
+    let finish = |text| Response::Stream(choice(json!({"content":text}), None) + &done("stop"));
+    let (url, providers) = mock(vec![
+        Response::Stream(tool("start-download", "shell_monitor", json!({
+            "action":"start","name":"successful transfer",
+            "command":r#"printf '%s\n' 'PAPER_PROGRESS {"bytes":10,"total":20}'; while [ ! -f finish-download ]; do sleep .05; done"#
+        }))),
+        finish("Transfer started."),
+        finish("Transfer completed."),
+        finish("Transfer failed."),
+        finish("Watched transfer completed."),
+    ]).await;
+    let daemon = env.daemon(&url).await;
+    let run = output(
+        env.command(cli)
+            .args(["--name", "downloads", "-p", "Start the download"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(run.status.success(), "{run:?}");
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let session = rpc
+        .call("session.resolve", json!({"session_id":"downloads"}))
+        .await["result"]["id"]
+        .clone();
+    let progress = wait_for(&env, &session, |record| {
+        matches!(record.event, Event::MonitorProgress { .. })
+    })
+    .await;
+    let Event::MonitorProgress { id: first, .. } = progress.event else {
+        unreachable!()
+    };
+    let notice = |record: &Record| {
+        matches!(
+            &record.event,
+            Event::InputAccepted {
+                source: paper_core::schedule::InputSource::Monitor { .. },
+                ..
+            }
+        )
+    };
+    let records = || Journal::read_path_after(&journal_path(&env, &session), 0).unwrap();
+    assert_eq!(records().iter().filter(|record| notice(record)).count(), 0);
+    fs::write(env.cwd.join("finish-download"), "").unwrap();
+
+    async fn reported(env: &Env, session: &Value, id: &str, marker: &str) {
+        let accepted = wait_for(env, session, |record| {
+            matches!(
+                &record.event, Event::InputAccepted {
+                    source:paper_core::schedule::InputSource::Monitor {id: monitor, ..},
+                    text, ..
+                } if monitor.0 == id && text.contains(marker)
+            )
+        })
+        .await;
+        wait_for(env, session, |record| {
+            record.turn_id == accepted.turn_id && matches!(record.event, Event::TurnCompleted(_))
+        })
+        .await;
+    }
+
+    reported(&env, &session, &first.0, "\"status\":\"completed\"").await;
+    let failed = rpc
+        .call(
+            "shell.monitor",
+            json!({
+                "session_id":session,"action":"start","name":"failing transfer","command":"exit 7"
+            }),
+        )
+        .await["result"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    reported(&env, &session, &failed, "\"status\":\"failed\"").await;
+    let watcher = rpc.call("shell.monitor", json!({
+        "session_id":session,"action":"start","name":"watcher","completion":"signal",
+        "command":r#"printf '%s\n' 'PAPER_COMPLETE {"ok":true,"detail":"download finished"}' 'PAPER_COMPLETE {"ok":false}'; while [ ! -f finish-watcher ]; do sleep .05; done; exit 9"#
+    })).await["result"]["id"].as_str().unwrap().to_owned();
+    reported(&env, &session, &watcher, "download finished").await;
+    let watched = rpc
+        .call(
+            "shell.monitor",
+            json!({"session_id":session,"action":"inspect","id":watcher}),
+        )
+        .await;
+    assert_eq!(watched["result"]["task"]["status"], "running");
+    assert_eq!(watched["result"]["task"]["outcome"]["ok"], true);
+    fs::write(env.cwd.join("finish-watcher"), "").unwrap();
+    wait_for(&env, &session, |record| {
+        matches!(&record.event, Event::MonitorChanged(task)
+        if task.id.0 == watcher && task.exit_code == Some(9))
+    })
+    .await;
+    assert_eq!(records().iter().filter(|record| notice(record)).count(), 3);
+
+    let requests = providers.await.unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[2].to_string().contains("successful transfer"));
+    assert!(requests[3].to_string().contains("Exit code 7"));
+    assert!(requests[4].to_string().contains("download finished"));
+    stop(daemon).await;
+    let daemon = env.daemon(&url).await;
+    assert_eq!(records().iter().filter(|record| notice(record)).count(), 3);
+    let catalog = Catalog::open(&env.paper_state()).unwrap();
+    assert!(catalog.pending_inputs().unwrap().is_empty());
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn monitor_caps_output_and_cancels_its_process_group() {
     let env = Env::new();
     let (url, mock) = mock(vec![Response::Stream(

@@ -124,6 +124,95 @@ fn flat(out: &mut Vec<u8>, color: Color) {
     out.extend(color);
 }
 
+fn text_parts(
+    text: &str,
+    mut at: [f32; 2],
+    scale: f32,
+    right: bool,
+    limit: usize,
+) -> impl Iterator<Item = ([f32; 2], &str)> {
+    let mut remaining = Some(text);
+    let mut right_width = if right && text.len() > limit {
+        text.width()
+    } else {
+        0
+    };
+    std::iter::from_fn(move || {
+        let text = remaining.take()?;
+        let end = text.floor_char_boundary(text.len().min(limit));
+        let (chunk, end) = if end == 0 && !text.is_empty() {
+            ("?", text.chars().next().expect("nonempty text").len_utf8())
+        } else {
+            (&text[..end], end)
+        };
+        if end < text.len() {
+            remaining = Some(&text[end..]);
+        }
+        right_width = right_width.saturating_sub(text[..end].width());
+        let anchor = [at[0] - right_width as f32 * scale, at[1]];
+        if !right {
+            at[0] += chunk.width() as f32 * scale;
+        }
+        Some((anchor, chunk))
+    })
+}
+
+/// Split a draw list across clipped elements without changing its paint order.
+pub fn command_batches(commands: Vec<Draw>, caps: Caps, elements: usize) -> Vec<Vec<Draw>> {
+    if elements == 0 {
+        return Vec::new();
+    }
+    if commands.len() <= caps.commands
+        && commands
+            .iter()
+            .all(|draw| !matches!(draw, Draw::Text { text, .. } if text.len() > caps.text))
+    {
+        return vec![commands];
+    }
+    let mut batches = vec![Vec::new()];
+    let mut push = |draw| {
+        if batches.last().expect("first batch").len() == caps.commands {
+            if batches.len() == elements {
+                return false;
+            }
+            batches.push(Vec::new());
+        }
+        batches.last_mut().expect("draw batch").push(draw);
+        true
+    };
+    'commands: for command in commands {
+        if let Draw::Text {
+            at,
+            text,
+            color,
+            scale,
+            font,
+            right,
+        } = &command
+        {
+            if text.len() > caps.text {
+                for (at, text) in text_parts(text, *at, *scale, *right, caps.text) {
+                    if !push(Draw::Text {
+                        at,
+                        text: text.into(),
+                        color: *color,
+                        scale: *scale,
+                        font: *font,
+                        right: *right,
+                    }) {
+                        break 'commands;
+                    }
+                }
+                continue;
+            }
+        }
+        if !push(command) {
+            break;
+        }
+    }
+    batches
+}
+
 fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
     let mut encoded = Vec::new();
     let mut count = 0;
@@ -140,29 +229,10 @@ fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
                 font,
                 right,
             } => {
-                let mut remaining = text.as_str();
-                let mut at = *at;
-                let mut right_width = if *right && remaining.len() > caps.text {
-                    remaining.width()
-                } else {
-                    0
-                };
                 let mut written = 0;
-                while written < caps.commands - count {
-                    let mut end = remaining.len().min(caps.text);
-                    while !remaining.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let (chunk, end) = if end == 0 && !remaining.is_empty() {
-                        ("?", remaining.chars().next().unwrap().len_utf8())
-                    } else {
-                        (&remaining[..end], end)
-                    };
-                    if right_width > 0 {
-                        right_width = right_width.saturating_sub(remaining[..end].width());
-                    }
-                    remaining = &remaining[end..];
-                    let anchor = [at[0] - right_width as f32 * scale, at[1]];
+                for (anchor, chunk) in
+                    text_parts(text, *at, *scale, *right, caps.text).take(caps.commands - count)
+                {
                     encoded.push(32);
                     units(&mut encoded, &anchor);
                     encoded.push(if *right { 2 } else { 0 });
@@ -171,12 +241,6 @@ fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
                     units(&mut encoded, &[*scale]);
                     bytes(&mut encoded, chunk.as_bytes());
                     written += 1;
-                    if remaining.is_empty() {
-                        break;
-                    }
-                    if !right {
-                        at[0] += chunk.width() as f32 * scale;
-                    }
                 }
                 written
             }
@@ -288,6 +352,10 @@ impl Packet {
         self.remove(13, prefix, true);
     }
 
+    pub fn delete_element(&mut self, name: &str) {
+        self.remove(4, name, false);
+    }
+
     pub fn drop_image(&mut self, name: &str) {
         self.remove(13, name, false);
     }
@@ -331,5 +399,46 @@ impl Packet {
         }
         out.extend(b"\x1b\\");
         writer.write_all(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_chunks_count_toward_each_layers_command_limit() {
+        let caps = Caps {
+            cell: [9, 20],
+            elements: 3,
+            commands: 2,
+            text: 4,
+            image_bytes: 0,
+            images: 0,
+            encodings: 0,
+        };
+        let batches = command_batches(
+            vec![
+                Draw::Text {
+                    at: [8.0, 1.0],
+                    text: "aébc".into(),
+                    color: [0; 4],
+                    scale: 1.0,
+                    font: 0,
+                    right: true,
+                },
+                Draw::Rect {
+                    bounds: [0.0, 2.0, 1.0, 1.0],
+                    color: [0; 4],
+                },
+            ],
+            caps,
+            2,
+        );
+        assert!(matches!(batches[0].as_slice(), [
+            Draw::Text {text: head, at: [7.0, 1.0], right: true, ..},
+            Draw::Text {text: tail, at: [8.0, 1.0], right: true, ..},
+        ] if head == "aéb" && tail == "c"));
+        assert!(matches!(batches[1].as_slice(), [Draw::Rect { .. }]));
     }
 }

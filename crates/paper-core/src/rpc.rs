@@ -11,6 +11,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 7 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_AUTH_REDIRECT_BYTES: usize = 8192;
+pub const HISTORY_WINDOW: u64 = 128;
 
 #[derive(Debug)]
 pub struct Attached {

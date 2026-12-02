@@ -460,9 +460,9 @@ pub(crate) fn insert_input(tx: &Transaction<'_>, input: &PendingInput) -> anyhow
             intended_at,
             ..
         } => (Some(&schedule_id.0), intended_at),
-        InputSource::Session { intended_at, .. } | InputSource::Message { intended_at, .. } => {
-            (None, intended_at)
-        }
+        InputSource::Session { intended_at, .. }
+        | InputSource::Message { intended_at, .. }
+        | InputSource::Monitor { intended_at, .. } => (None, intended_at),
     };
     let archived: bool = tx.query_row(
         "SELECT archived FROM sessions WHERE id=?1",

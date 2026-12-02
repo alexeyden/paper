@@ -15,6 +15,36 @@ const AGENT_FILES: &[&str] = &["AGENTS.md", ".claude/AGENTS.md"];
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_PROJECT_BYTES: usize = 128 * 1024;
 
+pub(crate) fn repository(cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    let marker = cwd
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|path| path.exists())?;
+    let git_dir = if marker.is_dir() {
+        marker.canonicalize().ok()?
+    } else {
+        let pointer = read_document(&marker).ok()?;
+        let path = pointer.trim().strip_prefix("gitdir: ")?.trim();
+        marker.parent()?.join(path).canonicalize().ok()?
+    };
+    match read_document(&git_dir.join("commondir")) {
+        Ok(path) => {
+            let backlink = read_document(&git_dir.join("gitdir")).ok()?;
+            if git_dir.join(backlink.trim()).canonicalize().ok()? != marker.canonicalize().ok()? {
+                return None;
+            }
+            git_dir
+                .join(path.trim())
+                .canonicalize()
+                .ok()
+                .filter(|dir| dir.is_dir())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && git_dir.is_dir() => Some(git_dir),
+        Err(_) => None,
+    }
+}
+
 pub(crate) struct Project {
     cwd: PathBuf,
     root: PathBuf,

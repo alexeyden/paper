@@ -6,6 +6,12 @@ use paper_ui::{
 };
 use std::ops::Range;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Earlier,
+    Later,
+}
+
 #[derive(Default)]
 pub(crate) struct Search {
     pub(crate) field: Composer,
@@ -15,6 +21,8 @@ pub(crate) struct Search {
     matches: Vec<(usize, Range<usize>)>,
     current: usize,
     step: isize,
+    seek: Option<Direction>,
+    land: Option<Direction>,
 }
 
 struct IndexedBlock {
@@ -54,11 +62,22 @@ impl Search {
         self.geometry = None;
     }
 
+    pub(crate) fn take_seek(&mut self) -> Option<(String, Direction)> {
+        self.seek
+            .take()
+            .map(|direction| (self.query.clone(), direction))
+    }
+
+    pub(crate) fn land(&mut self, direction: Direction) {
+        self.land = Some(direction);
+    }
+
     pub(crate) fn update(
         &mut self,
         geometry: Geometry,
         blocks: &[Block],
         changed: &[usize],
+        paged: bool,
     ) -> Option<(usize, Range<usize>)> {
         let query: String = self
             .field
@@ -114,9 +133,31 @@ impl Search {
                 .unwrap_or(0);
         }
         let step = std::mem::take(&mut self.step);
-        if !self.matches.is_empty() {
-            self.current =
-                (self.current as isize + step).rem_euclid(self.matches.len() as isize) as usize;
+        if let Some(direction) = self.land.take() {
+            self.current = match direction {
+                Direction::Earlier => self.matches.len().saturating_sub(1),
+                Direction::Later => 0,
+            };
+        } else if self.matches.is_empty() {
+            if paged && (query_changed || step != 0) {
+                self.seek = Some(if step > 0 {
+                    Direction::Later
+                } else {
+                    Direction::Earlier
+                });
+            }
+        } else {
+            let next = self.current as isize + step;
+            let count = self.matches.len() as isize;
+            if paged && !(0..count).contains(&next) {
+                self.seek = Some(if next < 0 {
+                    Direction::Earlier
+                } else {
+                    Direction::Later
+                });
+            } else {
+                self.current = next.rem_euclid(count) as usize;
+            }
         }
         self.matches.get(self.current).cloned()
     }

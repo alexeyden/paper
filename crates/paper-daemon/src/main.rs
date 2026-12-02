@@ -86,6 +86,7 @@ async fn run() -> Result<()> {
         paths.config.with_file_name("credentials.json"),
         config.providers,
     )?
+    .with_project_memory_auto_save(config.project_memory.auto_save)
     .with_config_path(paths.config);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;

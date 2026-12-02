@@ -55,6 +55,12 @@ pub(crate) enum Command {
         through: Option<u64>,
         reply: Reply,
     },
+    History {
+        after: u64,
+        through: u64,
+        token: SessionId,
+        reply: Reply,
+    },
     Resume(Reply),
     Submission {
         id: String,
@@ -129,6 +135,7 @@ pub(crate) struct Settings {
     pub context: ContextLimits,
     pub shell_path: Option<OsString>,
     pub skill_paths: crate::workspace::SkillPaths,
+    pub project_memory_auto_save: bool,
     pub redactor: Arc<Redactor>,
     pub dispatch: Arc<Notify>,
     pub clock: crate::schedule::Clock,
@@ -502,6 +509,40 @@ impl Session {
                     });
                 }
             }
+            Command::History {
+                after,
+                through,
+                token,
+                reply,
+            } => {
+                if self.failed || &token != self.stored.cursor_token() {
+                    let _ = reply.send(Err(RpcError::new(
+                        -32006,
+                        "Session history changed. Reopen the session.",
+                    )));
+                } else {
+                    let reader = self.stored.journal.reader();
+                    let id = self.stored.meta.id.clone();
+                    let catalog = self.catalog.clone();
+                    background.spawn_blocking(move || {
+                        let result =
+                            Self::page(&reader, after, Some(through)).and_then(|mut page| {
+                                let end = page["through"].as_u64().expect("history page watermark");
+                                let preferences = catalog
+                                    .lock()
+                                    .expect("catalog")
+                                    .preferences_between(&id, after, end)
+                                    .map_err(storage_error)?;
+                                page["preferences"] = json!(preferences);
+                                if end == through {
+                                    page["images"] = json!(Self::trailing_artifacts(&reader, end)?);
+                                }
+                                Ok(page)
+                            });
+                        let _ = reply.send(result);
+                    });
+                }
+            }
             Command::Submission { id, reply } => {
                 let _ = reply.send(
                     self.stored
@@ -635,12 +676,19 @@ impl Session {
                 let _ = reply.send(result);
             }
             Command::MonitorEvent { event, reply } => {
+                let wake = matches!(
+                    event,
+                    Event::MonitorChanged(_) | Event::MonitorFinished { .. }
+                );
                 let result = match event {
                     Event::MonitorProgress { id, progress } => {
                         self.monitor_progress(id, progress).map(|_| json!(null))
                     }
                     _ => self.append(None, event).map(|_| json!(null)),
                 };
+                if wake && result.is_ok() {
+                    self.settings.dispatch.notify_one();
+                }
                 let _ = reply.send(result);
             }
             Command::Drain(turn, incorporate, reply) => {
@@ -773,13 +821,16 @@ impl Session {
         }
         let watermark = self.stored.journal.watermark();
         let reset = after > 0
-            && cursor_token
+            && (cursor_token
                 .as_ref()
-                .is_some_and(|token| token != self.stored.cursor_token());
-        let after = if reset {
-            0
+                .is_some_and(|token| token != self.stored.cursor_token())
+                || tail.is_some_and(|count| {
+                    count > 0 && watermark.saturating_sub(after) > count.saturating_mul(2)
+                }));
+        let after = if reset || after == 0 {
+            tail.map_or(0, |count| watermark.saturating_sub(count))
         } else {
-            tail.map_or(after, |count| watermark.saturating_sub(count))
+            after
         };
         if after > watermark {
             return Err(RpcError::new(
@@ -805,11 +856,17 @@ impl Session {
             events.into_iter().map(public_record).collect()
         };
         let preferences = if paged {
-            self.catalog
-                .lock()
-                .expect("catalog")
-                .preferences(&self.stored.meta.id)
-                .map_err(storage_error)?
+            let catalog = self.catalog.lock().expect("catalog");
+            if let Some(tail) = tail {
+                catalog.preferences_between(
+                    &self.stored.meta.id,
+                    watermark.saturating_sub(tail.saturating_mul(2)),
+                    watermark,
+                )
+            } else {
+                catalog.preferences(&self.stored.meta.id)
+            }
+            .map_err(storage_error)?
         } else {
             Default::default()
         };
@@ -817,6 +874,7 @@ impl Session {
             "session_id":self.stored.meta.id, "watermark":watermark, "after":after,
             "cursor_token": self.stored.cursor_token(), "reset": reset,
             "active_turn_id": self.active.as_ref().map(|active| &active.id).or_else(|| self.stored.waiting().map(|(turn, _)| turn)),
+            "question": self.stored.waiting().map(|(_, waiting)| &waiting.question),
             "tasks": if paged { self.stored.tasks() } else { Vec::new() },
             "metadata": self.stored.meta, "preferences": preferences,
             "status": self.stored.meta.status,
@@ -1032,6 +1090,8 @@ impl Session {
             compaction_threshold: self.settings.context.compaction_threshold,
             shell_path: self.settings.shell_path(),
             skill_paths: self.settings.skill_paths.clone(),
+            project_memory_auto_save: self.settings.project_memory_auto_save,
+            catalog: self.catalog.clone(),
             provider: self.settings.provider(&self.stored.meta.route),
             web: self.settings.web.clone(),
             redactor: self.settings.redactor.clone(),
@@ -1187,6 +1247,7 @@ impl Session {
                 | Event::PromptAccepted { .. }
                 | Event::InputAccepted { .. }
                 | Event::MonitorChanged(_)
+                | Event::MonitorFinished { .. }
                 | Event::MonitorOutput { .. }
                 | Event::ScheduleChanged { .. }
                 | Event::TodoChanged { .. }
@@ -1218,6 +1279,7 @@ impl Session {
                 | Event::ToolCompleted { .. }
                 | Event::TurnCompleted(_)
                 | Event::MonitorChanged(_)
+                | Event::MonitorFinished { .. }
                 | Event::GoalChanged(_)
                 | Event::GoalRequestCharged { .. }
                 | Event::QuestionWaiting(_)
@@ -1291,6 +1353,39 @@ impl Session {
         Ok(
             json!({"events": events.into_iter().map(public_record).collect::<Vec<_>>(), "through": through}),
         )
+    }
+
+    // A window can stop within a text round, before its image references.
+    fn trailing_artifacts(
+        reader: &JournalReader,
+        through: u64,
+    ) -> Result<Vec<(u64, String, String)>, RpcError> {
+        let mut after = through;
+        let mut images = Vec::new();
+        while after < reader.watermark() {
+            let records = reader
+                .page(after, reader.watermark(), LEGACY_RECORD_BYTES)
+                .map_err(storage_error)?;
+            for record in records {
+                after = record.seq;
+                match record.event {
+                    Event::ImageArtifact {
+                        first_text_seq,
+                        source,
+                        path,
+                    } if first_text_seq <= through => {
+                        images.push((first_text_seq, source, path));
+                    }
+                    Event::ToolStarted { .. }
+                    | Event::RoundCommitted { .. }
+                    | Event::TurnStarted {}
+                    | Event::TurnCompleted(_)
+                    | Event::TurnFailed(_) => return Ok(images),
+                    _ => {}
+                }
+            }
+        }
+        Ok(images)
     }
 
     fn archive(&mut self, archived: bool) -> Result<(), RpcError> {

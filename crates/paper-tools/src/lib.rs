@@ -39,9 +39,26 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("session.info", "Read session metadata and current goal usage.", json!({}), &[]),
         ("session.goal", "Read, set, complete or clear the goal. Set requires text and accepts a positive token budget.", json!({"action":{"type":"string","enum":["get","set","complete","clear"]},"text":string,"token_budget":positive}), &["action"]),
         ("schedule.wake", "Replace the current goal's next wake with a one-shot time in RFC 3339.", json!({"at":string,"prompt":string}), &["at","prompt"]),
-        ("shell.monitor", "Start, list, inspect or cancel a background task. Start requires a name and one shell command or WebSocket URL. A monitored command can emit lines beginning with PAPER_PROGRESS followed by a JSON object with bytes and an optional total. Use progress to report an observed byte count for a task ID.", json!({"action":{"type":"string","enum":["start","list","tasks","inspect","progress","cancel"]},"id":string,"name":string,"command":string,"url":string,"retry":{"type":"boolean"},"bytes":{"type":"integer","minimum":0},"total":positive}), &["action"]),
+        ("shell.monitor", "Start, list, inspect or cancel a background task. Start requires a name and one shell command or WebSocket URL. A monitored command can emit PAPER_PROGRESS followed by JSON with bytes and an optional total. Use progress to report observed bytes. Commands normally notify on exit. Use completion=signal for a long-lived watcher that emits PAPER_COMPLETE followed by JSON with ok (boolean) and optional detail. WebSocket watchers default to signal.", json!({"action":{"type":"string","enum":["start","list","tasks","inspect","progress","cancel"]},"id":string,"name":string,"command":string,"url":string,"retry":{"type":"boolean"},"bytes":{"type":"integer","minimum":0},"total":positive,"completion":{"type":"string","enum":["exit","signal"]}}), &["action"]),
         ("shell.run", "Run a shell command in the working directory. Timeout is in seconds.", json!({"command":string,"timeout":positive}), &["command"]),
     ].into_iter().map(|(name, description, properties, required)| definition(name, description, properties, required)).collect()
+}
+
+pub fn memory_definitions() -> [ToolDefinition; 2] {
+    [
+        definition(
+            "memory.read",
+            "Read a saved decision for this Git repository by its ID from the memory index.",
+            json!({"id":{"type":"integer","minimum":1}}),
+            &["id"],
+        ),
+        definition(
+            "memory.save",
+            "Save a durable decision, convention or preference established by the user for future sessions in this Git repository. Keep it concise. Exclude credentials, transient task state and unverified assumptions.",
+            json!({"text":{"type":"string"}}),
+            &["text"],
+        ),
+    ]
 }
 
 pub fn skill_definitions() -> [ToolDefinition; 2] {
@@ -176,5 +193,6 @@ pub fn is_read_only(name: &str) -> bool {
             | "web.search"
             | "skill.load"
             | "skill.read"
+            | "memory.read"
     )
 }

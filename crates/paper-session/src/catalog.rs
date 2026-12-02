@@ -24,7 +24,7 @@ impl Catalog {
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 6 {
+        if version > 7 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = db.transaction()?;
@@ -74,8 +74,64 @@ impl Catalog {
         if version < 6 {
             tx.execute_batch(include_str!("peer.sql"))?;
         }
+        if version < 7 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS project_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repo BLOB NOT NULL,
+                    text TEXT NOT NULL,
+                    UNIQUE(repo, text)
+                );
+                CREATE INDEX IF NOT EXISTS project_memory_repo ON project_memory(repo, id);
+                PRAGMA user_version = 7;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self(db))
+    }
+
+    pub fn project_memory(&self, repo: &Path) -> rusqlite::Result<Vec<(i64, String)>> {
+        let mut query = self
+            .0
+            .prepare("SELECT id, text FROM project_memory WHERE repo=?1 ORDER BY id")?;
+        let entries = query.query_map([repo.as_os_str().as_encoded_bytes()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        entries.collect()
+    }
+
+    pub fn remember_project(&self, repo: &Path, text: &str) -> rusqlite::Result<Option<i64>> {
+        let repo = repo.as_os_str().as_encoded_bytes();
+        self.0.execute(
+            "INSERT INTO project_memory(repo, text)
+             SELECT ?1, ?2 WHERE (SELECT COUNT(*) FROM project_memory WHERE repo=?1) < 32
+             ON CONFLICT(repo, text) DO NOTHING",
+            params![repo, text],
+        )?;
+        self.0
+            .query_row(
+                "SELECT id FROM project_memory WHERE repo=?1 AND text=?2",
+                params![repo, text],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn project_note(&self, repo: &Path, id: i64) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT text FROM project_memory WHERE repo=?1 AND id=?2",
+                params![repo.as_os_str().as_encoded_bytes(), id],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn forget_project_memory(&self, repo: &Path, id: i64) -> rusqlite::Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM project_memory WHERE repo=?1 AND id=?2",
+            params![repo.as_os_str().as_encoded_bytes(), id],
+        )? != 0)
     }
 
     pub fn remove_projection(&mut self, id: &SessionId) -> rusqlite::Result<()> {
@@ -167,6 +223,7 @@ impl Catalog {
         recovery: &serde_json::Value,
         rebuild: bool,
         waiting_ready_at: Option<i64>,
+        inputs: &[paper_core::schedule::PendingInput],
     ) -> io::Result<()> {
         let encoded = serde_json::to_string(meta)?;
         atomic_write(&journal.directory().join("meta.json"), encoded.as_bytes())?;
@@ -177,6 +234,7 @@ impl Catalog {
             &recovery.to_string(),
             rebuild,
             waiting_ready_at,
+            inputs,
         )
         .map_err(io::Error::other)
     }
@@ -189,7 +247,8 @@ impl Catalog {
         recovery: &str,
         rebuild: bool,
         waiting_ready_at: Option<i64>,
-    ) -> rusqlite::Result<()> {
+        inputs: &[paper_core::schedule::PendingInput],
+    ) -> anyhow::Result<()> {
         let tx = self.0.transaction()?;
         tx.execute(
             "INSERT INTO sessions (id,name,cwd,model,provider,status,archived,created_at,updated_at,
@@ -244,7 +303,11 @@ impl Catalog {
             insert.execute(params![meta.id.0, sequence, offset])?;
         }
         drop(insert);
-        tx.commit()
+        for input in inputs {
+            crate::schedule::insert_input(&tx, input)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn session_ids(&self) -> rusqlite::Result<Vec<SessionId>> {
@@ -290,6 +353,22 @@ impl Catalog {
         rows.iter()
             .map(|row| serde_json::from_str(row).map_err(Into::into))
             .collect()
+    }
+
+    pub fn preferences_between(
+        &self,
+        id: &SessionId,
+        after: u64,
+        through: u64,
+    ) -> rusqlite::Result<HashMap<String, bool>> {
+        let mut query = self.0.prepare(
+            "SELECT block_id, collapsed FROM view_preferences
+             WHERE session_id=?1 AND CAST(block_id AS INTEGER)>?2 AND CAST(block_id AS INTEGER)<=?3",
+        )?;
+        let rows = query.query_map(params![id.0, after, through], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.collect()
     }
 
     pub fn preferences(&self, id: &SessionId) -> rusqlite::Result<HashMap<String, bool>> {
@@ -347,7 +426,7 @@ mod tests {
             provenance: None,
         };
         catalog
-            .index(&journal, &meta, &serde_json::json!({}), true, None)
+            .index(&journal, &meta, &serde_json::json!({}), true, None, &[])
             .unwrap();
         let schedule = paper_core::schedule::ScheduleRequest {
             kind: paper_core::schedule::TriggerKind::Once,
@@ -455,7 +534,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(schema, 6);
+            assert_eq!(schema, 7);
             assert_eq!(
                 catalog.preferences(&session).unwrap().get("4").copied(),
                 (version >= 2).then_some(true)

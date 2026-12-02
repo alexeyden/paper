@@ -1,6 +1,8 @@
 use crate::shell;
 use futures_util::StreamExt;
-use paper_core::monitor::{Monitor, MonitorLine, MonitorStatus, Progress};
+use paper_core::monitor::{
+    Completion, CompletionMode, Monitor, MonitorLine, MonitorStatus, Progress,
+};
 use std::{
     collections::VecDeque,
     ffi::OsStr,
@@ -27,6 +29,12 @@ pub enum Source {
 
 pub type RecentOutput = Arc<Mutex<VecDeque<MonitorLine>>>;
 
+#[derive(Default, Clone)]
+pub struct Updates {
+    pub progress: Option<Progress>,
+    pub completion: Option<Completion>,
+}
+
 pub async fn run(
     mut monitor: Monitor,
     source: Source,
@@ -35,12 +43,13 @@ pub async fn run(
     retry: bool,
     cancel: CancellationToken,
     output: mpsc::Sender<MonitorLine>,
-    progress: watch::Sender<Option<Progress>>,
+    updates: watch::Sender<Updates>,
     recent: RecentOutput,
 ) -> Monitor {
     let mut capture = Capture {
         output,
-        progress,
+        updates,
+        signal_completion: monitor.completion == Some(CompletionMode::Signal),
         recent,
         bytes: 0,
         lines: 0,
@@ -91,7 +100,8 @@ pub async fn run(
 
 struct Capture {
     output: mpsc::Sender<MonitorLine>,
-    progress: watch::Sender<Option<Progress>>,
+    updates: watch::Sender<Updates>,
+    signal_completion: bool,
     recent: RecentOutput,
     bytes: usize,
     lines: usize,
@@ -103,10 +113,26 @@ struct Capture {
 impl Capture {
     fn push(&mut self, stream: &str, bytes: &[u8], omitted: u64) {
         if omitted == 0 {
+            if let Some(frame) = bytes
+                .strip_prefix(b"PAPER_COMPLETE ")
+                .filter(|_| self.signal_completion)
+            {
+                if let Ok(completion) = serde_json::from_slice::<Completion>(frame) {
+                    self.updates.send_if_modified(|update| {
+                        if update.completion.is_some() {
+                            return false;
+                        }
+                        update.completion = Some(completion);
+                        true
+                    });
+                    return;
+                }
+            }
             if let Some(frame) = bytes.strip_prefix(b"PAPER_PROGRESS ") {
                 if let Ok(progress) = serde_json::from_slice::<Progress>(frame) {
                     if progress.valid() {
-                        self.progress.send_replace(Some(progress));
+                        self.updates
+                            .send_modify(|update| update.progress = Some(progress));
                         return;
                     }
                 }

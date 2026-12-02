@@ -12,6 +12,20 @@ pub enum MonitorStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionMode {
+    Exit,
+    Signal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completion {
+    pub ok: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Progress {
     pub bytes: u64,
@@ -40,11 +54,27 @@ pub struct Monitor {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<CompletionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Completion>,
     pub status: MonitorStatus,
     pub exit_code: Option<i32>,
     pub detail: Option<String>,
     pub dropped_bytes: u64,
     pub dropped_lines: u64,
+}
+
+impl Monitor {
+    pub fn task_status(&self) -> MonitorStatus {
+        self.outcome.as_ref().map_or(self.status, |outcome| {
+            if outcome.ok {
+                MonitorStatus::Exited
+            } else {
+                MonitorStatus::Failed
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

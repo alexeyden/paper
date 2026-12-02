@@ -6,10 +6,10 @@ use crate::{
 use paper_core::{
     event::Event,
     ids::{MonitorId, SessionId},
-    monitor::{Monitor, MonitorLine, MonitorStatus, Progress},
+    monitor::{CompletionMode, Monitor, MonitorLine, MonitorStatus, Progress},
     rpc::RpcError,
 };
-use paper_tools::monitor::{RecentOutput, Source};
+use paper_tools::monitor::{RecentOutput, Source, Updates};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -56,6 +56,7 @@ struct Request {
     retry: Option<bool>,
     bytes: Option<u64>,
     total: Option<u64>,
+    completion: Option<CompletionMode>,
 }
 
 impl Session {
@@ -166,6 +167,10 @@ impl Session {
                 let retry = request
                     .retry
                     .unwrap_or(matches!(source, Source::WebSocket(_)));
+                let completion = request.completion.unwrap_or(match &source {
+                    Source::Shell(_) => CompletionMode::Exit,
+                    Source::WebSocket(_) => CompletionMode::Signal,
+                });
                 let mut jobs = monitors.jobs.lock().expect("monitor jobs");
                 if monitors.stop.is_cancelled() {
                     return Err(invalid("Daemon is closing"));
@@ -184,6 +189,8 @@ impl Session {
                         Source::Shell(command) | Source::WebSocket(command) => command,
                     })),
                     progress: None,
+                    completion: Some(completion),
+                    outcome: None,
                     status: MonitorStatus::Running,
                     exit_code: None,
                     detail: None,
@@ -210,23 +217,22 @@ impl Session {
                 let monitor_id = monitor.id.clone();
                 monitors.tasks.spawn(async move {
                     let (output, mut lines) = mpsc::channel(64);
-                    let (progress_tx, mut progress_rx) = watch::channel(None);
-                    let run = paper_tools::monitor::run(monitor, source, cwd.as_ref(), path.as_deref(), retry, cancel, output, progress_tx, recent.clone());
+                    let (updates_tx, mut updates_rx) = watch::channel(Updates::default());
+                    let run = paper_tools::monitor::run(monitor, source, cwd.as_ref(), path.as_deref(), retry, cancel, output, updates_tx, recent.clone());
                     tokio::pin!(run);
                     let mut pending = Vec::new();
                     let tick = tokio::time::sleep(Duration::from_millis(100));
                     tokio::pin!(tick);
+                    let mut completion_sent = false;
                     let terminal = loop {
                         tokio::select! {
                             terminal = &mut run => break terminal,
                             Some(line) = lines.recv(), if pending.len() < 64 => pending.push(line),
                             _ = &mut tick => {
                                 state.monitor_output(&session, &monitor_id, std::mem::take(&mut pending), &redactor).await;
-                                if progress_rx.has_changed().unwrap_or(false) {
-                                    let progress = *progress_rx.borrow_and_update();
-                                    if let Some(progress) = progress {
-                                        let _ = state.monitor_event(&session, Event::MonitorProgress {id:monitor_id.clone(), progress}).await;
-                                    }
+                                if updates_rx.has_changed().unwrap_or(false) {
+                                    let updates = updates_rx.borrow_and_update().clone();
+                                    completion_sent |= state.monitor_updates(&session, &monitor_id, updates, completion_sent, &redactor).await;
                                 }
                                 tick.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(100));
                             }
@@ -234,10 +240,8 @@ impl Session {
                     };
                     while let Ok(line) = lines.try_recv() { pending.push(line); }
                     state.monitor_output(&session, &monitor_id, pending, &redactor).await;
-                    let progress = *progress_rx.borrow_and_update();
-                    if let Some(progress) = progress {
-                        let _ = state.monitor_event(&session, Event::MonitorProgress {id:monitor_id.clone(), progress}).await;
-                    }
+                    let updates = updates_rx.borrow_and_update().clone();
+                    state.monitor_updates(&session, &monitor_id, updates, completion_sent, &redactor).await;
                     let mut tail: Vec<_> = recent.lock().expect("monitor recent output").iter().cloned().collect();
                     if !tail.is_empty() {
                         redact_lines(&mut tail, &redactor);
@@ -269,7 +273,7 @@ impl Session {
             .monitors()
             .get(&id)
             .ok_or_else(|| invalid("Unknown task ID"))?;
-        if task.status != MonitorStatus::Running
+        if task.task_status() != MonitorStatus::Running
             || task
                 .progress
                 .is_some_and(|old| old == progress || old.bytes > progress.bytes)
@@ -301,6 +305,43 @@ impl Monitors {
 }
 
 impl State {
+    async fn monitor_updates(
+        self: &Arc<Self>,
+        session: &SessionId,
+        id: &MonitorId,
+        updates: Updates,
+        completion_sent: bool,
+        redactor: &crate::redact::Redactor,
+    ) -> bool {
+        if let Some(progress) = updates.progress {
+            let _ = self
+                .monitor_event(
+                    session,
+                    Event::MonitorProgress {
+                        id: id.clone(),
+                        progress,
+                    },
+                )
+                .await;
+        }
+        if let Some(mut outcome) = updates.completion.filter(|_| !completion_sent) {
+            outcome.detail = outcome
+                .detail
+                .map(|detail| redactor.text(&detail).chars().take(512).collect());
+            return self
+                .monitor_event(
+                    session,
+                    Event::MonitorFinished {
+                        id: id.clone(),
+                        outcome,
+                    },
+                )
+                .await
+                .is_ok();
+        }
+        false
+    }
+
     async fn monitor_output(
         self: &Arc<Self>,
         session: &SessionId,

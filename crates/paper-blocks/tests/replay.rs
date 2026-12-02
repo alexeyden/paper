@@ -14,6 +14,70 @@ fn records(jsonl: &str) -> Vec<Record> {
 }
 
 #[test]
+fn live_projection_discards_old_blocks_and_preserves_a_streaming_reply() {
+    let template = records(include_str!("../../paper-session/tests/fixtures/m0.jsonl")).remove(0);
+    let mut view = Transcript::new(template.session_id.clone());
+    let mut seq = 0;
+    for i in 0..400 {
+        let turn = paper_core::ids::TurnId(format!("turn_window_{i}"));
+        for event in [
+            Event::TurnStarted {},
+            Event::TextDelta {
+                text: format!("Reply {i}"),
+            },
+            Event::TurnCompleted(paper_core::event::Terminal {
+                outcome: paper_core::event::Outcome::Success,
+                failure: None,
+                interrupted: false,
+                message: None,
+            }),
+        ] {
+            seq += 1;
+            view.apply(&Record {
+                seq,
+                turn_id: Some(turn.clone()),
+                event,
+                ..template.clone()
+            })
+            .unwrap();
+        }
+        if seq % 96 == 0 {
+            view.trim_before(seq - 96);
+        }
+        assert!(view.blocks().len() <= 64);
+    }
+    let turn = paper_core::ids::TurnId("turn_active".into());
+    for event in [
+        Event::TurnStarted {},
+        Event::TextDelta {
+            text: "Still ".into(),
+        },
+    ] {
+        seq += 1;
+        view.apply(&Record {
+            seq,
+            turn_id: Some(turn.clone()),
+            event,
+            ..template.clone()
+        })
+        .unwrap();
+    }
+    view.trim_before(seq);
+    view.apply(&Record {
+        seq: seq + 1,
+        turn_id: Some(turn),
+        event: Event::TextDelta {
+            text: "writing".into(),
+        },
+        ..template
+    })
+    .unwrap();
+    assert_eq!(view.blocks().len(), 1);
+    assert_eq!(view.blocks()[0].content.text(), "Still writing");
+    assert_eq!(view.sequence, seq + 1);
+}
+
+#[test]
 fn snapshot_and_live_split_at_every_watermark() {
     for fixture in [
         include_str!("../../paper-session/tests/fixtures/m0.jsonl"),

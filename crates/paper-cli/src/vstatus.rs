@@ -30,14 +30,14 @@ impl Vstatus {
         let next: HashMap<_, _> = tasks
             .iter()
             .filter(|task| {
-                task.status == MonitorStatus::Running || self.items.contains_key(&task.id)
+                task.task_status() == MonitorStatus::Running || self.items.contains_key(&task.id)
             })
             .map(|task| {
                 (
                     task.id.clone(),
                     Item {
                         text: format!("{} · {}", task.name, tasks::label(task)),
-                        status: task.status,
+                        status: task.task_status(),
                         percent: task.progress.and_then(|progress| progress.percent()),
                     },
                 )

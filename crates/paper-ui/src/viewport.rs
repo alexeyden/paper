@@ -145,6 +145,45 @@ impl Viewport {
     pub fn scroll(&self) -> f64 {
         self.scroll
     }
+
+    pub fn follows_tail(&self) -> bool {
+        self.follow
+    }
+
+    pub fn replace_window(&mut self, blocks: &[Block], preserve_anchor: bool, follow: bool) {
+        let anchor = self.anchor.take();
+        let choices = std::mem::take(&mut self.choices);
+        let page = self.page;
+        *self = Self {
+            page,
+            follow,
+            ..Self::default()
+        };
+        for block in blocks {
+            self.heights.append();
+            if let Some(&open) = choices.get(&block.id) {
+                self.choices.insert(block.id.clone(), open);
+            }
+        }
+        if preserve_anchor {
+            self.anchor = anchor.and_then(|anchor| {
+                let position =
+                    blocks.binary_search_by_key(&anchor.id.sequence, |block| block.id.sequence);
+                let index =
+                    position.unwrap_or_else(|index| index.min(blocks.len().saturating_sub(1)));
+                blocks.get(index).map(|block| Anchor {
+                    id: block.id.clone(),
+                    index,
+                    inside: if block.id == anchor.id {
+                        anchor.inside
+                    } else {
+                        0.0
+                    },
+                })
+            });
+        }
+        self.restore(blocks);
+    }
     pub fn top(&self) -> usize {
         self.heights.at(self.scroll)
     }

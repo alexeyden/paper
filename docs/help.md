@@ -29,6 +29,9 @@ For example, ask Paper to summarize the files in the current directory.
   arrows to select an entry and Enter to collapse or reopen it. Double-click
   an expanded entry to collapse it, or click the arrow to reopen it. Use `c`
   or `C` to copy the entry or its first code block.
+- Long sessions open at the latest entries. Scroll up to load earlier history.
+  With the transcript focused, Home jumps to the first entries and End returns
+  to the latest. Search can find matches across pages.
 - The sheet fills the pane by default. With the transcript focused, press
   `w` to toggle a narrow reading column.
 - Running tool calls show their names and argument previews in the sheet.
@@ -97,6 +100,14 @@ the session and cancels its turn. Explicit resume reopens it.
 
 ## Project instructions and skills
 
+Paper can save durable project decisions for future sessions in the same Git
+repository, including sessions in subdirectories and linked worktrees. The
+model sees a short index and reads relevant notes on demand. Use
+`/remember TEXT` to save a note yourself, `/memory` to review saved notes, and
+`/forget ID` to remove one. A repository can hold up to 32 notes of 512 bytes
+each. To disable automatic saves, set `auto_save = false` under
+`[project_memory]` in Paper's config and restart the daemon.
+
 Paper reads `CLAUDE.md`, `.claude/CLAUDE.md`, and `CLAUDE.local.md` from
 the working directory and its ancestors. When it finds none, it looks for
 `AGENTS.md` and `.claude/AGENTS.md`. Relative imports such as `@AGENTS.md`
@@ -117,7 +128,8 @@ files by paths relative to the skill directory.
 /cron add 0 9 * * 1-5 --tz=Europe/Berlin | Check the repository
 /cron list
 /cron delete ID
-/monitor start build | tail -f build.log
+/monitor start build | make build
+/monitor watch download | tail -f download.log
 /monitor ws feed | ws://localhost:9000
 /monitor list
 /monitor cancel ID
@@ -136,6 +148,12 @@ To report transfer progress, a monitored command can print
 `PAPER_PROGRESS {"bytes":30,"total":100}` on its own line. Omit `total` for an
 indeterminate transfer. The assistant can also report observed counts using
 the monitor's task ID. The task list and vstatus use the same progress.
+
+Paper wakes the owning session once when a monitored command completes or
+fails. For a long-lived watcher, use `/monitor watch` or set
+`completion = "signal"` in the monitor tool call. A watcher can report the
+watched task's outcome by emitting `PAPER_COMPLETE {"ok":true}` with an
+optional `detail` field. WebSocket watchers use this mode by default.
 
 Schedules and monitors keep running when a sheet detaches. For recurring
 schedules, add `--catch-up` before the pipe to run one missed occurrence

@@ -63,6 +63,28 @@ fn image_and_user_blocks_leave_equal_gaps_before_the_next_entry() {
 }
 
 #[test]
+fn overlapping_history_windows_preserve_the_visible_anchor() {
+    let blocks: Vec<_> = (0..100)
+        .map(|id| markdown(id, format!("Entry {id}")))
+        .collect();
+    let geometry = Geometry {
+        width: 40,
+        cell: [10, 20],
+    };
+    let mut viewport = Viewport::default();
+    viewport.measure(&blocks[32..], 8.0, geometry, Theme::LIGHT, [], |_| None);
+    viewport.scroll_to(4.5, &blocks[32..]);
+    viewport.measure(&blocks[32..], 8.0, geometry, Theme::LIGHT, [], |_| None);
+    let top = viewport.top();
+    let y = viewport.y(top);
+    let anchor = &blocks[32 + top].id;
+    viewport.replace_window(&blocks[..64], true, false);
+    viewport.measure(&blocks[..64], 8.0, geometry, Theme::LIGHT, [], |_| None);
+    assert_eq!(&blocks[viewport.top()].id, anchor);
+    assert!((viewport.y(viewport.top()) - y).abs() < 0.01);
+}
+
+#[test]
 fn markdown_link_hits_follow_wrapped_labels_and_table_cells() {
     let md = markdown(1, "[One **long label**](first.md) [Again](first.md)\n\n| File |\n|---|\n| [![Icon](icon.png)](second.md) |");
     let geometry = Geometry {

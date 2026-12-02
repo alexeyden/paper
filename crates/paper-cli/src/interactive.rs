@@ -2,6 +2,7 @@ use crate::{
     client::{rpc_failure, Client, ConnectionError, RemoteError},
     commands,
     composer::Composer,
+    history::{History, Position},
     images::{Images, VIEW_LIMIT},
     input::{Input, Key},
     links,
@@ -26,7 +27,7 @@ use paper_ui::{
     sheet::{Block, BlockId, Content, ToolGroup},
     theme::Theme,
     viewport::Viewport,
-    wire::{Caps, Draw, Packet},
+    wire::{command_batches, Caps, Draw, Packet},
 };
 use serde_json::{json, Value};
 use std::{
@@ -165,7 +166,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 };
                 terminal.enter()?;
                 keys = Input::default();
-                app.sheet = Element::default();
+                app.sheet = Sheet::default();
                 app.chrome = Element::default();
                 app.images.forget_uploads();
                 dimensions = terminal.dimensions()?;
@@ -270,10 +271,12 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 let (startup, result) = result?;
                 match result {
                     Ok((client, opened)) => {
+                        let history_token = opened.cursor_token.clone().filter(|_| opened.history_windows);
                         live = Some(Live::new(client, opened.transcript.session.clone(),
                             opened.transcript.sequence, opened.cursor_token));
                         app.transcript = opened.transcript;
                         app.tasks.replace(opened.tasks);
+                        app.history.reset(history_token, app.transcript.before);
                         app.preferences(&opened.preferences);
                         app.setup = None;
                         app.connected = true;
@@ -288,12 +291,27 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 app.dirty = true;
             }
             _ = deadline(frame_due) => {
+                app.trim_history();
                 app.frame(&mut terminal, dimensions, reanchor, &paths.state)?;
                 reanchor = false;
                 app.dirty = false;
                 frame_due = None;
             }
             changed = app.images.complete() => app.dirty |= changed,
+            (position, result) = app.history.complete() => {
+                match result {
+                    Ok(Some((transcript, preferences))) => {
+                        app.replace_history(Some(transcript), position);
+                        app.apply_preferences(&preferences);
+                    }
+                    Ok(None) => {}
+                    Err(error) => app.notice = Some(format!("Could not load session history. {error:#}")),
+                }
+                if let (Position::Match(direction), Some(search)) = (position, &mut app.search) {
+                    search.land(direction);
+                }
+                app.dirty = true;
+            }
             result = async {
                 match &mut app.picker_deletion {
                     Some(job) => job.await,
@@ -314,6 +332,10 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
 }
 
 fn attach(config: UiConfig, caps: Caps, client: Client, opened: live::Opened) -> (App, Live) {
+    let history_token = opened
+        .cursor_token
+        .clone()
+        .filter(|_| opened.history_windows);
     let live = Live::new(
         client,
         opened.transcript.session.clone(),
@@ -322,6 +344,7 @@ fn attach(config: UiConfig, caps: Caps, client: Client, opened: live::Opened) ->
     );
     let mut app = App::new(opened.transcript, config, caps);
     app.tasks.replace(opened.tasks);
+    app.history.reset(history_token, app.transcript.before);
     app.preferences(&opened.preferences);
     (app, live)
 }
@@ -534,6 +557,45 @@ struct Element {
     commands: Vec<Draw>,
 }
 
+#[derive(Default)]
+struct Sheet {
+    elements: Vec<Element>,
+}
+
+impl Sheet {
+    fn update(
+        &mut self,
+        packet: &mut Packet,
+        prefix: &str,
+        size: [f32; 2],
+        commands: Vec<Draw>,
+        caps: Caps,
+        reanchor: bool,
+    ) {
+        let name = |index| {
+            if index == 0 {
+                format!("{prefix}sheet")
+            } else {
+                format!("{prefix}sheet.{index}")
+            }
+        };
+        let batches = command_batches(commands, caps, caps.elements - 1);
+        for index in batches.len()..self.elements.len() {
+            packet.delete_element(&name(index));
+        }
+        self.elements.resize_with(batches.len(), Element::default);
+        // VGE draws equal-order elements by creation order. Keep the
+        // sheet's layers in that order below the prompt.
+        for (index, (element, commands)) in self.elements.iter_mut().zip(batches).enumerate() {
+            let name = name(index);
+            element.update(packet, &name, size, 0, commands, caps);
+            if reanchor {
+                packet.anchor_to_viewport(&name);
+            }
+        }
+    }
+}
+
 impl Element {
     fn update(
         &mut self,
@@ -562,6 +624,7 @@ impl Element {
 struct App {
     transcript: Transcript,
     tasks: Tasks,
+    history: History,
     composer: Composer,
     answer: Option<AnswerEditor>,
     info: Option<(String, Vec<String>, usize)>,
@@ -576,7 +639,7 @@ struct App {
     theme: Theme,
     narrow_width: u16,
     narrow: bool,
-    sheet: Element,
+    sheet: Sheet,
     chrome: Element,
     images: Images,
     reset_images: bool,
@@ -608,6 +671,7 @@ impl App {
         Self {
             transcript,
             tasks: Tasks::default(),
+            history: History::default(),
             composer: Composer::default(),
             answer: None,
             info: None,
@@ -625,7 +689,7 @@ impl App {
             },
             narrow_width: config.content_width,
             narrow: false,
-            sheet: Element::default(),
+            sheet: Sheet::default(),
             chrome: Element::default(),
             images: Images::default(),
             reset_images: false,
@@ -763,6 +827,10 @@ impl App {
                         self.transcript = opened.transcript;
                         self.tasks = Tasks::default();
                         self.tasks.replace(opened.tasks);
+                        self.history.reset(
+                            opened.cursor_token.filter(|_| opened.history_windows),
+                            self.transcript.before,
+                        );
                         self.composer = Composer::default();
                         self.viewport = Viewport::default();
                         self.reader = None;
@@ -793,6 +861,9 @@ impl App {
             Message::Reconnecting(error) => self.disconnect(error),
             Message::Reset(transcript) => {
                 self.transcript = transcript;
+                self.history.reset(None, self.transcript.before);
+                self.viewport = Viewport::default();
+                self.selected = None;
                 if let Some(search) = &mut self.search {
                     search.invalidate();
                 }
@@ -808,6 +879,13 @@ impl App {
                 self.tasks.replace(baseline.tasks);
                 self.transcript.status = baseline.status;
                 self.transcript.active = baseline.active_turn_id;
+                if baseline.history_windows {
+                    self.history.token(baseline.cursor_token);
+                    self.transcript.question = baseline.question;
+                    if let Some(meta) = &baseline.metadata {
+                        self.transcript.metadata(meta);
+                    }
+                }
                 self.preferences(&baseline.preferences);
                 if matches!(self.turn, Turn::Active { .. }) && self.transcript.active.is_none() {
                     self.turn = Turn::Idle;
@@ -822,13 +900,22 @@ impl App {
     }
 
     fn preferences(&mut self, preferences: &HashMap<String, bool>) {
-        for (index, block) in self.transcript.blocks().iter().enumerate() {
+        self.history
+            .preferences
+            .extend(preferences.iter().map(|(key, value)| (key.clone(), *value)));
+        if self.history.window.is_none() {
+            self.apply_preferences(preferences);
+        }
+    }
+
+    fn apply_preferences(&mut self, preferences: &HashMap<String, bool>) {
+        let blocks = self.history.displaying(&self.transcript).blocks();
+        for (index, block) in blocks.iter().enumerate() {
             if matches!(block.content, Content::ToolGroup(_)) {
                 continue;
             }
             if let Some(collapsed) = preferences.get(&block.id.sequence.to_string()) {
-                self.viewport
-                    .set_open(index, self.transcript.blocks(), !collapsed);
+                self.viewport.set_open(index, blocks, !collapsed);
             }
         }
     }
@@ -1043,6 +1130,26 @@ impl App {
                 lines.insert(0, "Use /skill NAME with optional arguments.".into());
             }
             self.info = Some(("Available skills".into(), lines, 0));
+        } else if method == "project.memory.list" {
+            let mut lines = Vec::new();
+            if let Some(notes) = value["notes"].as_array() {
+                for note in notes {
+                    let id = note["id"].as_i64().unwrap_or_default();
+                    lines.push(format!("#{id} {}", str_field(note, "text")));
+                }
+            }
+            if lines.is_empty() {
+                lines.push("No notes saved. Use /remember TEXT to add a project decision.".into());
+            }
+            self.info = Some(("Project memory".into(), lines, 0));
+        } else if method == "project.memory.save" {
+            self.notice = Some(format!("Saved project note #{}", value["id"]));
+        } else if method == "project.memory.delete" {
+            self.notice = Some(if value["deleted"] == true {
+                "Project note removed".into()
+            } else {
+                "Project note not found".into()
+            });
         } else if method == "session.rename" {
             self.notice = Some(format!("Renamed session to {}", str_field(&value, "name")));
         } else if method == "session.model" {
@@ -1462,8 +1569,13 @@ impl App {
             if let Some(search) = &mut self.search {
                 if matches!(key, Key::Escape | Key::Ctrl('c')) {
                     self.search = None;
+                    self.history.cancel_search();
                 } else {
+                    let previous = search.field.draft.clone();
                     search.key(key);
+                    if previous != search.field.draft {
+                        self.history.cancel_search();
+                    }
                 }
                 continue;
             }
@@ -1616,8 +1728,119 @@ impl App {
     }
 
     fn scroll(&mut self, offset: f64) {
-        self.viewport.scroll_to(offset, self.transcript.blocks());
+        let bottom = (self.viewport.total() - self.viewport.page()).max(0.0);
+        if offset < 0.0 && self.history.displaying(&self.transcript).before != 0 {
+            self.history.earlier(&self.transcript);
+        } else if offset > bottom && self.history.window.is_some() && !self.history.loading() {
+            if self.history.later(&self.transcript) {
+                self.replace_history(None, Position::Anchor);
+                return;
+            }
+        }
+        self.viewport
+            .scroll_to(offset, self.history.displaying(&self.transcript).blocks());
         self.selected = self.sheet_focus.then(|| self.viewport.top());
+    }
+
+    fn first_history(&mut self) {
+        if self.history.displaying(&self.transcript).before == 0 {
+            self.history.cancel();
+            self.scroll(0.0);
+        } else {
+            self.history.first(&self.transcript);
+        }
+    }
+
+    fn last_history(&mut self) {
+        self.history.cancel();
+        if self.history.window.is_some() {
+            self.replace_history(None, Position::Last);
+        } else {
+            self.scroll(self.viewport.total());
+        }
+    }
+
+    fn replace_history(&mut self, window: Option<Transcript>, position: Position) {
+        let selected = self
+            .selected
+            .and_then(|index| {
+                self.history
+                    .displaying(&self.transcript)
+                    .blocks()
+                    .get(index)
+            })
+            .map(|block| block.id.clone());
+        self.history.window = window;
+        self.rebase_window(selected, position);
+        if self.history.window.is_none() {
+            let preferences = self.history.preferences.clone();
+            self.apply_preferences(&preferences);
+        }
+    }
+
+    fn rebase_window(&mut self, selected: Option<BlockId>, position: Position) {
+        let blocks = self.history.displaying(&self.transcript).blocks();
+        self.viewport.replace_window(
+            blocks,
+            position == Position::Anchor,
+            position == Position::Last,
+        );
+        self.selected = self.sheet_focus.then(|| {
+            selected
+                .and_then(|id| {
+                    blocks
+                        .binary_search_by_key(&id.sequence, |block| block.id.sequence)
+                        .ok()
+                })
+                .filter(|_| position == Position::Anchor)
+                .unwrap_or_else(|| self.viewport.top())
+        });
+        self.targets.clear();
+        self.scrollbar_left = None;
+        self.last_sheet_click = None;
+        if let Some(search) = &mut self.search {
+            search.invalidate();
+        }
+    }
+
+    fn trim_history(&mut self) {
+        if !self.history.trim_due(self.transcript.sequence) {
+            return;
+        }
+        let sequence = self.transcript.sequence;
+        let cutoff = sequence.saturating_sub(paper_core::rpc::HISTORY_WINDOW);
+        self.history.trim_at = sequence + paper_core::rpc::HISTORY_WINDOW;
+        let at_tail = self.history.window.is_none();
+        let follow = self.viewport.follows_tail();
+        let selected = self
+            .selected
+            .and_then(|index| self.transcript.blocks().get(index))
+            .map(|block| block.id.clone());
+        if at_tail
+            && !follow
+            && self
+                .transcript
+                .blocks()
+                .get(self.viewport.top())
+                .is_some_and(|block| block.id.sequence <= cutoff)
+        {
+            self.history.window = Some(self.transcript.clone());
+        }
+        self.transcript.trim_before(cutoff);
+        self.history.preferences.retain(|key, _| {
+            key.parse::<u64>()
+                .is_ok_and(|seq| seq > self.transcript.before)
+        });
+        if self.history.window.is_none() {
+            self.rebase_window(
+                selected,
+                if follow {
+                    Position::Last
+                } else {
+                    Position::Anchor
+                },
+            );
+        }
     }
 
     fn reveal_selection(&mut self, index: usize) {
@@ -1653,7 +1876,8 @@ impl App {
             } else {
                 self.selected = self.viewport.block_at_row(f64::from(y));
                 if let Some((index, block)) = self.selected.and_then(|index| {
-                    self.transcript
+                    self.history
+                        .displaying(&self.transcript)
                         .blocks()
                         .get(index)
                         .map(|block| (index, block))
@@ -1668,29 +1892,6 @@ impl App {
                             self.last_sheet_click = Some((block.id.clone(), now));
                         }
                     }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn link_key(&mut self, key: Key, terminal: &mut Terminal) -> Result<()> {
-        let navigation = self.links.as_mut().expect("link navigation");
-        let cwd = Path::new(&self.transcript.cwd);
-        match navigation.key(key) {
-            links::Action::None => {}
-            links::Action::Close => self.links = None,
-            links::Action::Copy => {
-                terminal.copy(&links::copy_destination(navigation.destination(), cwd))?;
-                navigation.message = Some("Copied link destination".into());
-            }
-            links::Action::Open { graphical } => {
-                match links::Open::new(navigation.destination(), cwd, graphical) {
-                    Ok(opener) => {
-                        navigation.message = None;
-                        self.link_open = Some(opener);
-                    }
-                    Err(error) => navigation.message = Some(format!("{error:#}")),
                 }
             }
         }
@@ -1750,6 +1951,29 @@ impl App {
         self.dirty = true;
     }
 
+    fn link_key(&mut self, key: Key, terminal: &mut Terminal) -> Result<()> {
+        let navigation = self.links.as_mut().expect("link navigation");
+        let cwd = Path::new(&self.transcript.cwd);
+        match navigation.key(key) {
+            links::Action::None => {}
+            links::Action::Close => self.links = None,
+            links::Action::Copy => {
+                terminal.copy(&links::copy_destination(navigation.destination(), cwd))?;
+                navigation.message = Some("Copied link destination".into());
+            }
+            links::Action::Open { graphical } => {
+                match links::Open::new(navigation.destination(), cwd, graphical) {
+                    Ok(opener) => {
+                        navigation.message = None;
+                        self.link_open = Some(opener);
+                    }
+                    Err(error) => navigation.message = Some(format!("{error:#}")),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn link_message(&mut self, message: String) {
         if let Some(navigation) = &mut self.links {
             navigation.message = Some(message);
@@ -1760,7 +1984,12 @@ impl App {
     }
 
     fn navigate_links(&mut self, index: usize, terminal: &Terminal) -> Result<()> {
-        let Some(block) = self.transcript.blocks().get(index) else {
+        let Some(block) = self
+            .history
+            .displaying(&self.transcript)
+            .blocks()
+            .get(index)
+        else {
             return Ok(());
         };
         if !matches!(block.content, Content::Markdown(_)) {
@@ -1805,11 +2034,24 @@ impl App {
             Key::PageDown => self.scroll(scroll + page),
             Key::Ctrl('u') => self.scroll(scroll - page / 2.0),
             Key::Ctrl('d') => self.scroll(scroll + page / 2.0),
-            Key::Home => self.scroll(0.0),
-            Key::End => self.scroll(self.viewport.total()),
+            Key::Home => self.first_history(),
+            Key::End => self.last_history(),
             Key::Up | Key::Down => {
                 let index = self.selected.unwrap_or_else(|| self.viewport.top());
-                let limit = self.transcript.blocks().len().saturating_sub(1);
+                let limit = self
+                    .history
+                    .displaying(&self.transcript)
+                    .blocks()
+                    .len()
+                    .saturating_sub(1);
+                if key == Key::Up && index == 0 && self.viewport.scroll() <= 0.0 {
+                    self.scroll(-1.0);
+                    return Ok(());
+                }
+                if key == Key::Down && index >= limit && self.history.window.is_some() {
+                    self.scroll(self.viewport.total() + 1.0);
+                    return Ok(());
+                }
                 let index = if key == Key::Up {
                     index.saturating_sub(1)
                 } else {
@@ -1822,18 +2064,20 @@ impl App {
                     let scroll = self.viewport.scroll();
                     match ch {
                         'r' => {
-                            if let Some((sender, id)) = self
-                                .selected
-                                .and_then(|i| self.transcript.peer_blocks.get(&i))
-                            {
+                            if let Some((sender, id)) = self.selected.and_then(|i| {
+                                self.history
+                                    .displaying(&self.transcript)
+                                    .peer_blocks
+                                    .get(&i)
+                            }) {
                                 self.composer.address(&sender.0, Some(&id.0));
                                 self.sheet_focus = false;
                             }
                         }
                         'j' => self.scroll(scroll + 1.0),
                         'k' => self.scroll(scroll - 1.0),
-                        'g' => self.scroll(0.0),
-                        'G' => self.scroll(self.viewport.total()),
+                        'g' => self.first_history(),
+                        'G' => self.last_history(),
                         'w' => self.narrow = !self.narrow,
                         'l' => {
                             if let Some(index) = self.selected {
@@ -1874,6 +2118,7 @@ impl App {
         terminal: &mut Terminal,
         live: &Live,
     ) -> Result<()> {
+        let blocks = self.history.displaying(&self.transcript).blocks();
         let value = match action {
             Action::Link(link) => {
                 if let Some(laid) = self
@@ -1886,40 +2131,34 @@ impl App {
                 return Ok(());
             }
             Action::Toggle => {
-                if let Some(block) = self.transcript.blocks().get(index) {
+                if let Some(block) = blocks.get(index) {
                     if let Content::ToolGroup(group) = &block.content {
                         self.reader = Some(Reader::tools(index, block, group));
                         return Ok(());
                     }
                 }
-                if self.viewport.toggle(index, self.transcript.blocks()) && self.connected {
-                    let block = &self.transcript.blocks()[index];
+                if self.viewport.toggle(index, blocks) && self.connected {
+                    let block = &blocks[index];
+                    let collapsed = !self.viewport.open(block);
+                    let id = block.id.sequence.to_string();
+                    if self.history.window.is_none() {
+                        self.history.preferences.insert(id.clone(), collapsed);
+                    }
                     let command = Command::Preference {
-                        block: block.id.sequence.to_string(),
-                        collapsed: !self.viewport.open(block),
+                        block: id,
+                        collapsed,
                     };
                     self.dispatch(live, command);
                 }
                 return Ok(());
             }
-            Action::Copy => self
-                .transcript
-                .blocks()
-                .get(index)
-                .map(|block| block.content.text()),
+            Action::Copy => blocks.get(index).map(|block| block.content.text()),
             Action::CopyCode => self
                 .viewport
                 .layout(index)
                 .and_then(|layout| layout.code.first())
                 .map(|code| Cow::Borrowed(code.as_str()))
-                .or_else(|| {
-                    self.transcript
-                        .blocks()
-                        .get(index)?
-                        .content
-                        .first_code()
-                        .map(Cow::Owned)
-                }),
+                .or_else(|| blocks.get(index)?.content.first_code().map(Cow::Owned)),
         };
         if let Some(value) = value {
             terminal.copy(&value)?;
@@ -1957,6 +2196,7 @@ impl App {
         .min(rows);
         page.height = f32::from(rows - chrome_rows);
         let activity = if self.connected
+            && self.history.window.is_none()
             && self.busy()
             && !matches!(
                 self.turn,
@@ -1976,8 +2216,14 @@ impl App {
         if std::mem::take(&mut self.reset_images) {
             self.images.reset(&mut pending);
         }
+        let paged_search = self.history.paged(&self.transcript);
         let mut changes: Vec<_> = self.transcript.changes().collect();
-        let blocks = self.transcript.blocks();
+        let blocks = if let Some(window) = &mut self.history.window {
+            changes = window.changes().collect();
+            window.blocks()
+        } else {
+            self.transcript.blocks()
+        };
         let geometry = Geometry {
             width: page.width,
             cell: page.cell,
@@ -1985,7 +2231,7 @@ impl App {
         let found = self.search.as_mut().and_then(|search| {
             changes.sort_unstable();
             changes.dedup();
-            search.update(geometry, blocks, &changes)
+            search.update(geometry, blocks, &changes, paged_search)
         });
         self.viewport.set_search(found, blocks);
         let visible = self.viewport.measure(
@@ -2005,7 +2251,7 @@ impl App {
             &self.viewport,
             visible,
             Controls::Interactive(self.selected),
-            self.caps.commands,
+            self.caps.commands.saturating_mul(self.caps.elements - 1),
             |path| {
                 let id = self.images.id(path, &prefix)?;
                 if drawn.len() >= self.caps.images.min(VIEW_LIMIT) && !drawn.contains(&id) {
@@ -2052,15 +2298,20 @@ impl App {
 
         self.images.prune();
 
+        if let Some((query, direction)) = self.search.as_mut().and_then(Search::take_seek) {
+            self.history
+                .search(&self.transcript, query, direction, geometry);
+        }
+
         let chrome = self.chrome_commands(page, rows, editor_height, &editor, caret);
         let mut packet = Packet::default();
         self.sheet.update(
             &mut packet,
-            &format!("{prefix}sheet"),
+            &prefix,
             [f32::from(cols), page.height],
-            0,
             painted.commands,
             self.caps,
+            reanchor,
         );
         self.chrome.update(
             &mut packet,
@@ -2073,7 +2324,6 @@ impl App {
         if reanchor {
             // A height change can pull scrollback into the live screen. VGE
             // resolves a viewport origin to an absolute line when it is set.
-            packet.anchor_to_viewport(&format!("{prefix}sheet"));
             packet.anchor_to_viewport(&format!("{prefix}chrome"));
         }
         if self.connected {
@@ -2101,8 +2351,18 @@ impl App {
                     if let Some(source) = &task.source {
                         lines.extend(layout::hard_wrap(source, page.width));
                     }
-                    if let Some(error) = &task.detail {
-                        lines.extend(layout::hard_wrap(error, page.width));
+                    if let Some(detail) = task
+                        .outcome
+                        .as_ref()
+                        .and_then(|outcome| outcome.detail.as_deref())
+                        .or(task.detail.as_deref())
+                    {
+                        lines.extend(layout::hard_wrap(detail, page.width));
+                    }
+                    if task.status == paper_core::monitor::MonitorStatus::Running
+                        && task.outcome.is_some()
+                    {
+                        lines.push("Watcher still running".into());
                     }
                 }
                 if detail.lines.is_empty() {
@@ -2204,7 +2464,7 @@ impl App {
             );
         }
         if let Some(reader) = &mut self.reader {
-            if reader.refresh(&self.transcript) {
+            if reader.refresh(self.history.displaying(&self.transcript)) {
                 return reader.draw(page, rows, self.theme, self.caps.commands);
             }
             self.reader = None;
@@ -2260,7 +2520,7 @@ impl App {
             return draws;
         }
         if let Some(search) = &self.search {
-            return paint_search(page, rows, self.theme, search);
+            return paint_search(page, rows, self.theme, search, self.history.loading());
         }
         if let Some((models, index)) = &self.models {
             let title = format!(
@@ -2490,7 +2750,13 @@ impl App {
                 _ => "Ready",
             }
         };
-        let details = self.notice.as_ref().or(self.composer.completion.as_ref());
+        let details = if self.history.loading() {
+            Some("Loading session history…")
+        } else {
+            self.notice
+                .as_deref()
+                .or(self.composer.completion.as_deref())
+        };
         let separator = if status.is_empty() { "" } else { " · " };
         let status = if self.interrupt.is_some() {
             format!("{status}{separator}Press Ctrl+C again to exit")
@@ -2582,9 +2848,17 @@ fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'static str>> {
-    let (command, tail) = draft.split_once(' ').unwrap_or((draft, ""));
+    let (command, tail) = draft.split_once(char::is_whitespace).unwrap_or((draft, ""));
     let tail = tail.trim();
     Some(match command {
+        "/memory" if tail.is_empty() => Ok(("project.memory.list", json!({}))),
+        "/memory" => Err("Use /memory to list this project's notes."),
+        "/remember" if !tail.is_empty() => Ok(("project.memory.save", json!({"text":tail}))),
+        "/remember" => Err("Use /remember TEXT to save an explicit project decision."),
+        "/forget" => match tail.parse::<i64>() {
+            Ok(id) if id > 0 => Ok(("project.memory.delete", json!({"id":id}))),
+            _ => Err("Use /forget ID to remove a project note. Use /memory to find its ID."),
+        },
         "/skills" if tail.is_empty() => Ok(("skill.list", json!({}))),
         "/skill" if tail.is_empty() => Err("Use /skill NAME or /skills to list available skills."),
         "/auth" => match tail.split_once(' ').unwrap_or((tail, "")) {
@@ -2664,15 +2938,18 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
             ("cancel", id) if !id.is_empty() => {
                 Ok(("shell.monitor", json!({"action":"cancel","id":id.trim()})))
             }
-            (kind @ ("start" | "ws"), rest) => rest
+            (kind @ ("start" | "watch" | "ws"), rest) => rest
                 .split_once('|')
                 .map(|(name, source)| {
                     let mut args = json!({"action":"start","name":name.trim()});
-                    args[if kind == "start" { "command" } else { "url" }] = json!(source.trim());
+                    args[if kind == "ws" { "url" } else { "command" }] = json!(source.trim());
+                    if kind == "watch" {
+                        args["completion"] = json!("signal");
+                    }
                     ("shell.monitor", args)
                 })
-                .ok_or("Use /monitor start NAME | command or /monitor ws NAME | URL"),
-            _ => Err("Use /monitor list, /monitor start, /monitor ws or /monitor cancel ID"),
+                .ok_or("Use /monitor start NAME | command, /monitor watch NAME | command or /monitor ws NAME | URL"),
+            _ => Err("Use /monitor list, /monitor start, /monitor watch, /monitor ws or /monitor cancel ID"),
         },
         _ => return None,
     })
@@ -2699,10 +2976,14 @@ fn paint_panel(page: Page, rows: u16, theme: Theme) -> Vec<Draw> {
     ]
 }
 
-fn paint_search(page: Page, rows: u16, theme: Theme, search: &Search) -> Vec<Draw> {
+fn paint_search(page: Page, rows: u16, theme: Theme, search: &Search, loading: bool) -> Vec<Draw> {
     let mut draws = paint_panel(page, rows, theme);
     if rows >= 2 {
-        let status = format!("{} · ↑/↓ Previous/Next · Esc Close", search.status());
+        let status = if loading {
+            "Searching session history… · Esc Close".into()
+        } else {
+            format!("{} · ↑/↓ Previous/Next · Esc Close", search.status())
+        };
         draws.push(paint::text(
             [page.x, page.height + 0.12],
             layout::elide(&status, page.width),

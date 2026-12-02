@@ -50,6 +50,7 @@ pub struct Opened {
     pub transcript: Transcript,
     pub preferences: HashMap<String, bool>,
     pub cursor_token: Option<SessionId>,
+    pub history_windows: bool,
     pub tasks: Vec<paper_core::monitor::Monitor>,
 }
 
@@ -205,11 +206,15 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
                 transcript,
                 preferences: HashMap::new(),
                 cursor_token: None,
+                history_windows: false,
                 tasks: Vec::new(),
             },
         ));
     }
-    let baseline = client.baseline(&id, 0, None, None).await?;
+    let tail = client
+        .history_windows
+        .then_some(paper_core::rpc::HISTORY_WINDOW);
+    let baseline = client.baseline(&id, 0, tail, None).await?;
     let transcript = project(&mut client, &baseline).await?;
     client.ready(&baseline).await?;
     Ok((
@@ -218,13 +223,14 @@ async fn attach(mut client: Client, id: SessionId) -> Result<(Client, Opened)> {
             transcript,
             preferences: baseline.preferences,
             cursor_token: Some(baseline.cursor_token),
+            history_windows: baseline.history_windows,
             tasks: baseline.tasks,
         },
     ))
 }
 
 async fn project(client: &mut Client, baseline: &Baseline) -> Result<Transcript> {
-    let mut transcript = Transcript::new(baseline.session_id.clone());
+    let mut transcript = Transcript::starting_at(baseline.session_id.clone(), baseline.after);
     while transcript.sequence < baseline.watermark {
         for record in client.page(baseline, transcript.sequence).await? {
             transcript.apply(&record)?;
@@ -232,7 +238,41 @@ async fn project(client: &mut Client, baseline: &Baseline) -> Result<Transcript>
     }
     transcript.status = baseline.status;
     transcript.active = baseline.active_turn_id.clone();
+    if let Some(meta) = &baseline.metadata {
+        transcript.metadata(meta);
+    }
+    if baseline.history_windows {
+        transcript.question.clone_from(&baseline.question);
+    }
     Ok(transcript)
+}
+
+pub async fn history(
+    session: SessionId,
+    token: SessionId,
+    after: u64,
+    through: u64,
+) -> Result<(Transcript, HashMap<String, bool>)> {
+    timeout(Duration::from_secs(8), async {
+        let mut client = handshake().await?;
+        let mut transcript = Transcript::starting_at(session.clone(), after);
+        let mut preferences = HashMap::new();
+        while transcript.sequence < through {
+            let page = client
+                .history_page(&session, &token, transcript.sequence, through)
+                .await?;
+            for record in page.events {
+                transcript.apply(&record)?;
+            }
+            for (first, source, path) in page.images {
+                transcript.image_artifact(first, &source, &path);
+            }
+            preferences.extend(page.preferences);
+        }
+        Ok((transcript, preferences))
+    })
+    .await
+    .context("Timed out reading session history")?
 }
 
 async fn list_agents(session: &SessionId, name: &str) -> Result<Value> {
@@ -435,8 +475,11 @@ async fn reconnect(
     loop {
         let connected = timeout(Duration::from_secs(2), async {
             let mut client = Client::handshake().await?;
+            let tail = client
+                .history_windows
+                .then_some(paper_core::rpc::HISTORY_WINDOW);
             let baseline = client
-                .baseline(session, *sequence, None, cursor_token.as_ref())
+                .baseline(session, *sequence, tail, cursor_token.as_ref())
                 .await?;
             Ok::<_, anyhow::Error>((client, baseline))
         })

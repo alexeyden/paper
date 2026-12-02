@@ -130,13 +130,17 @@ impl Pty {
     }
 
     pub async fn probe(&mut self, keyed_reply: &[u8]) {
+        self.probe_with_command_limit(keyed_reply, 4096).await;
+    }
+
+    pub async fn probe_with_command_limit(&mut self, keyed_reply: &[u8], commands: u32) {
         self.until("VGE probe", |pty| pty.screen.probes == 1).await;
         let mut body = Vec::new();
         for field in [0_u16, 9, 20] {
             body.extend(field.to_le_bytes());
         }
         body.extend(1.0_f32.to_le_bytes());
-        for field in [4096_u32, 4096, 65536, 1024 * 1024, 3] {
+        for field in [4096_u32, commands, 65536, 1024 * 1024, 3] {
             body.extend(field.to_le_bytes());
         }
         body.extend([3, 16]);
@@ -336,12 +340,24 @@ impl Screen {
                     .is_none());
             }
             4 => {
-                assert_eq!(body.u8(), 1, "delete only Paper's prefix");
-                let prefix = body.string();
-                assert!(prefix.starts_with("paper."));
-                assert!(self.prefix.as_ref().is_none_or(|owned| owned == &prefix));
-                self.prefix = Some(prefix.clone());
-                self.elements.retain(|id, _| !id.starts_with(&prefix));
+                let selector = body.u8();
+                let name = body.string();
+                assert!(name.starts_with("paper."));
+                match selector {
+                    0 => {
+                        assert!(self
+                            .prefix
+                            .as_ref()
+                            .is_some_and(|prefix| name.starts_with(prefix)));
+                        assert!(self.elements.remove(&name).is_some());
+                    }
+                    1 => {
+                        assert!(self.prefix.as_ref().is_none_or(|owned| owned == &name));
+                        self.prefix = Some(name.clone());
+                        self.elements.retain(|id, _| !id.starts_with(&name));
+                    }
+                    _ => panic!("invalid delete selector {selector}"),
+                }
             }
             5 => {
                 let id = body.string();

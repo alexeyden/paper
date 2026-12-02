@@ -53,8 +53,10 @@ impl Tasks {
             Event::MonitorChanged(task) => {
                 if let Some(old) = self.items.iter_mut().find(|old| old.id == task.id) {
                     let progress = task.progress.or(old.progress);
+                    let outcome = task.outcome.clone().or_else(|| old.outcome.clone());
                     *old = task.clone();
                     old.progress = progress;
+                    old.outcome = outcome;
                 } else {
                     self.items.push(task.clone());
                 }
@@ -80,6 +82,11 @@ impl Tasks {
                 }
             }
             Event::MonitorTail { id, lines } => self.output(id, lines.clone()),
+            Event::MonitorFinished { id, outcome } => {
+                if let Some(task) = self.items.iter_mut().find(|task| task.id == *id) {
+                    task.outcome.get_or_insert_with(|| outcome.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -143,7 +150,7 @@ impl Tasks {
 }
 
 pub(crate) fn label(task: &Monitor) -> String {
-    match task.status {
+    match task.task_status() {
         MonitorStatus::Running => match task.progress {
             Some(p) => match p.percent() {
                 Some(percent) => format!("{percent}% · {} bytes", p.bytes),
@@ -154,6 +161,7 @@ pub(crate) fn label(task: &Monitor) -> String {
         MonitorStatus::Exited => "Completed".into(),
         MonitorStatus::Failed => task
             .exit_code
+            .filter(|_| task.completion != Some(paper_core::monitor::CompletionMode::Signal))
             .map_or_else(|| "Failed".into(), |code| format!("Failed · exit {code}")),
         MonitorStatus::Interrupted => "Interrupted".into(),
         MonitorStatus::Cancelled => "Cancelled".into(),

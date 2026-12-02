@@ -1,6 +1,7 @@
 mod client;
 mod commands;
 mod composer;
+mod history;
 mod images;
 mod input;
 mod interactive;

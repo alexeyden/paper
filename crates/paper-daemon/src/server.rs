@@ -232,6 +232,7 @@ impl Server {
                     context,
                     shell_path,
                     skill_paths: crate::workspace::SkillPaths::default(),
+                    project_memory_auto_save: true,
                     redactor: Arc::new(Redactor::new(secrets)),
                 },
                 config: Mutex::new(None),
@@ -253,6 +254,14 @@ impl Server {
         let state = Arc::get_mut(&mut self.state).expect("server has not started");
         state.settings.skill_paths = crate::workspace::SkillPaths::for_config(&path);
         state.config = Mutex::new(Some(path));
+        self
+    }
+
+    pub fn with_project_memory_auto_save(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .project_memory_auto_save = enabled;
         self
     }
 
@@ -658,7 +667,7 @@ impl Connection {
                 }
                 self.handshake = Handshake::AwaitingInitialized;
                 return Ok(
-                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1]}),
+                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true}),
                 );
             }
             "initialized" if self.handshake == Handshake::AwaitingInitialized && !has_id => {
@@ -1086,12 +1095,64 @@ impl Connection {
                 self.wake.notify_one();
                 Ok(json!({"ready": true}))
             }
+            "session.history" => {
+                let History {
+                    session_id,
+                    after,
+                    through,
+                    cursor_token,
+                } = params(request.params)?;
+                if through <= after || through - after > rpc::HISTORY_WINDOW {
+                    return Err(RpcError::new(-32602, "Invalid history window"));
+                }
+                forward(&state.session(&session_id)?, |reply| Command::History {
+                    after,
+                    through,
+                    token: cursor_token,
+                    reply,
+                })
+                .await
+            }
             "session.detach" => {
                 let Lookup { session_id } = params(request.params)?;
                 if let Some(attachment) = self.attached.remove(&session_id.0) {
                     let _ = attachment.sender.send(Command::Detach(self.id)).await;
                 }
                 Ok(json!({"detached": true}))
+            }
+            "project.memory.list" | "project.memory.save" | "project.memory.delete" => {
+                let ProjectMemoryArgs {
+                    session_id,
+                    text,
+                    id,
+                } = params(request.params)?;
+                let meta = state.resolve(&session_id.0)?;
+                let method = request.method;
+                let state = Arc::clone(state);
+                tokio::task::spawn_blocking(move || {
+                    let repo = crate::workspace::repository(Path::new(&meta.cwd))
+                        .ok_or_else(|| RpcError::new(-32602, "Project memory requires a Git repository"))?;
+                    let catalog = state.catalog.lock().expect("catalog");
+                    match method.as_str() {
+                        "project.memory.save" => {
+                            let id = crate::project_memory::save(
+                                &catalog, &state.settings.redactor, &repo, text.as_deref().unwrap_or_default(),
+                            )?;
+                            Ok(json!({"id":id}))
+                        }
+                        "project.memory.delete" => {
+                            let id = id.filter(|id| *id > 0).ok_or_else(|| RpcError::new(-32602, "Expected a positive note ID"))?;
+                            let deleted = catalog.forget_project_memory(&repo, id).map_err(storage_error)?;
+                            Ok(json!({"deleted":deleted}))
+                        }
+                        _ => {
+                            let entries = catalog.project_memory(&repo).map_err(storage_error)?;
+                            let mut value = json!({"notes":entries.into_iter().map(|(id,text)| json!({"id":id,"text":text})).collect::<Vec<_>>()});
+                            state.settings.redactor.value(&mut value);
+                            Ok(value)
+                        }
+                    }
+                }).await.map_err(storage_error)?
             }
             "agent.list" | "agent.send" | "agent.claim" | "agent.release" | "agent.spawn"
             | "agent.wait" | "schedule.list" | "schedule.create" | "schedule.delete"
@@ -1438,6 +1499,13 @@ struct Create {
 }
 
 #[derive(Deserialize)]
+struct ProjectMemoryArgs {
+    session_id: SessionId,
+    text: Option<String>,
+    id: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct Attach {
     session_id: SessionId,
     #[serde(default, rename = "lastEventId", alias = "last_event_id")]
@@ -1493,6 +1561,14 @@ struct Page {
     session_id: SessionId,
     generation: u64,
     after: u64,
+}
+
+#[derive(Deserialize)]
+struct History {
+    session_id: SessionId,
+    after: u64,
+    through: u64,
+    cursor_token: SessionId,
 }
 
 #[derive(Deserialize)]

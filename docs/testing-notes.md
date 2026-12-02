@@ -178,7 +178,7 @@ Remove the “You” label from user-sent messages and give those messages an ac
 
 **Feature request · Closed**
 
-Remove the generic “Working” text from the status line. Show the current activity at the active turn in the sheet, for example “Thinking…” or the name and argument preview of a running tool. Use the existing tool-call group described in #22 for tool activity, and clear the running indicator when the work finishes.
+Remove the generic “Working” text from the status line. Show the current activity at the active turn in the sheet, for example “Thinking…” or the name and argument preview of a running tool. Show active calls as described in #34 and clear the running indicator when the work finishes.
 
 ## 28. Choose a new or recent session on startup
 
@@ -200,19 +200,19 @@ PTY coverage exercises the chooser, shortcuts, and opener arguments with a web U
 
 ## 30. Page long sessions and bound memory use for image-heavy sheets
 
-**Feature request · Open**
+**Feature request · Closed**
 
-Open a long session at its latest entries and fetch older transcript pages on demand as the user scrolls. Keep a bounded window in memory, preserve the scroll position as pages load or are evicted, and reload earlier entries and their images when revisited. Today the client fetches history in pages but builds the entire transcript before displaying it. It already drops off-screen terminal images and prunes its local image cache.
+Paper opens a long session at its latest entries and loads adjacent history windows on demand as the user scrolls. Adjacent windows overlap to keep the visible block anchored, and off-screen terminal images are released. Search traverses history windows and images reload from session artifacts when revisited.
 
-Verify with a session containing many distinct large images. Resume it, scroll through several cache windows, and revisit the first page. Check that the images redisplay, the viewport stays anchored, and retained transcript and image memory stays bounded as more history is visited. Measure both the Paper client and the terminal host.
+Integration tests cover anchoring, live eviction, cross-window search, and reloading the earliest image. In a separate Veter/X11 run with 681 records and 40 distinct 960×570 images, the earliest image redisplayed on revisit. Paper RSS started at 17.6 MiB, peaked at 31.5 MiB, and ended at 19.1 MiB. Veter RSS started at 204.7 MiB and peaked at 209.4 MiB.
 
 ## 31. Remember project decisions across sessions in the same repository
 
-**Feature request · Open**
+**Feature request · Closed**
 
-Add optional repository-level memory so a fresh session can recall project decisions and preferences saved during earlier sessions. Scope each saved item to its repository, including when a session starts in a subdirectory.
+Paper lets the model save durable decisions for the current Git repository by default. Later sessions see a short index of the repository's notes and can read them on demand, including from subdirectories and linked worktrees. Use `/remember TEXT` to save a note manually, `/memory` to list notes, and `/forget ID` to remove one.
 
-To verify, save a project decision in one session, close it, and start a fresh session in the same repository. Ask about the decision without restating it. Repeat in an unrelated repository and check that its session receives only its own project memory.
+The integration test saves notes through both the sheet and the model, restarts the daemon, and checks that fresh sessions can read their own notes on demand. It also checks that a second repository cannot read or remove the first repository's notes.
 
 ## 32. Keep generated images in the session state directory
 
@@ -238,6 +238,14 @@ Each running call has its own expanded row with its tool name and argument previ
 
 The terminal test covers two running calls, a completed call beside a running shell command, and the final group after the shell command fails.
 
+## 35. Lower transcript blocks disappear when scrolling up
+
+**Bug · Closed**
+
+Dense transcript frames could fill one VGE element's command limit before reaching the bottom of the sheet. Paper now splits those frames across clipped elements in paint order, keeping available transcript content visible down to the prompt.
+
+The terminal test negotiates a low command limit, scrolls up in small increments, and checks that even partially visible lower rows still draw. It also checks that resizing releases unused elements.
+
 ## 36. Report background process progress through vstatus
 
 **Feature request · Closed**
@@ -253,3 +261,13 @@ The integration test drives two concurrent transfer fixtures and checks distinct
 Use `/tasks` to see running and recent background tasks in the current session. Each task uses its monitor ID and appears when it starts. Select a task and press Enter to inspect its command, recent output, progress, and outcome.
 
 The task list and vstatus use the same progress and final state. The integration test also checks that a build with no progress reports appears immediately and that its inspector shows recent output after the transcript capture limit is reached.
+
+## 38. Notify the owning session when a monitored task finishes
+
+**Bug · Closed**
+
+Paper queues one completion or failure notice for the owning session when a monitored task ends. An idle session can report the outcome immediately. A busy session handles the notice when it is ready. Routine progress updates the task display without starting a turn.
+
+Long-lived watchers in signal mode report the watched task's outcome with `PAPER_COMPLETE`. The watcher can keep running after the task finishes, and its later exit does not generate another notice.
+
+The integration test covers success and failure without another user prompt, repeated watcher signals, watcher exit, and restart without duplicate notices.

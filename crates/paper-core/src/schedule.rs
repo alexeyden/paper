@@ -58,6 +58,10 @@ pub enum InputSource {
         origin: SessionId,
         intended_at: DateTime<Utc>,
     },
+    Monitor {
+        id: crate::ids::MonitorId,
+        intended_at: DateTime<Utc>,
+    },
 }
 
 impl InputSource {
@@ -74,7 +78,7 @@ impl InputSource {
     pub fn goal_id(&self) -> Option<&GoalId> {
         match self {
             Self::Schedule { goal_id, .. } | Self::Message { goal_id, .. } => goal_id.as_ref(),
-            Self::Session { .. } => None,
+            Self::Session { .. } | Self::Monitor { .. } => None,
         }
     }
 }

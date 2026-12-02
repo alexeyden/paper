@@ -1,5 +1,6 @@
 mod auth;
 mod history;
+mod project_memory;
 mod redact;
 mod session;
 mod storage;

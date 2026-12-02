@@ -238,6 +238,11 @@ pub enum Event {
         id: crate::ids::MonitorId,
         lines: Vec<crate::monitor::MonitorLine>,
     },
+    #[serde(rename = "monitor.finished")]
+    MonitorFinished {
+        id: crate::ids::MonitorId,
+        outcome: crate::monitor::Completion,
+    },
     #[serde(rename = "monitor.output")]
     MonitorOutput {
         id: crate::ids::MonitorId,

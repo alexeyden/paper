@@ -35,14 +35,17 @@ enum Passage {
     Reasoning,
 }
 
+#[derive(Clone)]
 struct ToolLocation {
     block: usize,
     call: usize,
 }
 
+#[derive(Clone)]
 pub struct Transcript {
     pub session: SessionId,
     pub sequence: u64,
+    pub before: u64,
     pub cwd: String,
     pub model: String,
     pub route: paper_core::route::Route,
@@ -72,6 +75,7 @@ impl Transcript {
         Self {
             session,
             sequence: 0,
+            before: 0,
             cwd: String::new(),
             model: String::new(),
             route: Default::default(),
@@ -114,6 +118,86 @@ impl Transcript {
 
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    pub fn starting_at(session: SessionId, after: u64) -> Self {
+        let mut transcript = Self::new(session);
+        transcript.sequence = after;
+        transcript.before = after;
+        transcript
+    }
+
+    pub fn metadata(&mut self, meta: &paper_core::session::SessionMeta) {
+        self.cwd.clone_from(&meta.cwd);
+        self.model.clone_from(&meta.model);
+        self.route.clone_from(&meta.route);
+        self.archived = meta.archived;
+    }
+
+    pub fn trim_before(&mut self, after: u64) {
+        let first = self
+            .blocks
+            .partition_point(|block| block.id.sequence <= after);
+        // Keep the text currently streaming, even when it began before the new window.
+        let first = self
+            .passage
+            .as_ref()
+            .map_or(first, |(_, _, i)| (*i).min(first));
+        let first = first.min(self.blocks.len().saturating_sub(1));
+        self.before = self
+            .blocks
+            .get(first)
+            .map_or(after, |block| {
+                after.min(block.id.sequence.saturating_sub(1))
+            })
+            .max(self.before);
+        if first == 0 {
+            return;
+        }
+        self.blocks.drain(..first);
+        let shift = |index: &mut usize| {
+            if let Some(new) = index.checked_sub(first) {
+                *index = new;
+                true
+            } else {
+                false
+            }
+        };
+        for index in [
+            &mut self.question_block,
+            &mut self.todo_block,
+            &mut self.goal_block,
+        ] {
+            *index = index.and_then(|index| index.checked_sub(first));
+        }
+        self.monitors.retain(|_, index| shift(index));
+        self.schedules.retain(|_, index| shift(index));
+        self.tools.retain(|_, tool| shift(&mut tool.block));
+        if self
+            .tool_group
+            .as_mut()
+            .is_some_and(|(_, index)| !shift(index))
+        {
+            self.tool_group = None;
+        }
+        if self
+            .passage
+            .as_mut()
+            .is_some_and(|(_, _, index)| !shift(index))
+        {
+            self.passage = None;
+        }
+        self.peer_blocks = std::mem::take(&mut self.peer_blocks)
+            .into_iter()
+            .filter_map(|(index, peer)| index.checked_sub(first).map(|new| (new, peer)))
+            .collect();
+        self.received = self
+            .peer_blocks
+            .values()
+            .map(|(_, id)| id.clone())
+            .collect();
+        self.prompts.retain(|id| self.active.as_ref() == Some(id));
+        self.changed = (0..self.blocks.len()).collect();
     }
 
     pub fn live_activity(&self) -> Option<&'static str> {
@@ -245,6 +329,10 @@ impl Transcript {
                             source: paper_core::schedule::InputSource::Session { origin, .. },
                             ..
                         } => Some(format!("Session {}", origin.0)),
+                        Event::InputAccepted {
+                            source: paper_core::schedule::InputSource::Monitor { id, .. },
+                            ..
+                        } => Some(format!("Background task · {}", id.0)),
                         _ => None,
                     };
                     self.push(match label {
@@ -375,7 +463,9 @@ impl Transcript {
                     self.monitors.insert(monitor.id.clone(), index);
                 }
             }
-            Event::MonitorProgress { .. } | Event::MonitorTail { .. } => {}
+            Event::MonitorProgress { .. }
+            | Event::MonitorTail { .. }
+            | Event::MonitorFinished { .. } => {}
             Event::MonitorOutput { id, lines } => {
                 if let Some(&index) = self.monitors.get(id) {
                     if let Content::Disclosure { text, .. } = &mut self.blocks[index].content {
@@ -444,25 +534,7 @@ impl Transcript {
                 first_text_seq,
                 source,
                 path,
-            } => {
-                if *turn == self.active && paper_core::artifact::relative_path(path).is_some() {
-                    let destination = format!("{}{path}", paper_core::artifact::URL_PREFIX);
-                    let start = self
-                        .blocks
-                        .partition_point(|block| block.id.sequence < *first_text_seq);
-                    for index in start..self.blocks.len() {
-                        let Content::Markdown(text) = &self.blocks[index].content else {
-                            continue;
-                        };
-                        if text.contains("![") {
-                            self.blocks[index]
-                                .image_artifacts
-                                .push((source.clone(), destination.clone()));
-                            self.touch(index);
-                        }
-                    }
-                }
-            }
+            } => self.image_artifact(*first_text_seq, source, path),
             Event::ReasoningDelta { text } => self.delta(turn, Passage::Reasoning, text),
             Event::ToolStarted {
                 call_id,
@@ -615,6 +687,27 @@ impl Transcript {
                 *label = Some(title.into());
             }
             self.touch(index);
+        }
+    }
+
+    pub fn image_artifact(&mut self, first_text_seq: u64, source: &str, path: &str) {
+        if paper_core::artifact::relative_path(path).is_none() {
+            return;
+        }
+        let destination = format!("{}{path}", paper_core::artifact::URL_PREFIX);
+        let start = self
+            .blocks
+            .partition_point(|block| block.id.sequence < first_text_seq);
+        for index in start..self.blocks.len() {
+            let Content::Markdown(text) = &self.blocks[index].content else {
+                continue;
+            };
+            if text.contains("![") {
+                self.blocks[index]
+                    .image_artifacts
+                    .push((source.to_owned(), destination.clone()));
+                self.touch(index);
+            }
         }
     }
 

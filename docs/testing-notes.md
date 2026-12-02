@@ -214,6 +214,14 @@ Add optional repository-level memory so a fresh session can recall project decis
 
 To verify, save a project decision in one session, close it, and start a fresh session in the same repository. Ask about the decision without restating it. Repeat in an unrelated repository and check that its session receives only its own project memory.
 
+## 32. Keep generated images in the session state directory
+
+**Feature request · Closed**
+
+A resumed session lost all 15 image previews because the transcript referenced files under `/tmp/plate-investigate/` that had disappeared. Paper now saves local images referenced in assistant Markdown under `${XDG_STATE_HOME:-$HOME/.local/state}/paper/sessions/<id>/artifacts/` and records a session-relative reference alongside the original Markdown.
+
+The integration test displays an image from a temporary directory, removes the original, restarts the daemon, and reopens the session and a fork. Both redisplay the image after scrolling away and back.
+
 ## 33. Delete a session from the resume screen
 
 **Feature request · Closed**

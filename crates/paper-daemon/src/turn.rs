@@ -32,6 +32,7 @@ pub(crate) struct Worker {
     pub goal: Option<GoalId>,
     pub resume_pending: std::sync::atomic::AtomicBool,
     pub cwd: PathBuf,
+    pub session_dir: PathBuf,
     pub model: String,
     pub selection: paper_core::route::Selection,
     pub price: Option<paper_core::config::ModelPrice>,
@@ -356,6 +357,26 @@ impl Worker {
             .await?;
             self.flush(&mut text, false).await?;
             self.flush(&mut reasoning, true).await?;
+            if let Some(first_text_seq) = text.first_sequence.filter(|_| text.safe.contains("![")) {
+                let markdown = std::mem::take(&mut text.safe);
+                let cwd = self.cwd.clone();
+                let session_dir = self.session_dir.clone();
+                let (markdown, artifacts) = tokio::task::spawn_blocking(move || {
+                    let artifacts = crate::artifacts::capture(&markdown, &cwd, &session_dir);
+                    (markdown, artifacts)
+                })
+                .await
+                .map_err(|_| End::Storage)?;
+                text.safe = markdown;
+                for (source, path) in artifacts {
+                    self.store(Event::ImageArtifact {
+                        first_text_seq,
+                        source,
+                        path,
+                    })
+                    .await?;
+                }
+            }
             let stop = finish?;
             self.check_cancel()?;
             if let Some(state) = &mut replay {
@@ -718,19 +739,21 @@ impl Worker {
         target.pending.push_str(&delta);
         let safe = self.redactor.stream(&mut target.pending, false);
         target.safe.push_str(&safe);
-        self.emit(safe, reasoning).await
+        let sequence = self.emit(safe, reasoning).await?;
+        target.first_sequence = target.first_sequence.or(sequence);
+        Ok(())
     }
 
     async fn flush(&self, target: &mut TranscriptText, reasoning: bool) -> Result<(), End> {
         let safe = self.redactor.stream(&mut target.pending, true);
         target.safe.push_str(&safe);
-        self.emit(safe, reasoning).await
+        let sequence = self.emit(safe, reasoning).await?;
+        target.first_sequence = target.first_sequence.or(sequence);
+        Ok(())
     }
 
-    async fn emit(&self, text: String, reasoning: bool) -> Result<(), End> {
-        if text.is_empty() {
-            return Ok(());
-        }
+    async fn emit(&self, text: String, reasoning: bool) -> Result<Option<u64>, End> {
+        let mut first = None;
         let mut rest = text.as_str();
         while !rest.is_empty() {
             let mut boundary = rest.len().min(64 * 1024);
@@ -743,10 +766,11 @@ impl Worker {
             } else {
                 Event::TextDelta { text: chunk.into() }
             };
-            self.store(event).await?;
+            let seq = self.store(event).await?;
+            first = first.or(Some(seq));
             rest = tail;
         }
-        Ok(())
+        Ok(first)
     }
 
     async fn stream(
@@ -1051,6 +1075,7 @@ fn request_bytes(request: &CompletionRequest) -> usize {
 
 #[derive(Default)]
 struct TranscriptText {
+    first_sequence: Option<u64>,
     received: usize,
     safe: String,
     pending: String,

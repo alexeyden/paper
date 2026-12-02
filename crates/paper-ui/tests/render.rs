@@ -17,6 +17,7 @@ fn block(sequence: u64, content: Content) -> Block {
         },
         revision: sequence,
         content,
+        image_artifacts: Vec::new(),
     }
 }
 

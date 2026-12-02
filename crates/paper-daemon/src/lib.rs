@@ -7,6 +7,7 @@ mod turn;
 
 pub mod server;
 
+mod artifacts;
 mod monitor;
 mod peer;
 mod schedule;

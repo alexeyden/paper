@@ -183,5 +183,6 @@ pub struct Block {
     pub id: BlockId,
     pub revision: u64,
     pub content: Content,
+    pub image_artifacts: Vec<(String, String)>,
 }
 use std::borrow::Cow;

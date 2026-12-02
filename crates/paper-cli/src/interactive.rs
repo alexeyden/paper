@@ -64,7 +64,8 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
         _ = quit.recv() => return Ok(131),
     };
     terminal.enter()?;
-    let config = UiConfig::load(&Paths::resolve()?.config)?;
+    let paths = Paths::resolve()?;
+    let config = UiConfig::load(&paths.config)?;
     let mut startup = Startup {
         selection,
         created: None,
@@ -280,7 +281,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 app.dirty = true;
             }
             _ = deadline(frame_due) => {
-                app.frame(&mut terminal, dimensions, reanchor)?;
+                app.frame(&mut terminal, dimensions, reanchor, &paths.state)?;
                 reanchor = false;
                 app.dirty = false;
                 frame_due = None;
@@ -380,6 +381,7 @@ impl Reader {
             },
             revision: 0,
             content: Content::Markdown(markdown.into()),
+            image_artifacts: Vec::new(),
         }];
         let mut viewport = Viewport::default();
         viewport.scroll_to(0.0, &blocks);
@@ -420,6 +422,7 @@ impl Reader {
                     sequence: index as u64 + 1,
                 },
                 revision,
+                image_artifacts: Vec::new(),
                 content: Content::Plain {
                     label: Some(call.heading(index)),
                     text: call.details(),
@@ -1894,6 +1897,7 @@ impl App {
         terminal: &mut Terminal,
         [cols, rows]: [u16; 2],
         reanchor: bool,
+        state: &Path,
     ) -> Result<()> {
         self.sync_answer();
         let mut page = if self.narrow {
@@ -1978,6 +1982,11 @@ impl App {
         self.targets = painted.targets;
         self.scrollbar_left = painted.scrollbar_left;
         let mut seen = HashSet::new();
+        let session_id = Path::new(&self.transcript.session.0);
+        let session_dir = session_id
+            .file_name()
+            .filter(|name| *name == session_id.as_os_str())
+            .map(|name| state.join("sessions").join(name));
         let mut candidates = 0;
         let limit = self.caps.images.min(VIEW_LIMIT);
         for path in painted.images {
@@ -1985,9 +1994,12 @@ impl App {
                 break;
             }
             if seen.insert(path.clone())
-                && self
-                    .images
-                    .request(&path, Path::new(&self.transcript.cwd), self.caps)
+                && self.images.request(
+                    &path,
+                    Path::new(&self.transcript.cwd),
+                    session_dir.as_deref(),
+                    self.caps,
+                )
             {
                 candidates += 1;
             }

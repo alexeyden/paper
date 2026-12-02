@@ -268,11 +268,38 @@ impl JournalReader {
         through: u64,
     ) -> io::Result<Journal> {
         let mut fork = Journal::create(staging_root, id.clone())?;
+        let mut copied_artifacts = false;
         while fork.seq < through {
             for mut record in self.page(fork.seq, through, LEGACY_RECORD_BYTES)? {
+                if let Event::ImageArtifact { path, .. } = &record.event {
+                    if let Some(path) = paper_core::artifact::relative_path(path) {
+                        let source = self.path.parent().expect("journal directory").join(path);
+                        let destination = fork.directory().join(path);
+                        if !copied_artifacts {
+                            DirBuilder::new()
+                                .mode(0o700)
+                                .recursive(true)
+                                .create(fork.directory().join("artifacts"))?;
+                            copied_artifacts = true;
+                        }
+                        match std::fs::hard_link(source, destination) {
+                            Ok(()) => {}
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                                ) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
                 record.session_id = id.clone();
                 fork.write_record_with_limit(&record, LEGACY_RECORD_BYTES)?;
             }
+        }
+        if copied_artifacts {
+            File::open(fork.directory().join("artifacts"))?.sync_all()?;
+            File::open(fork.directory())?.sync_all()?;
         }
         fork.sync()?;
         Ok(fork)

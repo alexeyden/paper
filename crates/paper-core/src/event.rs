@@ -257,6 +257,12 @@ pub enum Event {
     TurnStarted {},
     #[serde(rename = "text.delta")]
     TextDelta { text: String },
+    #[serde(rename = "image.artifact")]
+    ImageArtifact {
+        first_text_seq: u64,
+        source: String,
+        path: String,
+    },
     #[serde(rename = "reasoning.delta")]
     ReasoningDelta { text: String },
     #[serde(rename = "tool.started")]

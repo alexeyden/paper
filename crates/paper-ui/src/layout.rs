@@ -109,6 +109,7 @@ impl Layout {
             geometry,
             theme,
             image,
+            image_artifacts: &block.image_artifacts,
             mode,
             laid: Layout {
                 height: 0.0,
@@ -229,6 +230,7 @@ struct Builder<'a, F> {
     geometry: Geometry,
     theme: Theme,
     image: &'a F,
+    image_artifacts: &'a [(String, String)],
     mode: Mode,
     laid: Layout,
 }
@@ -652,6 +654,13 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     self.inline_text(&text, &runs, x, scale, limit);
                     text.clear();
                     runs.clear();
+                    let alt = if alt.is_empty() { path.clone() } else { alt };
+                    let path = self
+                        .image_artifacts
+                        .iter()
+                        .find(|(source, _)| source == &path)
+                        .map(|(_, destination)| destination.clone())
+                        .unwrap_or(path);
                     let size = (self.image)(&path);
                     self.laid.image_sizes.push((path.clone(), size));
                     let (w, h) = if let Some([pixel_w, pixel_h]) = size {
@@ -662,7 +671,6 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     } else {
                         (width, 1.0)
                     };
-                    let alt = if alt.is_empty() { path.clone() } else { alt };
                     let shown = elide(&alt, limit);
                     if let Some(search) = &mut self.laid.search {
                         search.separate('\n');

@@ -902,6 +902,135 @@ async fn interactive_probe_timeout_and_signal_restore_terminal() {
 }
 
 #[tokio::test]
+async fn interactive_image_artifacts_survive_restart_and_redisplay_after_scrolling() {
+    let cli = cli_binary();
+    let env = Env::new();
+    let temporary = env._root.path().join("temporary");
+    fs::create_dir(&temporary).unwrap();
+    let source = temporary.join("generated image.png");
+    let png = include_bytes!("../fixtures/tiny.png");
+    fs::write(&source, png).unwrap();
+    let markdown = format!(
+        "![Durable preview](<{}>)\n\n{}\n\nEnd of image history",
+        source.display(),
+        "Unrelated transcript line.\n\n".repeat(45)
+    );
+    let (url, fixture) = mock(vec![Response::Stream(
+        choice(json!({"content":markdown}), None) + &done("stop"),
+    )])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let result = output(
+        env.command(cli)
+            .args(["--name", "generated", "-p", "Show the generated image"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert!(result.status.success(), "{result:?}");
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let session = rpc
+        .call("session.resolve", json!({"session_id":"generated"}))
+        .await["result"]["id"]
+        .clone();
+    let journal = super::m3::journal_path(&env, &session);
+    let records: Vec<Record> = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let artifact = records
+        .iter()
+        .find_map(|record| match &record.event {
+            Event::ImageArtifact {
+                path,
+                source: original,
+                ..
+            } if original == source.to_str().unwrap() => {
+                Some(paper_core::artifact::relative_path(path).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read(journal.parent().unwrap().join(artifact)).unwrap(),
+        png
+    );
+
+    let fork = rpc
+        .call(
+            "session.fork",
+            json!({"source_id":session,"through_seq":records.last().unwrap().seq}),
+        )
+        .await;
+    let fork_id = fork["result"]["session_id"].as_str().unwrap();
+    assert_eq!(
+        fs::read(
+            env.paper_state()
+                .join("sessions")
+                .join(fork_id)
+                .join(artifact)
+        )
+        .unwrap(),
+        png
+    );
+
+    let open = |id: &str| {
+        let mut command = env.command(cli);
+        command.args(["attach", id]);
+        pty::Pty::spawn(command, 100, 24)
+    };
+    let has_image = |pty: &pty::Pty| {
+        pty.screen.element("sheet").is_some_and(|sheet| {
+            sheet
+                .commands
+                .iter()
+                .any(|draw| matches!(draw, pty::Draw::Image { .. }))
+        })
+    };
+    let mut first = open("generated");
+    first.probe(b"").await;
+    first
+        .until("initial end of image history", |pty| {
+            pty.screen.text("sheet", "End of image history")
+        })
+        .await;
+    first.send(b"\t\x1b[H").await;
+    first.until("image preview before restart", has_image).await;
+    first.send(b"\x03\x03").await;
+    verify_pty_exit(first).await;
+    stop(daemon).await;
+    fs::remove_file(&source).unwrap();
+
+    let daemon = env.daemon(&url).await;
+    for id in ["generated", fork_id] {
+        let mut terminal = open(id);
+        terminal.probe(b"").await;
+        terminal
+            .until("resumed at the end", |pty| {
+                pty.screen.text("sheet", "End of image history")
+            })
+            .await;
+        terminal.send(b"\t\x1b[H").await;
+        terminal
+            .until("image preview loaded from session storage", has_image)
+            .await;
+        terminal.send(b"\x1b[F").await;
+        terminal
+            .until("scrolled beyond the image", |pty| {
+                pty.screen.text("sheet", "End of image history") && !has_image(pty)
+            })
+            .await;
+        terminal.send(b"\x1b[H").await;
+        terminal.until("image preview redisplayed", has_image).await;
+        terminal.send(b"\x03\x03").await;
+        verify_pty_exit(terminal).await;
+    }
+    fixture.await.unwrap();
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     let env = Env::new();
     fs::write(

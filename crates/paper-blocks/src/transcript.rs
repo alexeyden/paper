@@ -439,6 +439,29 @@ impl Transcript {
                 self.tool_group = None;
             }
             Event::TextDelta { text } => self.delta(turn, Passage::Text, text),
+            Event::ImageArtifact {
+                first_text_seq,
+                source,
+                path,
+            } => {
+                if *turn == self.active && paper_core::artifact::relative_path(path).is_some() {
+                    let destination = format!("{}{path}", paper_core::artifact::URL_PREFIX);
+                    let start = self
+                        .blocks
+                        .partition_point(|block| block.id.sequence < *first_text_seq);
+                    for index in start..self.blocks.len() {
+                        let Content::Markdown(text) = &self.blocks[index].content else {
+                            continue;
+                        };
+                        if text.contains("![") {
+                            self.blocks[index]
+                                .image_artifacts
+                                .push((source.clone(), destination.clone()));
+                            self.touch(index);
+                        }
+                    }
+                }
+            }
             Event::ReasoningDelta { text } => self.delta(turn, Passage::Reasoning, text),
             Event::ToolStarted {
                 call_id,
@@ -603,6 +626,7 @@ impl Transcript {
             },
             revision: self.sequence,
             content,
+            image_artifacts: Vec::new(),
         });
         self.changed.push(index);
         index

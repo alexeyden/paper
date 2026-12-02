@@ -1,4 +1,7 @@
 use image::{codecs::webp::WebPEncoder, imageops::FilterType, ImageEncoder, ImageReader, Limits};
+use paper_core::artifact::{
+    local_image_path, relative_path, IMAGE_LIMIT as FILE_LIMIT, IMAGE_SIDE_LIMIT, URL_PREFIX,
+};
 use paper_ui::wire::{Caps, Packet};
 use std::{
     collections::{HashMap, HashSet},
@@ -11,7 +14,6 @@ use std::{
 };
 use tokio::task::JoinSet;
 
-const FILE_LIMIT: u64 = 12 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 2 * 1024 * 1024;
 pub const VIEW_LIMIT: usize = 12;
 const CACHE_SIZE: usize = 16;
@@ -85,7 +87,7 @@ impl Images {
         Some(format!("{prefix}img.{}", asset.serial))
     }
 
-    pub fn request(&mut self, path: &str, cwd: &Path, caps: Caps) -> bool {
+    pub fn request(&mut self, path: &str, cwd: &Path, session: Option<&Path>, caps: Caps) -> bool {
         let mut previous = None;
         let mut has_asset = false;
         if let Some(entry) = self.entries.get_mut(path) {
@@ -106,11 +108,17 @@ impl Images {
         {
             return has_asset;
         }
-        let Some(relative) = path_decode(path) else {
+        let file = if let Some(artifact) = path.strip_prefix(URL_PREFIX) {
+            session
+                .zip(relative_path(artifact))
+                .map(|(dir, path)| dir.join(path))
+        } else {
+            local_image_path(path).map(|path| cwd.join(path))
+        };
+        let Some(file) = file else {
             return false;
         };
         self.pending.insert(path.into());
-        let file = cwd.join(relative);
         let path = path.to_owned();
         self.jobs
             .spawn_blocking(move || (path, read(&file, caps, previous)));
@@ -220,25 +228,6 @@ impl Images {
     }
 }
 
-fn path_decode(destination: &str) -> Option<String> {
-    if destination.starts_with("//") || destination.contains([':', '\0']) {
-        return None;
-    }
-    let mut bytes = destination.bytes();
-    let mut path = Vec::new();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let hi = (bytes.next()? as char).to_digit(16)?;
-            let low = (bytes.next()? as char).to_digit(16)?;
-            path.push((hi * 16 + low) as u8);
-        } else {
-            path.push(byte);
-        }
-    }
-    let path = String::from_utf8(path).ok()?;
-    (!path.is_empty() && !path.starts_with("//") && !path.contains([':', '\0'])).then_some(path)
-}
-
 fn read(path: &Path, caps: Caps, previous: Option<FileVersion>) -> ReadResult {
     let Ok(file) = OpenOptions::new()
         .read(true)
@@ -270,8 +259,8 @@ fn decode(file: File, caps: Caps) -> Option<Encoded> {
         .with_guessed_format()
         .ok()?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
+    limits.max_image_width = Some(IMAGE_SIDE_LIMIT);
+    limits.max_image_height = Some(IMAGE_SIDE_LIMIT);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let mut image = reader.decode().ok()?;

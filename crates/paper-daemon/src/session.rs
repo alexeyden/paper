@@ -1013,6 +1013,7 @@ impl Session {
             resume_pending: std::sync::atomic::AtomicBool::new(self.stored.waiting().is_some()),
             id: id.clone(),
             cwd: self.stored.meta.cwd.clone().into(),
+            session_dir: self.stored.journal.directory().to_owned(),
             model: self.stored.meta.model.clone(),
             selection: self.stored.meta.selection(),
             price: (self.stored.meta.route.auth == AuthMode::ApiKey)
@@ -1190,6 +1191,7 @@ impl Session {
                 | Event::QuestionContinued {}
                 | Event::ToolStarted { .. }
                 | Event::ToolCompleted { .. }
+                | Event::ImageArtifact { .. }
                 | Event::RoundCommitted { .. }
                 | Event::TurnCompleted(_)
                 | Event::TurnFailed(_)

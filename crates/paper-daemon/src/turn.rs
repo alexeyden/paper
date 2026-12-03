@@ -24,7 +24,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-const INSTRUCTIONS: &str = "You are Paper, a local coding assistant. Use the registered tools to work in the session's working directory and report the result.";
+const INSTRUCTIONS: &str = "You are Paper, a local coding assistant. Use the registered tools to work in the session's working directory. \
+    When you complete a task, give a concise summary in your reply: what you did, what the results were, and what, if anything, the user needs to do or decide. \
+    For a large task, also give a short update in the conversation as you finish each meaningful milestone. Report the work and results for that milestone \
+    and any input you need, then continue if you can. Distinguish verified results from work still pending.";
 const MAX_ROUND_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct Worker {

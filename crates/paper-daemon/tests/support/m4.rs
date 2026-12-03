@@ -98,6 +98,12 @@ async fn child_grants_claims_wait_and_goal_survive_detach_and_restart() {
     resume.send(()).unwrap();
     wait_for(&env,&parent,|r|matches!(&r.event,Event::GoalChanged(g) if g.status==paper_core::work::GoalStatus::Completed)).await;
     let requests = requests.await.unwrap();
+    for request in &requests {
+        let instructions = request["messages"][0]["content"].as_str().unwrap();
+        assert!(instructions.contains("When you complete a task"));
+        assert!(instructions.contains("as you finish each meaningful milestone"));
+        assert!(instructions.contains("what, if anything, the user needs to do or decide"));
+    }
     let names: Vec<_> = requests[0]["tools"]
         .as_array()
         .unwrap()

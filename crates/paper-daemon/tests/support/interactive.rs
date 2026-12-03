@@ -594,13 +594,18 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
     notify_fixture(&mut peer, 6, "tool.completed", json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["file result"]}}})).await;
     terminal
         .until("group running its next call", |pty| {
-            pty.screen.text("sheet", "Completed · fs.read note.txt")
+            pty.screen.text("sheet", "Read 1 file")
                 && pty
                     .screen
                     .text("sheet", "Running · shell.run git diff --stat")
                 && !pty.screen.text("sheet", "Running · fs.read note.txt")
         })
         .await;
+    let sheet = terminal.screen.element("sheet").unwrap();
+    assert!(sheet.commands.iter().any(
+        |draw| matches!(draw, pty::Draw::Text { text, scale, .. } if text == "🔧" && *scale < 1.0)
+    ));
+    assert!(!terminal.screen.text("sheet", "▸"));
     terminal.send(b"\t\x1b[B\r").await;
     terminal
         .until("tool details ordered in the inspector", |pty| {
@@ -639,8 +644,7 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
     terminal.send(b"\x1b").await;
     terminal
         .until("tool group visible after closing the inspector", |pty| {
-            pty.screen
-                .text("sheet", "2 tool calls · 1 completed · 1 failed")
+            pty.screen.text("sheet", "Read 1 file, 1 call failed")
                 && !pty.screen.text("sheet", "Running · shell.run")
                 && !pty.screen.text("chrome", "Tool call inspector")
         })
@@ -1841,7 +1845,9 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         .commands
         .iter()
         .find_map(|draw| match draw {
-            pty::Draw::Text { at, text, .. } if text.starts_with("3 tool calls") => {
+            pty::Draw::Text { at, text, .. }
+                if text.starts_with("Read 1 file, edited 1 file, ran 1 shell command") =>
+            {
                 Some([(at[0] - 2.0) as u16 + 1, at[1] as u16 + 1])
             }
             _ => None,
@@ -1867,7 +1873,10 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.send(b"\x1b").await;
     terminal
         .until("return to the transcript", |pty| {
-            !pty.screen.text("chrome", "Arguments") && pty.screen.text("sheet", "3 tool calls")
+            !pty.screen.text("chrome", "Arguments")
+                && pty
+                    .screen
+                    .text("sheet", "Read 1 file, edited 1 file, ran 1 shell command")
         })
         .await;
     let reanchors = terminal.screen.element("sheet").unwrap().reanchors;
@@ -2368,7 +2377,7 @@ async fn interactive_help_preserves_session_and_receives_peer_messages() {
         .is_err());
     let message = json!({
         "id":"msg_fixture","from":"ses_peer","to":"ses_fixture","summary":"Help test",
-        "body":"Peer delivered behind help","origin":"human","at":"2026-11-28T12:00:00Z"
+        "body":"Peer delivered behind help","origin":"model","replyTo":"msg_parent","at":"2026-11-28T12:00:00Z"
     });
     notify_fixture(&mut peer, 2, "agent.received", message).await;
     terminal.send(b"\x1b[6~").await;
@@ -2388,12 +2397,33 @@ async fn interactive_help_preserves_session_and_receives_peer_messages() {
     terminal.send(b"\x1b").await;
     terminal
         .until("peer message after closing help", |pty| {
+            pty.screen.text("sheet", "Subagent update · Help test")
+        })
+        .await;
+    assert!(!terminal.screen.text("sheet", "Peer delivered behind help"));
+    terminal.send(b"\t\r").await;
+    terminal
+        .until("expanded agent update", |pty| {
             pty.screen.text("sheet", "Peer delivered behind help")
         })
         .await;
-    let occurrences = terminal.screen.element("sheet").unwrap().commands.iter()
-        .filter(|draw| matches!(draw, pty::Draw::Text { text, .. } if text.contains("Peer delivered behind help"))).count();
-    assert_eq!(occurrences, 1);
+    assert!(!terminal.screen.text("sheet", "msg_fixture"));
+    assert!(!terminal.screen.text("sheet", "ses_peer"));
+    terminal.send(b"i").await;
+    terminal
+        .until("peer identifiers in inspector", |pty| {
+            pty.screen.text("chrome", "Message details")
+                && pty.screen.text("chrome", "msg_fixture")
+                && pty.screen.text("chrome", "ses_peer")
+                && pty.screen.text("chrome", "msg_parent")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("back to peer card", |pty| {
+            !pty.screen.text("chrome", "Message details")
+        })
+        .await;
     assert!(timeout(Duration::from_millis(100), peer.fill_buf())
         .await
         .is_err());
@@ -2453,6 +2483,12 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
             .text("chrome", "1 active monitor · 2 scheduled actions")
     };
     first.until("both pending schedules", both).await;
+    let sheet = first.screen.element("sheet").unwrap();
+    for title in ["unrelated monitor · Running", "Schedule created"] {
+        assert!(sheet.commands.iter().any(|draw| matches!(draw,
+            pty::Draw::Text { text, scale, .. } if text == title && *scale < 1.0)));
+    }
+    assert!(!first.screen.text("sheet", "Recurring action"));
     first.send(b"/quit\r").await;
     verify_pty_exit(first).await;
 

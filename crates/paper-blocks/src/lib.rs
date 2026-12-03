@@ -1,3 +1,3 @@
 mod transcript;
 
-pub use transcript::{SequenceError, Transcript};
+pub use transcript::{PeerReference, SequenceError, Transcript};

@@ -166,6 +166,51 @@ fn preserves_passages_tool_identity_and_pending_terminal_record() {
 }
 
 #[test]
+fn activity_summary_uses_observed_thinking_time_and_distinct_file_paths() {
+    let session = paper_core::ids::SessionId("ses_summary".into());
+    let mut view = Transcript::new(session.clone());
+    let mut append = |second: u8, kind: &str, data: serde_json::Value| {
+        let record = serde_json::from_value(json!({
+            "v":1, "at":format!("2026-11-28T10:00:{second:02}Z"), "seq":view.sequence + 1,
+            "session_id":session, "turn_id":"turn_summary", "type":kind, "data":data
+        }))
+        .unwrap();
+        view.apply(&record).unwrap();
+    };
+    append(1, "reasoning.delta", json!({"text":"First"}));
+    append(14, "reasoning.delta", json!({"text":" thought"}));
+    for (i, path) in ["one", "two", "one", "three"].into_iter().enumerate() {
+        append(
+            15 + i as u8 * 2,
+            "tool.started",
+            json!({"call_id":"read","name":"fs.read","arguments":{"path":path}}),
+        );
+        append(
+            16 + i as u8 * 2,
+            "tool.completed",
+            json!({"call_id":"read","name":"fs.read","result":{"ok":true}}),
+        );
+    }
+    append(
+        23,
+        "tool.started",
+        json!({"call_id":"sh","name":"shell.run","arguments":{"command":"ls"}}),
+    );
+    append(
+        40,
+        "tool.completed",
+        json!({"call_id":"sh","name":"shell.run","result":{"ok":true}}),
+    );
+    let Content::ToolGroup(group) = &view.blocks()[1].content else {
+        panic!("expected tool group")
+    };
+    assert_eq!(
+        group.finished_summary().unwrap().0,
+        "Thought for 13s, read 3 files, ran 1 shell command"
+    );
+}
+
+#[test]
 fn groups_consecutive_calls_without_moving_late_results_after_conversation() {
     let session = paper_core::ids::SessionId("ses_tools".into());
     let mut view = Transcript::new(session.clone());
@@ -205,10 +250,7 @@ fn groups_consecutive_calls_without_moving_late_results_after_conversation() {
             let Content::ToolGroup(group) = &view.blocks()[0].content else {
                 panic!("expected a group")
             };
-            assert_eq!(
-                group.finished_summary().unwrap().0,
-                "Completed · fs.read note.txt"
-            );
+            assert_eq!(group.finished_summary().unwrap().0, "Read 1 file");
             assert_eq!(group.calls[0].status, ToolStatus::Running);
         }
     }
@@ -275,7 +317,7 @@ fn monitor_wake_updates_the_task_without_showing_an_agent_prompt() {
         );
         assert_eq!(view.blocks().len(), 1);
         assert!(
-            matches!(&view.blocks()[0].content, Content::Disclosure { title, .. } if title == "Stage recovery · Completed")
+            matches!(&view.blocks()[0].content, Content::Activity { title, .. } if title == "Stage recovery · Completed")
         );
     }
 }

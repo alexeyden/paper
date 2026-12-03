@@ -37,8 +37,11 @@ For example, ask Paper to summarize the files in the current directory.
   to the latest. Search can find matches across pages.
 - The sheet fills the pane by default. With the transcript focused, press
   `w` to toggle a narrow reading column.
+- Agent updates, agent results, schedule events, and monitor events start collapsed.
+  Press Enter to read their details.
+  Select an agent message and press `i` to inspect its session and message IDs, or `r` to reply.
 - Running tool calls show their names and argument previews in the sheet.
-  Finished calls fold into a compact group. Select the group and press Enter
+  Finished calls fold into an activity summary such as “Read 3 files, ran 1 shell command.” Select the group and press Enter
   to inspect its calls and outputs.
   Esc returns to the selected entry.
 - With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next

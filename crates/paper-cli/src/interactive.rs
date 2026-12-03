@@ -24,7 +24,7 @@ use paper_core::{
 use paper_ui::{
     layout::{self, Action, Geometry},
     paint::{self, Controls, Page, Target},
-    sheet::{Block, BlockId, Content, ToolGroup},
+    sheet::{Block, BlockId, Content, Tone, ToolGroup},
     theme::Theme,
     viewport::Viewport,
     wire::{command_batches, Caps, Draw, Packet},
@@ -411,6 +411,28 @@ struct InspectedGroup {
 impl Reader {
     fn manual() -> Self {
         Self::new(include_str!("../../../docs/help.md"))
+    }
+
+    fn peer(peer: &paper_blocks::PeerReference) -> Self {
+        let mut reader = Self::new("# Message details");
+        let mut text = format!("Session  {}\nMessage  {}", peer.sender.0, peer.message.0);
+        if let Some(parent) = &peer.reply_to {
+            text.push_str(&format!("\nIn reply to  {}", parent.0));
+        }
+        reader.blocks.push(Block {
+            id: BlockId {
+                session: String::new(),
+                sequence: 1,
+            },
+            revision: 0,
+            content: Content::Plain {
+                label: None,
+                text,
+                tone: Tone::Normal,
+            },
+            image_artifacts: Vec::new(),
+        });
+        reader
     }
 
     fn tools(index: usize, block: &Block, group: &ToolGroup) -> Self {
@@ -2114,15 +2136,19 @@ impl App {
                 for ch in text.chars() {
                     let scroll = self.viewport.scroll();
                     match ch {
-                        'r' => {
-                            if let Some((sender, id)) = self.selected.and_then(|i| {
+                        'r' | 'i' => {
+                            if let Some(peer) = self.selected.and_then(|i| {
                                 self.history
                                     .displaying(&self.transcript)
                                     .peer_blocks
                                     .get(&i)
                             }) {
-                                self.composer.address(&sender.0, Some(&id.0));
-                                self.sheet_focus = false;
+                                if ch == 'r' {
+                                    self.composer.address(&peer.sender.0, Some(&peer.message.0));
+                                    self.sheet_focus = false;
+                                } else {
+                                    self.reader = Some(Reader::peer(peer));
+                                }
                             }
                         }
                         'j' => self.scroll(scroll + 1.0),

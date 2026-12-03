@@ -170,9 +170,15 @@ impl Layout {
                     view.lines(text, x, w - x, view.color(*tone));
                 }
             }
+            Content::Activity { icon, title, text } => {
+                view.activity_row(icon, title, w, theme.muted, false);
+                if open {
+                    view.lines(text, 0.0, w, theme.ink);
+                }
+            }
             Content::ToolGroup(group) => {
                 if let Some((summary, tone)) = group.finished_summary() {
-                    view.disclosure(&summary, w, tone, open, theme.code_paper);
+                    view.activity_row("🔧", &summary, w, view.color(tone), false);
                     if open {
                         for (index, call) in group.calls.iter().enumerate() {
                             if call.status != ToolStatus::Running {
@@ -184,14 +190,13 @@ impl Layout {
                 }
                 for call in &group.calls {
                     if call.status == ToolStatus::Running {
-                        view.y += 0.25;
-                        view.lines(
+                        view.activity_row(
+                            "🔧",
                             &format!("Running · {}", call.description()),
-                            0.0,
                             w,
                             theme.accent,
+                            true,
                         );
-                        view.y += 0.25;
                     }
                 }
             }
@@ -317,6 +322,58 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             color,
             false,
         );
+    }
+
+    fn activity_row(&mut self, icon: &str, title: &str, width: f32, color: Color, wrap: bool) {
+        let scale = 0.85;
+        let y = self.y;
+        let pad = 0.2;
+        let x = if width >= 4.0 { 2.0 } else { 0.0 };
+        let capacity = ((width - x - pad) / scale).floor().max(1.0) as usize;
+        let background = self.laid.items.len();
+        self.y += 0.1;
+        if x > 0.0 {
+            self.text(
+                icon.into(),
+                [pad, self.y],
+                scale,
+                Style::default(),
+                color,
+                false,
+            );
+        }
+        let mut widest = 0;
+        let mut line = |row: String, raw: &str, first| {
+            widest = widest.max(row.width());
+            self.search_prose(raw, &row, [x, self.y], scale, false, first);
+            self.text(row, [x, self.y], scale, Style::default(), color, false);
+            self.y += scale;
+        };
+        if wrap {
+            wrap_prose(title, capacity, |row, raw, _, first| line(row, raw, first));
+        } else {
+            line(elide(title, capacity), title, true);
+        }
+        self.y += 0.1;
+        let bounds = [
+            0.0,
+            y,
+            (x + widest as f32 * scale + pad).min(width),
+            self.y - y,
+        ];
+        if self.mode != Mode::Index {
+            self.laid.items.insert(
+                background,
+                Item::Draw(Draw::Rect {
+                    bounds,
+                    color: self.theme.code_paper,
+                }),
+            );
+            self.laid.hits.push(Hit {
+                bounds,
+                action: Action::Toggle,
+            });
+        }
     }
 
     fn disclosure(&mut self, title: &str, width: f32, tone: Tone, open: bool, paper: Color) {

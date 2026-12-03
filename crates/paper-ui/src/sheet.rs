@@ -26,6 +26,11 @@ pub enum Content {
         tone: Tone,
         open: bool,
     },
+    Activity {
+        icon: &'static str,
+        title: String,
+        text: String,
+    },
     ToolGroup(ToolGroup),
 }
 
@@ -33,7 +38,7 @@ impl Content {
     pub(crate) fn default_open(&self) -> bool {
         match self {
             Self::Disclosure { open, .. } => *open,
-            Self::ToolGroup(_) => false,
+            Self::Activity { .. } | Self::ToolGroup(_) => false,
             _ => true,
         }
     }
@@ -50,6 +55,7 @@ impl Content {
             Self::User(text)
             | Self::Plain { text, .. }
             | Self::Markdown(text)
+            | Self::Activity { text, .. }
             | Self::Disclosure { text, .. } => Cow::Borrowed(text),
             Self::ToolGroup(group) => Cow::Owned(
                 group
@@ -95,6 +101,7 @@ impl ToolStatus {
 pub struct ToolEntry {
     pub name: String,
     pub preview: Option<String>,
+    pub path: Option<String>,
     pub arguments: Option<String>,
     pub output: Option<String>,
     pub status: ToolStatus,
@@ -122,50 +129,91 @@ impl ToolEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolGroup {
     pub calls: Vec<ToolEntry>,
+    pub thinking_seconds: Option<i64>,
 }
 
 impl ToolGroup {
     pub fn finished_summary(&self) -> Option<(String, Tone)> {
-        let finished = self
-            .calls
-            .iter()
-            .filter(|call| call.status != ToolStatus::Running);
-        let count = finished.clone().count();
-        if count == 0 {
+        let mut clauses = Vec::new();
+        let mut actions = Vec::new();
+        let mut paths = std::collections::HashSet::new();
+        let mut failed = 0;
+        let mut unknown = 0;
+        for call in &self.calls {
+            match call.status {
+                ToolStatus::Running => continue,
+                ToolStatus::Failed => {
+                    failed += 1;
+                    continue;
+                }
+                ToolStatus::Unknown => {
+                    unknown += 1;
+                    continue;
+                }
+                ToolStatus::Completed => {}
+            }
+            let (verb, noun) = match call.name.as_str() {
+                "fs.read" | "fs.write" | "fs.edit" if call.path.is_some() => {
+                    if !paths.insert((&call.name, &call.path)) {
+                        continue;
+                    }
+                    let verb = match call.name.as_str() {
+                        "fs.read" => "read",
+                        "fs.write" => "wrote",
+                        _ => "edited",
+                    };
+                    (verb, "file")
+                }
+                "shell.run" => ("ran", "shell command"),
+                "fs.grep" | "fs.glob" | "web.search" => ("ran", "search"),
+                "fs.list" => ("listed", "directory"),
+                "web.fetch" => ("fetched", "page"),
+                "agent.spawn" => ("started", "agent"),
+                "agent.send" => ("sent", "message"),
+                _ => ("made", "tool call"),
+            };
+            if let Some((_, _, n)) = actions
+                .iter_mut()
+                .find(|(v, o, _)| (*v, *o) == (verb, noun))
+            {
+                *n += 1;
+            } else {
+                actions.push((verb, noun, 1));
+            }
+        }
+        if actions.is_empty() && failed == 0 && unknown == 0 {
             return None;
         }
-        if count == 1 {
-            let call = finished.clone().next().expect("one finished call");
-            return Some((
-                format!("{} · {}", call.status.label(), call.description()),
-                call.status.tone(),
-            ));
+        if let Some(seconds) = self.thinking_seconds {
+            clauses.push(format!("thought for {seconds}s"));
         }
-        let failed = finished
-            .clone()
-            .filter(|call| call.status == ToolStatus::Failed)
-            .count();
-        let completed = finished
-            .filter(|call| call.status == ToolStatus::Completed)
-            .count();
-        let mut summary = format!("{count} tool calls · {completed} completed");
+        for (verb, noun, count) in actions {
+            let plural = match (count, noun) {
+                (1, _) => noun.to_owned(),
+                (_, "search") => "searches".into(),
+                (_, "directory") => "directories".into(),
+                _ => format!("{noun}s"),
+            };
+            clauses.push(format!("{verb} {count} {plural}"));
+        }
         if failed > 0 {
-            summary.push_str(&format!(" · {failed} failed"));
+            let noun = if failed == 1 { "call" } else { "calls" };
+            clauses.push(format!("{failed} {noun} failed"));
         }
-        let unknown = count - failed - completed;
         if unknown > 0 {
-            summary.push_str(&format!(" · {unknown} outcome unknown"));
+            let noun = if unknown == 1 { "outcome" } else { "outcomes" };
+            clauses.push(format!("{unknown} unknown {noun}"));
         }
-        Some((
-            summary,
-            if failed > 0 {
-                Tone::Error
-            } else if unknown > 0 {
-                Tone::Muted
-            } else {
-                Tone::Normal
-            },
-        ))
+        let mut summary = clauses.join(", ");
+        summary[..1].make_ascii_uppercase();
+        let tone = if failed > 0 {
+            Tone::Error
+        } else if unknown > 0 {
+            Tone::Muted
+        } else {
+            Tone::Normal
+        };
+        Some((summary, tone))
     }
 }
 

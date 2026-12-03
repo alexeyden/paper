@@ -49,6 +49,13 @@ struct MonitorBlock {
 }
 
 #[derive(Clone)]
+pub struct PeerReference {
+    pub sender: SessionId,
+    pub message: paper_core::ids::MessageId,
+    pub reply_to: Option<paper_core::ids::MessageId>,
+}
+
+#[derive(Clone)]
 pub struct Transcript {
     pub session: SessionId,
     pub sequence: u64,
@@ -62,7 +69,7 @@ pub struct Transcript {
     pub usage: Option<Usage>,
     pub question: Option<paper_core::question::WaitingQuestion>,
     received: HashSet<paper_core::ids::MessageId>,
-    pub peer_blocks: HashMap<usize, (SessionId, paper_core::ids::MessageId)>,
+    pub peer_blocks: HashMap<usize, PeerReference>,
     question_block: Option<usize>,
     todo_block: Option<usize>,
     goal_block: Option<usize>,
@@ -74,6 +81,7 @@ pub struct Transcript {
     prompts: HashSet<TurnId>,
     tools: HashMap<(Option<TurnId>, ToolCallId), ToolLocation>,
     tool_group: Option<(Option<TurnId>, usize)>,
+    reasoning_span: (i64, i64),
     passage: Option<(Option<TurnId>, Passage, usize)>,
 }
 
@@ -104,6 +112,7 @@ impl Transcript {
             prompts: HashSet::new(),
             tools: HashMap::new(),
             tool_group: None,
+            reasoning_span: (0, 0),
             passage: None,
         }
     }
@@ -201,7 +210,7 @@ impl Transcript {
         self.received = self
             .peer_blocks
             .values()
-            .map(|(_, id)| id.clone())
+            .map(|peer| peer.message.clone())
             .collect();
         self.prompts.retain(|id| self.active.as_ref() == Some(id));
         self.changed = (0..self.blocks.len()).collect();
@@ -252,22 +261,35 @@ impl Transcript {
                     return Ok(());
                 }
                 self.passage = None;
-                self.peer_blocks
-                    .insert(self.blocks.len(), (msg.from.clone(), msg.id.clone()));
-                self.push(Content::Disclosure {
-                    title: format!("{} · {} · {}", msg.from.0, msg.origin, msg.summary),
-                    text: format!(
-                        "{}{}\n{}",
-                        msg.id.0,
-                        msg.reply_to
-                            .as_ref()
-                            .map(|id| format!(" · reply to {}", id.0))
-                            .unwrap_or_default(),
-                        msg.body
-                    ),
-                    open: msg.body.len() < 1024,
-                    tone: Tone::Normal,
-                });
+                self.peer_blocks.insert(
+                    self.blocks.len(),
+                    PeerReference {
+                        sender: msg.from.clone(),
+                        message: msg.id.clone(),
+                        reply_to: msg.reply_to.clone(),
+                    },
+                );
+                let kind = match msg.origin.as_str() {
+                    "model" => "Subagent update",
+                    "result" => "Agent result",
+                    "wait" => "Agent notification",
+                    _ => "Session message",
+                };
+                let title = format!("{kind} · {}", msg.summary);
+                if matches!(msg.origin.as_str(), "model" | "result") {
+                    self.push(Content::Activity {
+                        icon: "↳",
+                        title,
+                        text: msg.body.clone(),
+                    });
+                } else {
+                    self.push(Content::Disclosure {
+                        title,
+                        text: msg.body.clone(),
+                        open: msg.body.len() < 1024,
+                        tone: Tone::Normal,
+                    });
+                }
             }
             Event::ClaimWarning { owner, path } => {
                 self.passage = None;
@@ -308,7 +330,8 @@ impl Transcript {
                     if let Some(&index) = self.schedules.get(schedule_id) {
                         self.replace(
                             index,
-                            Content::Disclosure {
+                            Content::Activity {
+                                icon: "◷",
                                 title: if next_due.is_some() {
                                     "Schedule fired"
                                 } else {
@@ -324,8 +347,6 @@ impl Transcript {
                                         time.to_rfc3339()
                                     ))
                                 ),
-                                tone: Tone::Normal,
-                                open: false,
                             },
                         );
                     }
@@ -335,25 +356,29 @@ impl Transcript {
                     .is_none_or(|turn| self.prompts.insert(turn.clone()))
                 {
                     self.passage = None;
-                    let label = match &record.event {
+                    let content = match &record.event {
                         Event::InputAccepted {
                             source: paper_core::schedule::InputSource::Schedule { intended_at, .. },
                             ..
-                        } => Some(format!("Scheduled · {}", intended_at.to_rfc3339())),
+                        } => Content::Activity {
+                            icon: "◷",
+                            title: format!(
+                                "Scheduled · {}",
+                                text.trim().lines().next().unwrap_or_default()
+                            ),
+                            text: format!("{}\n{text}", intended_at.to_rfc3339()),
+                        },
                         Event::InputAccepted {
                             source: paper_core::schedule::InputSource::Session { origin, .. },
                             ..
-                        } => Some(format!("Session {}", origin.0)),
-                        _ => None,
-                    };
-                    self.push(match label {
-                        Some(label) => Content::Plain {
-                            label: Some(label),
+                        } => Content::Plain {
+                            label: Some(format!("Session {}", origin.0)),
                             text: text.clone(),
                             tone: Tone::Normal,
                         },
-                        None => Content::User(text.clone()),
-                    });
+                        _ => Content::User(text.clone()),
+                    };
+                    self.push(content);
                 }
             }
             Event::TodoChanged { version: 1, items } => {
@@ -400,7 +425,8 @@ impl Transcript {
             }
             Event::ScheduleChanged { id, schedule } => {
                 self.passage = None;
-                let content = Content::Disclosure {
+                let content = Content::Activity {
+                    icon: "◷",
                     title: if schedule.is_some() {
                         "Schedule created"
                     } else {
@@ -419,8 +445,6 @@ impl Transcript {
                             )
                         },
                     ),
-                    tone: Tone::Normal,
-                    open: false,
                 };
                 if let Some(&index) = self.schedules.get(id) {
                     self.replace(index, content);
@@ -455,7 +479,7 @@ impl Transcript {
                 }
                 if let Some(block) = self.monitors.get(&monitor.id) {
                     let index = block.index;
-                    if let Content::Disclosure {
+                    if let Content::Activity {
                         title: existing,
                         text,
                         ..
@@ -468,11 +492,10 @@ impl Transcript {
                     }
                     self.touch(index);
                 } else {
-                    let index = self.push(Content::Disclosure {
+                    let index = self.push(Content::Activity {
+                        icon: "◇",
                         title,
                         text: format!("{}{}", monitor.id.0, details),
-                        tone: Tone::Normal,
-                        open: false,
                     });
                     self.monitors.insert(
                         monitor.id.clone(),
@@ -488,8 +511,7 @@ impl Transcript {
                 if let Some(block) = self.monitors.get_mut(id).filter(|block| !block.signalled) {
                     block.signalled = true;
                     let index = block.index;
-                    if let Content::Disclosure { title, text, .. } = &mut self.blocks[index].content
-                    {
+                    if let Content::Activity { title, text, .. } = &mut self.blocks[index].content {
                         let state = if outcome.ok { "Completed" } else { "Failed" };
                         *title = format!("{} · {state}", block.name);
                         if let Some(detail) = &outcome.detail {
@@ -504,7 +526,7 @@ impl Transcript {
             Event::MonitorOutput { id, lines } => {
                 if let Some(block) = self.monitors.get(id) {
                     let index = block.index;
-                    if let Content::Disclosure { text, .. } = &mut self.blocks[index].content {
+                    if let Content::Activity { text, .. } = &mut self.blocks[index].content {
                         for line in lines {
                             text.push_str(&format!(
                                 "\n[{}] {}{}",
@@ -571,7 +593,17 @@ impl Transcript {
                 source,
                 path,
             } => self.image_artifact(*first_text_seq, source, path),
-            Event::ReasoningDelta { text } => self.delta(turn, Passage::Reasoning, text),
+            Event::ReasoningDelta { text } if !text.is_empty() => {
+                let at = record.at.timestamp_millis();
+                if matches!(&self.passage, Some((active, Passage::Reasoning, _)) if active == turn)
+                {
+                    self.reasoning_span.1 = at;
+                } else {
+                    self.reasoning_span = (at, at);
+                }
+                self.delta(turn, Passage::Reasoning, text);
+            }
+            Event::ReasoningDelta { .. } => {}
             Event::ToolStarted {
                 call_id,
                 name,
@@ -583,6 +615,7 @@ impl Transcript {
                         turn,
                         ToolEntry {
                             name: name.clone(),
+                            path: arguments["path"].as_str().map(str::to_owned),
                             preview: tool_preview(name, arguments),
                             arguments: serde_json::to_string_pretty(arguments).ok(),
                             output: None,
@@ -614,6 +647,7 @@ impl Transcript {
                         turn,
                         ToolEntry {
                             name: name.clone(),
+                            path: None,
                             preview: None,
                             arguments: None,
                             output,
@@ -774,7 +808,14 @@ impl Transcript {
     }
 
     fn append_tool(&mut self, turn: &Option<TurnId>, entry: ToolEntry) -> ToolLocation {
-        self.passage = None;
+        let thinking_seconds = self.passage.take().and_then(|(active, kind, index)| {
+            let seconds = (self.reasoning_span.1 - self.reasoning_span.0) / 1000;
+            (kind == Passage::Reasoning
+                && &active == turn
+                && index + 1 == self.blocks.len()
+                && seconds > 0)
+                .then_some(seconds)
+        });
         if let Some((active, index)) = &self.tool_group {
             let block = *index;
             if active == turn && block + 1 == self.blocks.len() {
@@ -787,7 +828,10 @@ impl Transcript {
                 return ToolLocation { block, call };
             }
         }
-        let block = self.push(Content::ToolGroup(ToolGroup { calls: vec![entry] }));
+        let block = self.push(Content::ToolGroup(ToolGroup {
+            calls: vec![entry],
+            thinking_seconds,
+        }));
         self.tool_group = Some((turn.clone(), block));
         ToolLocation { block, call: 0 }
     }
@@ -810,7 +854,10 @@ impl Transcript {
                     Content::Markdown(body) | Content::Disclosure { text: body, .. } => {
                         body.push_str(text)
                     }
-                    Content::User(_) | Content::Plain { .. } | Content::ToolGroup(_) => {
+                    Content::Activity { .. }
+                    | Content::User(_)
+                    | Content::Plain { .. }
+                    | Content::ToolGroup(_) => {
                         unreachable!()
                     }
                 }

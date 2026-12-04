@@ -15,10 +15,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
     let string = json!({"type":"string"});
     let positive = json!({"type":"integer","minimum":1});
     [
-        ("fs.read", "Read numbered UTF-8 lines from a file.", json!({"path":path,"start_line":positive,"limit":positive}), &["path"][..]),
-        ("fs.list", "List sorted names and entry kinds in a directory. Defaults to the working directory.", json!({"path":path}), &[]),
-        ("fs.glob", "Find paths by glob, relative to the base directory. Recursive ** is supported. Symlinks are not followed.", json!({"path":path,"pattern":string}), &["pattern"]),
-        ("fs.grep", "Find a case-sensitive literal in UTF-8 files. Paths are relative to the base. Binary files and symlinks are skipped.", json!({"path":path,"query":string}), &["query"]),
+        ("fs.read", "Read numbered UTF-8 lines from a file as \"number<TAB>text\" lines.", json!({"path":path,"start_line":positive,"limit":positive}), &["path"][..]),
+        ("fs.list", "List names in a directory grouped by kind. Defaults to the working directory.", json!({"path":path}), &[]),
+        ("fs.glob", "Find paths by glob, relative to the base directory. Recursive ** is supported. Directories end with a slash. Symlinks are not followed.", json!({"path":path,"pattern":string}), &["pattern"]),
+        ("fs.grep", "Find a case-sensitive literal in UTF-8 files. Results are grouped by file with full lines. Paths are relative to the base. Binary files and symlinks are skipped.", json!({"path":path,"query":string}), &["query"]),
         ("web.fetch", "Fetch an HTTP(S) document and return readable Markdown and its final URL.", json!({"url":string}), &["url"]),
         ("web.search", "Search the configured web backend and return titles, snippets and URLs.", json!({"query":string}), &["query"]),
         ("fs.write", "Write a UTF-8 file atomically.", json!({"path":path,"content":string}), &["path","content"]),

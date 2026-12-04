@@ -554,10 +554,7 @@ async fn real_binaries_read_recover_edit_check_and_stream() {
     assert_eq!(requests[2]["messages"][2]["tool_calls"][0]["id"], "read");
     assert_eq!(requests[2]["messages"][3]["tool_call_id"], "read");
     assert_eq!(requests[2]["messages"][4]["tool_call_id"], "bad");
-    assert_eq!(
-        result(&requests[2], "read")["data"]["lines"][0]["text"],
-        "draft"
-    );
+    assert_eq!(result(&requests[2], "read")["data"]["lines"], "1\tdraft\n");
     assert_eq!(
         result(&requests[2], "bad")["error"]["code"],
         "invalid_arguments"

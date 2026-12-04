@@ -348,12 +348,18 @@ No MCP. A static registry with hand-written, simple schemas.
 - No `pattern` unless strictly necessary; no `\0`.
 - Short descriptions; examples in the description, not in the schema.
 - All paths are absolute or resolved against the session `cwd`.
-- Every tool returns a structured result with `ok`, `data`, and `error`.
+- Every tool returns a structured result with `ok` plus either `data` or `error`; absent fields are omitted.
 
 ### 10.3 File tools
 
 - `fs.edit` uses exact string replacement with a uniqueness check.
 - Reads are line-numbered; large files are truncated with a clear notice.
+- `fs.read` returns `{start_line, lines}` where `lines` is `cat -n`-style text
+  (`<number>\t<line>`), not one JSON object per line.
+- `fs.grep` groups matches per file and returns the full line, falling back to a
+  bounded window around the match for very long lines. `fs.list` groups names by
+  kind; `fs.glob` returns a path list with directories marked by a trailing `/`.
+  Tool output becomes model context, so keep its shape compact.
 - Writes are atomic (temp file + rename).
 - `fs.edit`/`fs.write` publish advisory claims (§12.5).
 

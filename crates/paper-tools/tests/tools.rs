@@ -62,7 +62,15 @@ async fn files_are_bounded_and_replaced_atomically() {
         .unwrap();
     assert_eq!(
         read,
-        json!({"lines":[{"line":1,"text":"aaa"}],"truncated":true})
+        json!({"start_line":1,"lines":"1\taaa\n","truncated":true})
+    );
+    let tail = call(cwd, "fs.read", json!({"path":note,"start_line":2}), &cancel)
+        .await
+        .data
+        .unwrap();
+    assert_eq!(
+        tail,
+        json!({"start_line":2,"lines":"2\tlast\n","truncated":false})
     );
     assert!(
         !call(cwd, "fs.read", json!({"path":note,"start_line":0}), &cancel)
@@ -75,7 +83,7 @@ async fn files_are_bounded_and_replaced_atomically() {
         .data
         .unwrap();
     assert_eq!(read["truncated"], true);
-    assert!(read["lines"][0]["text"].as_str().unwrap().len() <= 30_000);
+    assert!(read["lines"].as_str().unwrap().len() <= 30_000);
 }
 
 #[tokio::test]
@@ -139,44 +147,43 @@ async fn file_search_is_sorted_bounded_and_does_not_follow_symlinks() {
     fs::write(cwd.join("z.dat"), b"binary\0needle\n").unwrap();
     std::os::unix::fs::symlink(cwd, cwd.join("a/cycle")).unwrap();
     let list = call(cwd, "fs.list", json!({}), &cancel).await.data.unwrap();
-    assert_eq!(
-        list["results"],
-        json!([{"name":"a","kind":"directory"},{"name":"z.dat","kind":"file"}])
-    );
+    assert_eq!(list["directories"], json!(["a"]));
+    assert_eq!(list["files"], json!(["z.dat"]));
+    assert_eq!(list["symlinks"], json!([]));
+    assert_eq!(list["other"], json!([]));
     let listing = call(cwd, "fs.list", json!({"path":"a"}), &cancel)
         .await
         .data
         .unwrap();
-    assert_eq!(
-        listing["results"][0],
-        json!({"name":"cycle","kind":"symlink"})
-    );
+    assert_eq!(listing["symlinks"], json!(["cycle"]));
+    assert_eq!(listing["files"], json!(["notes.txt"]));
     let glob = call(cwd, "fs.glob", json!({"pattern":"**/*.txt"}), &cancel)
         .await
         .data
         .unwrap();
-    assert_eq!(
-        glob["results"],
-        json!([{"path":"a/notes.txt","kind":"file"}])
-    );
+    assert_eq!(glob["paths"], json!(["a/notes.txt"]));
+    let top = call(cwd, "fs.glob", json!({"pattern":"*"}), &cancel)
+        .await
+        .data
+        .unwrap();
+    assert_eq!(top["paths"], json!(["a/", "z.dat"]));
     let grep = call(cwd, "fs.grep", json!({"query":"needle"}), &cancel)
         .await
         .data
         .unwrap();
     assert_eq!(grep["skipped"], 1);
-    assert_eq!(grep["results"][0]["line"], 2);
     assert_eq!(grep["results"][0]["path"], "a/notes.txt");
-    assert!(grep["results"][0]["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("needle"));
-    assert_eq!(grep["results"][0]["truncated"], true);
+    let matched = &grep["results"][0]["matches"][0];
+    assert_eq!(matched["line"], 2);
+    assert!(matched["text"].as_str().unwrap().contains("needle"));
+    assert_eq!(matched["truncated"], true);
     fs::create_dir(cwd.join("empty")).unwrap();
     let empty = call(cwd, "fs.list", json!({"path":"empty"}), &cancel)
         .await
         .data
         .unwrap();
-    assert_eq!(empty["results"], json!([]));
+    assert_eq!(empty["directories"], json!([]));
+    assert_eq!(empty["files"], json!([]));
     for i in 0..520 {
         fs::write(cwd.join("empty").join(format!("{:04}", 520 - i)), "").unwrap();
     }
@@ -184,7 +191,7 @@ async fn file_search_is_sorted_bounded_and_does_not_follow_symlinks() {
         .await
         .data
         .unwrap();
-    assert_eq!(capped["results"].as_array().unwrap().len(), 500);
+    assert_eq!(capped["files"].as_array().unwrap().len(), 500);
     assert_eq!(capped["truncated"], true);
 }
 

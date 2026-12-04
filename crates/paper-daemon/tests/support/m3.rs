@@ -152,10 +152,7 @@ async fn detached_goal_wake_restarts_waiting_and_answers_from_two_sheets() {
         .map(|message| message["tool_call_id"].as_str().unwrap())
         .collect();
     assert_eq!(paired, ["todo", "edit", "monitor", "ask", "read", "todo2"]);
-    assert_eq!(
-        result(&requests[1], "read")["data"]["lines"][0]["text"],
-        "ready"
-    );
+    assert_eq!(result(&requests[1], "read")["data"]["lines"], "1\tready\n");
     let answers = result(&requests[1], "ask")["data"]["answers"].clone();
     assert!(matches!(answers[0].as_str(), Some("unit" | "lint")));
     wait_for(&env, &id, |r| matches!(r.event, Event::TurnCompleted(_))).await;
@@ -797,10 +794,7 @@ async fn parallel_fetches_finish_out_of_order_and_edit_is_a_barrier() {
     assert_eq!(paired, ["one", "two", "edit", "read"]);
     assert_eq!(result(&requests[1], "one")["data"]["markdown"], "one");
     assert_eq!(result(&requests[1], "two")["data"]["markdown"], "two");
-    assert_eq!(
-        result(&requests[1], "read")["data"]["lines"][0]["text"],
-        "ready"
-    );
+    assert_eq!(result(&requests[1], "read")["data"]["lines"], "1\tready\n");
     let (records, _) = env.journal().await;
     let first_results: Vec<_> = records
         .iter()

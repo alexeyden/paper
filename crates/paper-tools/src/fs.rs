@@ -3,6 +3,7 @@ use paper_core::tool::ToolResult;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -88,9 +89,9 @@ fn read(cwd: &Path, args: ReadArgs, cancel: &CancellationToken) -> Result<ToolRe
     }
     let file = open_regular(&target(cwd, &args.path).map_err(io_error)?).map_err(io_error)?;
     let mut reader = BufReader::new(file);
-    let mut lines = Vec::new();
-    let mut remaining = MAX_OUTPUT_BYTES;
+    let mut lines = String::new();
     let mut number = 1;
+    let mut emitted = 0u64;
     let mut truncated = false;
     loop {
         if cancel.is_cancelled() {
@@ -107,12 +108,18 @@ fn read(cwd: &Path, args: ReadArgs, cancel: &CancellationToken) -> Result<ToolRe
             number += u64::from(count.is_some());
             continue;
         }
-        if number - start >= limit || remaining < 32 {
+        if emitted >= limit {
             truncated = true;
             break;
         }
-        // Reserve room for the line number and bound even a line without a newline.
-        let cap = remaining - 32;
+        // Reserve room for the line number, the tab and the newline.
+        let prefix = format!("{number}\t").len();
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(lines.len());
+        if remaining <= prefix + 1 {
+            truncated = true;
+            break;
+        }
+        let cap = remaining - prefix - 1;
         let mut bytes = Vec::new();
         (&mut reader)
             .take((cap + 1) as u64)
@@ -138,8 +145,11 @@ fn read(cwd: &Path, args: ReadArgs, cancel: &CancellationToken) -> Result<ToolRe
         let text = text
             .strip_suffix('\n')
             .map_or(text, |line| line.strip_suffix('\r').unwrap_or(line));
-        lines.push(json!({"line": number, "text": text}));
-        remaining -= bytes.len() + 32;
+        lines.push_str(&number.to_string());
+        lines.push('\t');
+        lines.push_str(text);
+        lines.push('\n');
+        emitted += 1;
         if too_long {
             truncated = true;
             break;
@@ -150,9 +160,11 @@ fn read(cwd: &Path, args: ReadArgs, cancel: &CancellationToken) -> Result<ToolRe
         }
         number += 1;
     }
-    Ok(ToolResult::success(
-        json!({"lines":lines,"truncated":truncated}),
-    ))
+    Ok(ToolResult::success(json!({
+        "start_line": start,
+        "lines": lines,
+        "truncated": truncated,
+    })))
 }
 
 fn edit(cwd: &Path, args: EditArgs, cancel: &CancellationToken) -> Result<ToolResult, ToolResult> {
@@ -299,16 +311,87 @@ fn search(
     let mut search = Search {
         mode,
         cancel,
-        results: Vec::new(),
+        found: Vec::new(),
         omitted: 0,
         visited: 0,
         bytes: 0,
         truncated: false,
+        grep_paths: HashSet::new(),
     };
     search.visit(&root, key, kind, 0)?;
-    Ok(ToolResult::success(
-        json!({"results":search.results,"truncated":search.truncated,"skipped":search.omitted}),
-    ))
+    let Search {
+        mode,
+        found,
+        omitted,
+        truncated,
+        ..
+    } = search;
+    let skipped = omitted;
+    let data = match &mode {
+        SearchMode::List => {
+            let mut directories = Vec::new();
+            let mut files = Vec::new();
+            let mut symlinks = Vec::new();
+            let mut other = Vec::new();
+            for item in found {
+                if let Found::List(name, kind) = item {
+                    match kind {
+                        "directory" => directories.push(name),
+                        "file" => files.push(name),
+                        "symlink" => symlinks.push(name),
+                        _ => other.push(name),
+                    }
+                }
+            }
+            json!({
+                "directories": directories,
+                "files": files,
+                "symlinks": symlinks,
+                "other": other,
+                "truncated": truncated,
+                "skipped": skipped,
+            })
+        }
+        SearchMode::Glob(_) => {
+            let paths: Vec<String> = found
+                .into_iter()
+                .filter_map(|item| match item {
+                    Found::Glob(path) => Some(path),
+                    _ => None,
+                })
+                .collect();
+            json!({"paths": paths, "truncated": truncated, "skipped": skipped})
+        }
+        SearchMode::Grep(_) => {
+            let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+            let mut index: HashMap<String, usize> = HashMap::new();
+            for item in found {
+                if let Found::Grep {
+                    path,
+                    line,
+                    text,
+                    truncated: match_truncated,
+                } = item
+                {
+                    let group = index.entry(path.clone()).or_insert_with(|| {
+                        groups.push((path.clone(), Vec::new()));
+                        groups.len() - 1
+                    });
+                    let mut value = json!({"line": line, "text": text});
+                    if match_truncated {
+                        value["truncated"] = json!(true);
+                    }
+                    groups[*group].1.push(value);
+                }
+            }
+            let results: Vec<Value> = groups
+                .into_iter()
+                .map(|(path, matches)| json!({"path": path, "matches": matches}))
+                .collect();
+            json!({"results": results, "truncated": truncated, "skipped": skipped})
+        }
+    };
+    Ok(ToolResult::success(data))
 }
 
 enum SearchMode {
@@ -317,14 +400,26 @@ enum SearchMode {
     Grep(String),
 }
 
+enum Found {
+    List(String, &'static str),
+    Glob(String),
+    Grep {
+        path: String,
+        line: u64,
+        text: String,
+        truncated: bool,
+    },
+}
+
 struct Search<'a> {
     mode: SearchMode,
     cancel: &'a CancellationToken,
-    results: Vec<Value>,
+    found: Vec<Found>,
     omitted: usize,
     visited: usize,
     bytes: usize,
     truncated: bool,
+    grep_paths: HashSet<String>,
 }
 
 impl Search<'_> {
@@ -346,7 +441,10 @@ impl Search<'_> {
         if !relative.as_os_str().is_empty() {
             match &self.mode {
                 SearchMode::List => {
-                    self.push(json!({"name":relative.to_string_lossy(),"kind":entry_kind(kind)}));
+                    self.push_found(Found::List(
+                        relative.to_string_lossy().into_owned(),
+                        entry_kind(kind),
+                    ));
                     return Ok(());
                 }
                 SearchMode::Glob(pattern)
@@ -358,7 +456,11 @@ impl Search<'_> {
                         },
                     ) =>
                 {
-                    self.push(json!({"path":relative.to_string_lossy(),"kind":entry_kind(kind)}))
+                    let mut matched = relative.to_string_lossy().into_owned();
+                    if kind.is_dir() {
+                        matched.push('/');
+                    }
+                    self.push_found(Found::Glob(matched));
                 }
                 SearchMode::Grep(_) if kind.is_file() => return self.grep(path, relative, depth),
                 _ => {}
@@ -433,6 +535,10 @@ impl Search<'_> {
             self.omitted += 1;
             return Ok(());
         }
+        let query = match &self.mode {
+            SearchMode::Grep(query) => query.clone(),
+            _ => unreachable!(),
+        };
         for (index, line) in text.lines().enumerate() {
             if self.cancel.is_cancelled() {
                 return Err(cancelled());
@@ -441,42 +547,65 @@ impl Search<'_> {
                 self.truncated = true;
                 break;
             }
-            let SearchMode::Grep(query) = &self.mode else {
-                unreachable!()
-            };
-            if let Some(found) = line.find(query) {
-                let mut end = (found + MAX_MATCH_BYTES).min(line.len());
-                while !line.is_char_boundary(end) {
-                    end -= 1;
-                }
-                self.push(json!({"path":relative.to_string_lossy(),"line":index + 1,"text":&line[found..end],
-                    "truncated": found != 0 || end != line.len()}));
+            if let Some(found) = line.find(&query) {
+                let (matched, truncated) = match_window(line, found);
+                self.push_found(Found::Grep {
+                    path: relative.to_string_lossy().into_owned(),
+                    line: index as u64 + 1,
+                    text: matched.to_owned(),
+                    truncated,
+                });
             }
         }
         Ok(())
     }
 
     fn full(&self) -> bool {
-        self.results.len() >= MAX_RESULTS
+        self.found.len() >= MAX_RESULTS
             || self.visited >= MAX_VISITED
             || self.bytes >= MAX_OUTPUT_BYTES
     }
 
-    fn push(&mut self, mut result: Value) {
-        // Unix paths can contain non-UTF-8 names. Keep the list JSON-safe.
-        if result.is_null() {
-            self.omitted += 1;
-            return;
-        }
-        let size = result.to_string().len();
+    fn push_found(&mut self, item: Found) {
+        let size = match &item {
+            Found::List(name, kind) => name.len() + kind.len() + 8,
+            Found::Glob(path) => path.len() + 4,
+            Found::Grep {
+                path, line, text, ..
+            } => {
+                let path_cost = if self.grep_paths.insert(path.clone()) {
+                    path.len() + 24
+                } else {
+                    0
+                };
+                text.len() + 24 + path_cost + line.to_string().len()
+            }
+        };
         if size > MAX_OUTPUT_BYTES.saturating_sub(self.bytes) {
             self.truncated = true;
             self.bytes = MAX_OUTPUT_BYTES;
         } else {
             self.bytes += size;
-            self.results.push(std::mem::take(&mut result));
+            self.found.push(item);
         }
     }
+}
+
+/// Keep the full line when it fits; otherwise return a bounded window around
+/// the match so a single huge line cannot dominate the output.
+fn match_window(line: &str, found: usize) -> (&str, bool) {
+    if line.len() <= MAX_MATCH_BYTES {
+        return (line, false);
+    }
+    let mut from = found.saturating_sub(160);
+    while !line.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = (from + MAX_MATCH_BYTES).min(line.len());
+    while !line.is_char_boundary(to) {
+        to -= 1;
+    }
+    (&line[from..to], true)
 }
 
 fn entry_kind(kind: fs::FileType) -> &'static str {

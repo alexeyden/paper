@@ -359,8 +359,8 @@ async fn discovers_project_instructions_and_loads_skills_on_demand() {
         .unwrap()
         .contains("PROJECT_SKILL_BODY"));
     assert_eq!(
-        result(&requests[4], "reference")["data"]["lines"][0]["text"],
-        "SUPPORT_SENTINEL"
+        result(&requests[4], "reference")["data"]["lines"],
+        "1\tSUPPORT_SENTINEL\n"
     );
     assert_eq!(result(&requests[4], "escape")["ok"], false);
     assert!(instructions(5).contains("PAPER_SKILL_BODY"));

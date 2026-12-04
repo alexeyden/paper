@@ -78,6 +78,7 @@ leaves its selection in place until you change it with `/model`.
 
 Use `/new` to start another session with the current model and account.
 Use `/new NAME` to name it or `/rename NAME` to rename the current session.
+Session pickers hide spawned subagents. Use `/agents` to find them.
 Use `/resume` to browse, or
 `/resume SESSION` to reopen one. In either session picker, select a saved
 session and press Delete. Check its name and ID, then press Enter to delete

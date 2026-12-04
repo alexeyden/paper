@@ -151,7 +151,15 @@ async fn list_sessions(client: &mut Client, limit: Option<usize>) -> Result<Vec<
     )
     .await
     .context("Timed out listing recent sessions")??;
-    let mut sessions = session_list(&reply)?;
+    Ok(picker_sessions(session_list(&reply)?, limit))
+}
+
+fn picker_sessions(mut sessions: Vec<SessionMeta>, limit: Option<usize>) -> Vec<SessionMeta> {
+    sessions.retain(|meta| {
+        meta.policy
+            .as_ref()
+            .is_none_or(|policy| policy.parent.is_none())
+    });
     if let Some(limit) = limit {
         sessions.sort_by(|a, b| {
             b.updated_at
@@ -160,7 +168,7 @@ async fn list_sessions(client: &mut Client, limit: Option<usize>) -> Result<Vec<
         });
         sessions.truncate(limit);
     }
-    Ok(sessions)
+    sessions
 }
 
 pub async fn delete_session(
@@ -460,7 +468,7 @@ async fn run(
                 Some(Command::List) => {
                     let list = timeout(Duration::from_secs(3), async {
                         let mut listing = Client::handshake().await?;
-                        session_list(&listing.call("session.list", json!({})).await?)
+                        list_sessions(&mut listing, None).await
                     }).await.unwrap_or_else(|error| Err(error.into()));
                     Message::List(list)
                 }
@@ -618,4 +626,44 @@ async fn send_record(messages: &mpsc::Sender<Message>, record: Record) -> Result
         )))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pickers_hide_children_before_limiting_and_keep_independent_forks() {
+        let session = |id, updated_at, policy| {
+            serde_json::from_value::<SessionMeta>(json!({
+                "id": id, "name": id, "cwd": "/", "model": "test", "provider": "test",
+                "status":"idle", "archived":false, "created_at":"2026-01-01T00:00:00Z",
+                "updated_at": updated_at, "policy":policy
+            }))
+            .unwrap()
+        };
+        let sessions = vec![
+            session(
+                "child",
+                "2026-01-03T00:00:00Z",
+                json!({"parent":"root","siblings":false,"tools":[]}),
+            ),
+            session("root", "2026-01-01T00:00:00Z", Value::Null),
+            session(
+                "fork",
+                "2026-01-02T00:00:00Z",
+                json!({"parent":null,"siblings":false,"tools":[]}),
+            ),
+        ];
+        for (limit, expected) in [(None, vec!["root", "fork"]), (Some(1), vec!["fork"])] {
+            let visible = picker_sessions(sessions.clone(), limit);
+            assert_eq!(
+                visible
+                    .iter()
+                    .map(|meta| meta.id.0.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
 }

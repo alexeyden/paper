@@ -243,7 +243,7 @@ pub struct KimiConfig {
 impl Default for KimiConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://api.moonshot.ai/v1".into(),
+            base_url: "https://api.kimi.ai/coding/v1".into(),
             api_key_env: "KIMI_API_KEY".into(),
             idle_timeout_secs: 120,
         }

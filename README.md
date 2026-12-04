@@ -88,17 +88,21 @@ Use `/effort` to inspect the session's reasoning effort. Set `/effort low`,
 the model default. The setting persists across daemon restarts. Kimi maps
 `medium` to `high`.
 
-For Kimi K3.1 Pro, expose `KIMI_API_KEY` to `paperd` and select the `kimi`
-provider. Paper uses `kimi/kimi-k3.1-pro` when no model is specified:
+For Kimi K3.1 Pro through a Kimi Pro/Coding subscription, expose
+`KIMI_API_KEY` to `paperd` and select the `kimi` provider. Paper uses
+`kimi/k3.1-pro` when no model is specified:
 
 ```sh
 export KIMI_API_KEY=...
 paper --provider kimi -p 'Summarize the README'
 ```
 
-The default endpoint is `https://api.moonshot.ai/v1`. Set `base_url` and
-`api_key_env` under `[providers.kimi]` to override them. Restart a running
-daemon after changing its environment or provider configuration.
+The default endpoint is `https://api.kimi.ai/coding/v1`. Use
+`https://api.kimi.com/coding/v1` for the domestic Kimi console. For the
+pay-as-you-go developer API, set `base_url = "https://api.moonshot.ai/v1"`
+under `[providers.kimi]` and select `kimi/kimi-k3.1-pro` explicitly.
+`api_key_env` is configurable in the same section. Restart a running daemon
+after changing its environment or provider configuration.
 
 Before upgrading, stop the old daemon and back up the entire Paper state
 and configuration directories together. The state directory contains

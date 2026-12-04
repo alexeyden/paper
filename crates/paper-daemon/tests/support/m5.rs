@@ -256,7 +256,7 @@ async fn kimi_pro_defaults_and_replays_reasoning_with_tool_history() {
     let resolved = client
         .call("session.resolve", json!({"session_id":id}))
         .await;
-    assert_eq!(resolved["result"]["model"], "kimi/kimi-k3.1-pro");
+    assert_eq!(resolved["result"]["model"], "kimi/k3.1-pro");
     assert_eq!(resolved["result"]["route"]["provider"], "kimi");
     let effort = client
         .call("session.effort", json!({"session_id":id,"effort":"medium"}))
@@ -305,7 +305,7 @@ async fn kimi_pro_defaults_and_replays_reasoning_with_tool_history() {
     assert_eq!(requests.len(), 3);
     assert!(requests
         .iter()
-        .all(|request| request["model"] == "kimi-k3.1-pro"));
+        .all(|request| request["model"] == "k3.1-pro"));
     assert!(requests[..2]
         .iter()
         .all(|request| request["reasoning_effort"] == "high"));

@@ -236,12 +236,13 @@ Paper is intended to be open source, so it can use OpenAI's **Sign in with ChatG
 
 ### 8.6 Kimi
 
-- Endpoint: `POST https://api.moonshot.ai/v1/chat/completions` (OpenAI-compatible).
+- Default endpoint: `POST https://api.kimi.ai/coding/v1/chat/completions` for Kimi Pro/Coding subscriptions (OpenAI-compatible). Use `https://api.kimi.com/coding/v1` for the domestic console.
 - Auth: `Authorization: Bearer $KIMI_API_KEY`.
-- Default model: `kimi-k3.1-pro`; selecting the `kimi` provider without a model chooses it.
+- Default model: `k3.1-pro`; selecting the `kimi` provider without a model chooses it.
+- For the pay-as-you-go developer API, configure `https://api.moonshot.ai/v1` and select `kimi/kimi-k3.1-pro` explicitly.
 - Reasoning content and tool calls use the shared chat-completions adapter and are replayed in subsequent tool rounds.
 - Explicit session effort is sent as top-level `reasoning_effort` (`low`, `high`, or `max`). Paper maps the shared `medium` setting to `high`; omission uses Kimi's default.
-- Prefix caching is automatic and needs no session cache key. Its default TTL is 5 minutes; cached usage is read from `usage.prompt_tokens_details.cached_tokens`.
+- Cached usage is normalized from `usage.prompt_tokens_details.cached_tokens` when returned. Developer-platform prefix caching is automatic and needs no session cache key.
 - The base URL and credential environment variable are configurable under `[providers.kimi]`.
 
 ### 8.7 Routing and cost policy
@@ -837,7 +838,7 @@ api_key_env = "OPENAI_API_KEY"
 auth = "api_key" # or "chatgpt_plan"
 
 [providers.kimi]
-base_url = "https://api.moonshot.ai/v1"
+base_url = "https://api.kimi.ai/coding/v1"
 api_key_env = "KIMI_API_KEY"
 
 [ui]
@@ -1001,7 +1002,8 @@ fail or overspend:
 
 ### Kimi
 
-- K3.1 Pro API quickstart: <https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart>
+- Kimi Pro/Coding subscriptions: <https://www.kimi.com/code/docs/>
+- K3.1 Pro developer API quickstart: <https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart>
 - Codex integration: <https://platform.kimi.ai/docs/guide/codex-kimi>
 
 ### Claude Code (semantics reference)
@@ -1056,7 +1058,7 @@ Paper does **not** use Codex's ChatGPT backend. This is only for using Codex int
 | 2026-11-28 | No PRT/VSS; `vsd` handles terminal persistence. |
 | 2026-11-28 | Daemon-first; background sessions. |
 | 2026-11-28 | GPT + DeepSeek providers. |
-| 2026-12-04 | Kimi K3.1 Pro through the API-key chat-completions provider. |
+| 2026-12-04 | Kimi Pro/Coding subscription defaults, with the developer API available as an override. |
 | 2026-12-04 | Per-session `/effort` with provider-specific request mapping. |
 | 2026-11-28 | Subagents + inter-session messaging are first-class. |
 | 2026-11-28 | Paper style: minimal paper, collapsible blocks, slight shadows. |

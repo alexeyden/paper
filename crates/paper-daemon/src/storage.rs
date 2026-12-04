@@ -272,6 +272,7 @@ impl Stored {
                             .name()
                             .into(),
                         route: route.clone().unwrap_or_default(),
+                        effort: Default::default(),
                         status: Status::Idle,
                         archived: false,
                         created_at: record.at,
@@ -820,6 +821,7 @@ fn project(meta: &mut SessionMeta, record: &Record) {
             meta.route.clone_from(&selection.route);
             meta.provider = selection.route.provider.name().into();
         }
+        Event::SessionEffort(effort) => meta.effort = *effort,
         Event::SessionArchive { archived } => meta.archived = *archived,
         Event::SessionForked(provenance) => {
             meta.provenance = Some(provenance.clone());

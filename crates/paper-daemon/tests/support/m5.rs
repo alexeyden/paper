@@ -224,6 +224,7 @@ async fn kimi_pro_defaults_and_replays_reasoning_with_tool_history() {
             ) + &done("tool_calls"),
         ),
         Response::Stream(choice(json!({"content":"Kimi Pro"}), None) + &cached_done),
+        Response::Stream(choice(json!({"content":"Default effort"}), None) + &done("stop")),
     ])
     .await;
     let env = Env::new();
@@ -257,6 +258,10 @@ async fn kimi_pro_defaults_and_replays_reasoning_with_tool_history() {
         .await;
     assert_eq!(resolved["result"]["model"], "kimi/kimi-k3.1-pro");
     assert_eq!(resolved["result"]["route"]["provider"], "kimi");
+    let effort = client
+        .call("session.effort", json!({"session_id":id,"effort":"medium"}))
+        .await;
+    assert_eq!(effort["result"]["effort"], "medium", "{effort}");
 
     let turn = prompt(&mut client, &id, "Edit with Kimi").await;
     assert!(matches!(
@@ -273,11 +278,38 @@ async fn kimi_pro_defaults_and_replays_reasoning_with_tool_history() {
     ));
     stop(process).await;
 
+    let process = env
+        .command(daemon_binary())
+        .env("M5_FIXTURE_KEY", TEST_KEY)
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let info = client.call("session.info", json!({"session_id":id})).await;
+    assert_eq!(info["result"]["session"]["effort"], "medium", "{info}");
+    let reset = client
+        .call(
+            "session.effort",
+            json!({"session_id":id,"effort":"default"}),
+        )
+        .await;
+    assert_eq!(reset["result"]["effort"], "default", "{reset}");
+    let turn = prompt(&mut client, &id, "Use the provider default").await;
+    assert!(matches!(
+        terminal(&env, &id, &turn).await.event,
+        Event::TurnCompleted(_)
+    ));
+    stop(process).await;
+
     let requests = requests.await.unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert!(requests
         .iter()
         .all(|request| request["model"] == "kimi-k3.1-pro"));
+    assert!(requests[..2]
+        .iter()
+        .all(|request| request["reasoning_effort"] == "high"));
+    assert!(requests[2].get("reasoning_effort").is_none());
     assert_eq!(requests[0]["stream_options"]["include_usage"], true);
     let assistant = requests[1]["messages"]
         .as_array()

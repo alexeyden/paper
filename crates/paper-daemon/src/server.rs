@@ -1284,8 +1284,8 @@ impl Connection {
             }
             "agent.list" | "agent.send" | "agent.claim" | "agent.release" | "agent.spawn"
             | "agent.wait" | "schedule.list" | "schedule.create" | "schedule.delete"
-            | "schedule.wake" | "session.info" | "session.model" | "session.goal"
-            | "session.rename" | "shell.monitor" | "skill.list" => {
+            | "schedule.wake" | "session.info" | "session.model" | "session.effort"
+            | "session.goal" | "session.rename" | "shell.monitor" | "skill.list" => {
                 let mut args = request.params;
                 let id = args
                     .as_object_mut()

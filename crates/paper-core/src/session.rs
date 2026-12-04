@@ -10,6 +10,8 @@ pub struct SessionMeta {
     pub model: String,
     #[serde(default)]
     pub route: crate::route::Route,
+    #[serde(default)]
+    pub effort: crate::route::Effort,
     pub provider: String,
     pub status: Status,
     pub archived: bool,

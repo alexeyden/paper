@@ -4,7 +4,12 @@ use crate::{
     CompletionRequest, EventStream, Message, ProviderEvent, StopReason,
 };
 use anyhow::{bail, ensure, Context, Result};
-use paper_core::{event::Usage, ids::ToolCallId, route::ProviderId, tool::ToolCall};
+use paper_core::{
+    event::Usage,
+    ids::ToolCallId,
+    route::{Effort, ProviderId},
+    tool::ToolCall,
+};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -126,10 +131,13 @@ impl ChatCompletions {
             .model
             .strip_prefix(&prefix)
             .unwrap_or(&request.model);
-        let body = json!({
+        let mut body = json!({
             "model":model, "messages":messages, "tools":tools, "stream":true,
             "stream_options":{"include_usage":true}
         });
+        if let Some(effort) = request.effort.and_then(Effort::explicit) {
+            body["reasoning_effort"] = json!(wire_effort(self.provider, effort));
+        }
         let mut response = self.connect(&body, &cancel).await?;
         let idle_timeout = self.idle_timeout;
         let label = self.label;
@@ -215,6 +223,13 @@ fn wire_message(message: &Message) -> Value {
         Message::Tool { call, result } => json!({
             "role":"tool","tool_call_id":call.id, "content":serde_json::to_string(result).expect("serializable result")
         }),
+    }
+}
+
+fn wire_effort(provider: ProviderId, effort: Effort) -> &'static str {
+    match (provider, effort) {
+        (ProviderId::Kimi, Effort::Medium) => "high",
+        _ => effort.name(),
     }
 }
 
@@ -361,5 +376,21 @@ impl Calls {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_mapping_preserves_deepseek_and_maps_kimi_medium() {
+        for effort in [Effort::Low, Effort::Medium, Effort::High, Effort::Max] {
+            assert_eq!(wire_effort(ProviderId::Deepseek, effort), effort.name());
+        }
+        assert_eq!(wire_effort(ProviderId::Kimi, Effort::Low), "low");
+        assert_eq!(wire_effort(ProviderId::Kimi, Effort::Medium), "high");
+        assert_eq!(wire_effort(ProviderId::Kimi, Effort::High), "high");
+        assert_eq!(wire_effort(ProviderId::Kimi, Effort::Max), "max");
     }
 }

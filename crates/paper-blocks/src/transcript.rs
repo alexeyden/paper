@@ -661,6 +661,7 @@ impl Transcript {
             | Event::GoalRequestStarted { .. }
             | Event::QuestionContinued {}
             | Event::SessionMetadata { .. }
+            | Event::SessionEffort(_)
             | Event::SessionForked(_)
             | Event::RoundCommitted { .. }
             | Event::OpenAiReplay { .. }

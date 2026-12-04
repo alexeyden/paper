@@ -107,6 +107,23 @@ impl Session {
                 self.append(turn, Event::TodoChanged { version: 1, items })?;
                 Ok(json!({"items":self.stored.todos()}))
             }
+            "session.effort" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Request {
+                    effort: Option<paper_core::route::Effort>,
+                }
+                let Request { effort } = serde_json::from_value(args).map_err(invalid)?;
+                if let Some(effort) = effort {
+                    if self.active_id().is_some() || self.stored.waiting().is_some() {
+                        return Err(invalid("Effort changes require an idle session"));
+                    }
+                    if effort != self.stored.meta.effort {
+                        self.append(None, Event::SessionEffort(effort))?;
+                    }
+                }
+                Ok(json!({"effort": self.stored.meta.effort}))
+            }
             "session.model" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]

@@ -19,6 +19,7 @@ pub fn deepseek_tool_name(name: &str) -> String {
 use futures_util::Stream;
 use paper_core::{
     event::Usage,
+    route::Effort,
     tool::{ToolCall, ToolDefinition, ToolResult},
 };
 use std::pin::Pin;
@@ -45,6 +46,8 @@ pub struct CompletionRequest {
     pub history: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
     pub model: String,
+    /// Reasoning depth. None preserves the selected model's default.
+    pub effort: Option<Effort>,
     /// Stable key for provider prompt caching. Plan endpoints key their cache
     /// by conversation; a session-stable value raises the cache hit rate.
     pub cache_key: Option<String>,

@@ -76,6 +76,12 @@ API key uses the provider's API billing. Continue with ChatGPT uses the
 selected ChatGPT plan account. Signing in during an existing session
 leaves its selection in place until you change it with `/model`.
 
+Use `/effort` to show the session's reasoning effort. Set it with `/effort low`,
+`/effort medium`, `/effort high`, or `/effort max`; `/effort default` restores
+the model's default. The setting is saved with the session and changes require
+an idle session. Kimi maps `medium` to its supported `high` level. Other models
+may reject levels they do not support.
+
 ## Sessions and agents
 
 Use `/new` to start another session with the current model and account.

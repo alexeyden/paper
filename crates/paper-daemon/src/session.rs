@@ -1192,6 +1192,7 @@ impl Session {
             session_dir: self.stored.journal.directory().to_owned(),
             model: self.stored.meta.model.clone(),
             selection: self.stored.meta.selection(),
+            effort: self.stored.meta.effort.explicit(),
             price: (self.stored.meta.route.auth == AuthMode::ApiKey)
                 .then(|| self.settings.pricing.get(&self.stored.meta.model))
                 .flatten()
@@ -1375,6 +1376,7 @@ impl Session {
                 | Event::TurnCompleted(_)
                 | Event::TurnFailed(_)
                 | Event::SessionSelection(_)
+                | Event::SessionEffort(_)
                 | Event::SessionMetadata { .. }
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {
@@ -1398,6 +1400,7 @@ impl Session {
                 | Event::QuestionContinued {}
                 | Event::TurnFailed(_)
                 | Event::SessionSelection(_)
+                | Event::SessionEffort(_)
                 | Event::SessionMetadata { .. }
                 | Event::SessionArchive { .. }
                 | Event::SessionStatus {

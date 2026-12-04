@@ -10,7 +10,7 @@ use paper_core::{
     event::{Event, FailureKind, Outcome, RoundTool, Terminal},
     ids::{GoalId, QuestionId, ToolCallId, TurnId},
     question::{AskRequest, WaitingQuestion},
-    route::AuthMode,
+    route::{AuthMode, Effort},
     tool::{ToolCall, ToolResult},
     work::Goal,
 };
@@ -45,6 +45,7 @@ pub(crate) struct Worker {
     pub session_dir: PathBuf,
     pub model: String,
     pub selection: paper_core::route::Selection,
+    pub effort: Option<Effort>,
     pub price: Option<paper_core::config::ModelPrice>,
     pub max_steps: usize,
     pub context_window: usize,
@@ -1114,6 +1115,7 @@ impl Worker {
                     .filter(|t| self.permits(t.name))
                     .collect(),
                 model: self.model.clone(),
+                effort: self.effort,
                 cache_key: None,
             }
         };
@@ -1127,6 +1129,7 @@ impl Worker {
                 history: Vec::new(),
                 tools: Vec::new(),
                 model: self.model.clone(),
+                effort: self.effort,
                 cache_key: None,
             };
             if let Some(previous) = memory.as_ref() {

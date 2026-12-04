@@ -176,13 +176,14 @@ pub trait Provider {
 }
 ```
 
-`CompletionRequest` contains the system/developer instructions, the full input history, tool definitions, model, reasoning effort, and provider-specific options.
+`CompletionRequest` contains the system/developer instructions, the full input history, tool definitions, model, optional reasoning effort, and provider-specific options. `/effort` reads or changes the per-session setting (`default`, `low`, `medium`, `high`, or `max`). Explicit values are journaled as `session.effort`; `default` omits the provider field. Changes require an idle session and survive daemon restart and fork.
 
 ### 8.3 OpenAI — API key
 
 - Endpoint: `POST https://api.openai.com/v1/responses`
 - Auth: `Authorization: Bearer $OPENAI_API_KEY`
 - Default model: `gpt-6.1-sol` for hard tasks, `gpt-6-luna` for cheap work.
+- Explicit session effort is sent as `reasoning.effort`; supported values and defaults remain model-dependent and server-validated.
 - Full Responses API surface is available: `previous_response_id`, `temperature`, `max_output_tokens`, hosted tools, etc.
 - Billing is separate from ChatGPT Pro. The API key is stored outside the global shell environment (see §17).
 
@@ -231,6 +232,7 @@ Paper is intended to be open source, so it can use OpenAI's **Sign in with ChatG
   - `deepseek-v4-pro` — DeepSeek V4 Pro; harder reasoning.
 - Peak/off-peak pricing; cache hits are extremely cheap. Use off-peak for long jobs.
 - Thinking mode is supported; reasoning content is normalized into `ReasoningDelta`.
+- Explicit session effort is sent as top-level `reasoning_effort`. DeepSeek accepts the shared level names and maps `medium` to `high`; omission uses its default.
 
 ### 8.6 Kimi
 
@@ -238,6 +240,7 @@ Paper is intended to be open source, so it can use OpenAI's **Sign in with ChatG
 - Auth: `Authorization: Bearer $KIMI_API_KEY`.
 - Default model: `kimi-k3.1-pro`; selecting the `kimi` provider without a model chooses it.
 - Reasoning content and tool calls use the shared chat-completions adapter and are replayed in subsequent tool rounds.
+- Explicit session effort is sent as top-level `reasoning_effort` (`low`, `high`, or `max`). Paper maps the shared `medium` setting to `high`; omission uses Kimi's default.
 - Prefix caching is automatic and needs no session cache key. Its default TTL is 5 minutes; cached usage is read from `usage.prompt_tokens_details.cached_tokens`.
 - The base URL and credential environment variable are configurable under `[providers.kimi]`.
 
@@ -692,7 +695,7 @@ Shadows:
 - History, slash commands, `@agent` mentions, `@file` completion.
 - VGE caret; no reliance on the terminal cursor.
 - `Esc` cancels the active turn; `Ctrl-C` twice exits.
-- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
+- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/effort`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
 
 ### 14.8 Modals
 
@@ -1054,6 +1057,7 @@ Paper does **not** use Codex's ChatGPT backend. This is only for using Codex int
 | 2026-11-28 | Daemon-first; background sessions. |
 | 2026-11-28 | GPT + DeepSeek providers. |
 | 2026-12-04 | Kimi K3.1 Pro through the API-key chat-completions provider. |
+| 2026-12-04 | Per-session `/effort` with provider-specific request mapping. |
 | 2026-11-28 | Subagents + inter-session messaging are first-class. |
 | 2026-11-28 | Paper style: minimal paper, collapsible blocks, slight shadows. |
 

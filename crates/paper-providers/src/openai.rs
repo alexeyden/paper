@@ -255,6 +255,9 @@ fn request_body(request: &CompletionRequest, plan: bool) -> Result<Value> {
         "input":wire_input(&request.history, &request.model, plan), "tools":tools,
         "stream":true, "store":false, "include":["reasoning.encrypted_content"],
     });
+    if let Some(effort) = request.effort.and_then(paper_core::route::Effort::explicit) {
+        body["reasoning"] = json!({"effort": effort.name()});
+    }
     if let Some(key) = request.cache_key.as_deref().filter(|key| !key.is_empty()) {
         body["prompt_cache_key"] = json!(key);
     }
@@ -402,6 +405,7 @@ mod tests {
             instructions: "Use workspace tools".into(),
             model: "openai/gpt-fixture".into(),
             history: vec![Message::User("Ask".into())],
+            effort: None,
             cache_key: None,
             tools: vec![ToolDefinition {
                 name: "ask.user",
@@ -437,6 +441,7 @@ mod tests {
             instructions: "x".into(),
             model: "openai/gpt-fixture".into(),
             history: vec![Message::User("hi".into())],
+            effort: None,
             cache_key: Some("ses_fixture".into()),
             tools: Vec::new(),
         };
@@ -448,6 +453,30 @@ mod tests {
         };
         let body = request_body(&request, false).unwrap();
         assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn effort_is_nested_for_key_and_plan_and_default_is_omitted() {
+        let request = CompletionRequest {
+            instructions: "x".into(),
+            model: "openai/gpt-fixture".into(),
+            history: vec![Message::User("hi".into())],
+            effort: Some(paper_core::route::Effort::High),
+            cache_key: None,
+            tools: Vec::new(),
+        };
+        for plan in [false, true] {
+            let body = request_body(&request, plan).unwrap();
+            assert_eq!(body["reasoning"]["effort"], "high");
+        }
+        let request = CompletionRequest {
+            effort: Some(paper_core::route::Effort::Default),
+            ..request
+        };
+        assert!(request_body(&request, false)
+            .unwrap()
+            .get("reasoning")
+            .is_none());
     }
 
     #[test]

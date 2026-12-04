@@ -174,6 +174,8 @@ pub enum Event {
     SessionMetadata { name: String, provider: String },
     #[serde(rename = "session.selection")]
     SessionSelection(crate::route::Selection),
+    #[serde(rename = "session.effort")]
+    SessionEffort(crate::route::Effort),
     #[serde(rename = "session.archive")]
     SessionArchive { archived: bool },
     #[serde(rename = "session.forked")]

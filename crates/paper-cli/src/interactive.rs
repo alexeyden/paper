@@ -1222,6 +1222,13 @@ impl App {
             });
         } else if method == "session.rename" {
             self.notice = Some(format!("Renamed session to {}", str_field(&value, "name")));
+        } else if method == "session.effort" {
+            let effort = str_field(&value, "effort");
+            self.notice = Some(if effort == "default" {
+                "Reasoning effort: provider default".into()
+            } else {
+                format!("Reasoning effort: {effort}")
+            });
         } else if method == "session.model" {
             self.notice = Some(format!(
                 "Selected {}",
@@ -3022,6 +3029,10 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
                 "Use /auth status, /auth login [ACCOUNT], /auth logout [ACCOUNT] or /auth cancel",
             ),
         },
+        "/effort" if tail.is_empty() => Ok(("session.effort", json!({}))),
+        "/effort" => paper_core::route::Effort::parse(tail)
+            .map(|effort| ("session.effort", json!({"effort":effort})))
+            .map_err(|_| "Use /effort [default|low|medium|high|max]"),
         "/model" if tail.starts_with("task ") => Ok((
             "session.model",
             json!({"task_class":tail[5..].trim().replace('-', "_")}),
@@ -3096,6 +3107,27 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod effort_command_tests {
+    use super::*;
+
+    #[test]
+    fn effort_command_reads_sets_and_resets() {
+        let (method, args) = background_command("/effort").unwrap().unwrap();
+        assert_eq!(method, "session.effort");
+        assert_eq!(args, json!({}));
+        for level in ["default", "low", "medium", "high", "max"] {
+            let (method, args) = background_command(&format!("/effort {level}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(method, "session.effort");
+            assert_eq!(args["effort"], level);
+        }
+        assert!(background_command("/effort extreme").unwrap().is_err());
+        assert!(background_command("/effort high now").unwrap().is_err());
+    }
 }
 
 const DIALOG_BODY_Y: f32 = 1.5;

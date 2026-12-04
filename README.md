@@ -83,6 +83,11 @@ New defaults apply when creating sessions. Existing sessions keep their saved
 billing and model selection. Use `/model` to change those settings and
 `/login` or `paper auth login` for credentials.
 
+Use `/effort` to inspect the session's reasoning effort. Set `/effort low`,
+`/effort medium`, `/effort high`, or `/effort max`; `/effort default` restores
+the model default. The setting persists across daemon restarts. Kimi maps
+`medium` to `high`.
+
 For Kimi K3.1 Pro, expose `KIMI_API_KEY` to `paperd` and select the `kimi`
 provider. Paper uses `kimi/kimi-k3.1-pro` when no model is specified:
 

@@ -2,7 +2,7 @@
 
 **Veter is the wind. Paper is the sheet.**
 
-Paper is an open-source, local-first AI agent harness for [Veter](https://github.com/alexeyden/veter). It is a Claude-like CLI that renders its conversation as a paper-like sheet through VGE, backed by a long-lived session daemon. It supports GPT and DeepSeek models, background sessions, durable scheduling, and first-class inter-session messaging with subagents.
+Paper is an open-source, local-first AI agent harness for [Veter](https://github.com/alexeyden/veter). It is a Claude-like CLI that renders its conversation as a paper-like sheet through VGE, backed by a long-lived session daemon. It supports GPT, DeepSeek, and Kimi K3.1 Pro models, background sessions, durable scheduling, and first-class inter-session messaging with subagents.
 
 **Status:** Linux sessions in Veter and headless turns support detach, restart, resume, and fork. See the [specification](docs/spec.md) and [long-term implementation plan](docs/implementation-plan.md).
 
@@ -23,8 +23,8 @@ paper
 Run the last command in Veter, from the directory you want Paper to work in.
 Paper starts `paperd` automatically if needed.
 Type `/help` to read the [built-in manual](docs/help.md) and `/login` to choose
-ChatGPT plan sign-in or enter an API key. Pick a model and review the billing
-mode before submitting your first prompt.
+ChatGPT plan sign-in or enter an OpenAI, DeepSeek, or Kimi API key. Pick a model
+and review the billing mode before submitting your first prompt.
 
 `make install PREFIX="$HOME/my tools"` installs both executables in
 `$HOME/my tools/bin`. You can override `BINDIR`, stage under `DESTDIR`, or
@@ -83,6 +83,18 @@ New defaults apply when creating sessions. Existing sessions keep their saved
 billing and model selection. Use `/model` to change those settings and
 `/login` or `paper auth login` for credentials.
 
+For Kimi K3.1 Pro, expose `KIMI_API_KEY` to `paperd` and select the `kimi`
+provider. Paper uses `kimi/kimi-k3.1-pro` when no model is specified:
+
+```sh
+export KIMI_API_KEY=...
+paper --provider kimi -p 'Summarize the README'
+```
+
+The default endpoint is `https://api.moonshot.ai/v1`. Set `base_url` and
+`api_key_env` under `[providers.kimi]` to override them. Restart a running
+daemon after changing its environment or provider configuration.
+
 Before upgrading, stop the old daemon and back up the entire Paper state
 and configuration directories together. The state directory contains
 journals, session views, and the database for pending work. The config
@@ -124,7 +136,7 @@ See the [M3 validation notes](docs/m3-validation.md) for clock behavior, recover
 - `paper` — the CLI and VGE sheet
 - `paperd` — the session daemon
 - `paper-ui` — independent sheet/block UI framework
-- `paper-providers` — OpenAI, OpenAI ChatGPT plan (SIWC OAuth), DeepSeek
+- `paper-providers` — OpenAI, OpenAI ChatGPT plan (SIWC OAuth), DeepSeek, Kimi
 - `paper-tools` — files, shell, web, questions, todos, scheduling, agents
 - `paper-session` — event log and persistence
 

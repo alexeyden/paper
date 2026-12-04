@@ -208,6 +208,88 @@ async fn dual_provider_restarts_waiting_with_ordered_stateless_tool_history() {
 }
 
 #[tokio::test]
+async fn kimi_pro_defaults_and_replays_reasoning_with_tool_history() {
+    let cached_done = frame(json!({
+        "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,
+            "prompt_tokens_details":{"cached_tokens":6,"cache_write_tokens":4}}
+    })) + "data: [DONE]\r\n\r\n";
+    let (kimi, requests) = mock(vec![
+        Response::Stream(
+            choice(
+                json!({"reasoning_content":"Kimi reasoning","tool_calls":[
+                    fragment(0, Some("edit"), Some("fs_edit"), r#"{"path":"note.txt","old_string":"draft","new_string":"ready"}"#)
+                ]}),
+                None,
+            ) + &done("tool_calls"),
+        ),
+        Response::Stream(choice(json!({"content":"Kimi Pro"}), None) + &cached_done),
+    ])
+    .await;
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(
+        env.config.join("paper/config.toml"),
+        format!("[providers.kimi]\nbase_url = {kimi:?}\napi_key_env = 'M5_FIXTURE_KEY'\n"),
+    )
+    .unwrap();
+    let process = env
+        .command(daemon_binary())
+        .env("M5_FIXTURE_KEY", TEST_KEY)
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+
+    let status = client.call("auth.status", json!({})).await;
+    assert!(status["result"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|provider| provider["id"] == "kimi" && provider["configured"] == true));
+    let created = client
+        .call("session.create", json!({"cwd":env.cwd,"provider":"kimi"}))
+        .await;
+    let id = created["result"]["session_id"].clone();
+    assert!(id.is_string(), "{created}");
+    let resolved = client
+        .call("session.resolve", json!({"session_id":id}))
+        .await;
+    assert_eq!(resolved["result"]["model"], "kimi/kimi-k3.1-pro");
+    assert_eq!(resolved["result"]["route"]["provider"], "kimi");
+
+    let turn = prompt(&mut client, &id, "Edit with Kimi").await;
+    assert!(matches!(
+        terminal(&env, &id, &turn).await.event,
+        Event::TurnCompleted(_)
+    ));
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("note.txt")).unwrap(),
+        "ready\n"
+    );
+    let records = Journal::read_path_after(&m3::journal_path(&env, &id), 0).unwrap();
+    assert!(records.iter().any(
+        |record| matches!(&record.event, Event::Usage(usage) if usage.cached_input_tokens == Some(6))
+    ));
+    stop(process).await;
+
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request["model"] == "kimi-k3.1-pro"));
+    assert_eq!(requests[0]["stream_options"]["include_usage"], true);
+    let assistant = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant["reasoning_content"], "Kimi reasoning");
+    assert_eq!(assistant["tool_calls"][0]["id"], "edit");
+}
+
+#[tokio::test]
 async fn incomplete_responses_preserve_text_and_report_typed_failure() {
     let partial = frame(json!({"type":"response.output_text.delta","delta":"Partial text"}))
         + &frame(

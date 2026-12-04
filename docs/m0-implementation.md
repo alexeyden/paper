@@ -71,9 +71,9 @@ For each accepted prompt, append the prompt and turn start, then run at most 50 
 
 ## 5. Connect the DeepSeek adapter
 
-Load provider URL and model from §16.3 config, using the §8.5–8.6 DeepSeek defaults. Resolve the configured API-key environment variable inside paperd. Use a local HTTP server in tests. Verify the documented endpoint, model alias and wire fields against the service before the live check.
+Load provider URL and model from §16.3 config, using the DeepSeek defaults in §8.5 and §8.7. Resolve the configured API-key environment variable inside paperd. Use a local HTTP server in tests. Verify the documented endpoint, model alias and wire fields against the service before the live check.
 
-Implement the OpenAI-compatible streaming chat adapter. Parse SSE across arbitrary HTTP chunk boundaries. Track tool-call fragments by choice and call index and assemble the ID, function name and argument text before emitting a normalized call. Map reasoning, text, usage, stop reasons, protocol errors and stream termination. Preserve assistant/tool message ordering and reasoning fields required for subsequent DeepSeek tool rounds. Apply schema sanitization on request construction per §8.7. For unsupported constructs that cannot be rewritten faithfully, report a deterministic schema error identifying the tool.
+Implement the OpenAI-compatible streaming chat adapter. Parse SSE across arbitrary HTTP chunk boundaries. Track tool-call fragments by choice and call index and assemble the ID, function name and argument text before emitting a normalized call. Map reasoning, text, usage, stop reasons, protocol errors and stream termination. Preserve assistant/tool message ordering and reasoning fields required for subsequent DeepSeek tool rounds. Apply schema sanitization on request construction per §8.8. For unsupported constructs that cannot be rewritten faithfully, report a deterministic schema error identifying the tool.
 
 Enforce configurable stream idle timeout and cancellation during connection, streaming and backoff. Retry eligible 429/5xx responses with exponential backoff and jitter up to three total attempts. Once a response has exposed deltas, surface stream failure with partial output preserved. Keep authorization and raw HTTP dumps out of errors.
 

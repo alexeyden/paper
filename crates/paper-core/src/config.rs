@@ -211,6 +211,7 @@ impl ContextLimits {
 pub struct Providers {
     pub deepseek: DeepSeekConfig,
     pub openai: OpenAiConfig,
+    pub kimi: KimiConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +227,24 @@ impl Default for DeepSeekConfig {
         Self {
             base_url: "https://api.deepseek.com".into(),
             api_key_env: "DEEPSEEK_API_KEY".into(),
+            idle_timeout_secs: 120,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct KimiConfig {
+    pub base_url: String,
+    pub api_key_env: String,
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for KimiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.moonshot.ai/v1".into(),
+            api_key_env: "KIMI_API_KEY".into(),
             idle_timeout_secs: 120,
         }
     }
@@ -304,7 +323,7 @@ impl Config {
     pub fn selection(&self) -> Result<Selection> {
         let provider = ProviderId::parse(&self.defaults.provider)?;
         let auth = match provider {
-            ProviderId::Deepseek => AuthMode::ApiKey,
+            ProviderId::Deepseek | ProviderId::Kimi => AuthMode::ApiKey,
             ProviderId::Openai => self.providers.openai.auth,
         };
         let base = Selection {
@@ -403,6 +422,10 @@ impl Config {
             (
                 &config.providers.openai.api_key_env,
                 config.providers.openai.idle_timeout_secs,
+            ),
+            (
+                &config.providers.kimi.api_key_env,
+                config.providers.kimi.idle_timeout_secs,
             ),
         ] {
             ensure!(timeout > 0, "idle_timeout_secs must be positive");

@@ -253,6 +253,10 @@ impl Settings {
                     &self.provider_configs.openai,
                     key,
                 )?)),
+                ProviderId::Kimi => Ok(Arc::new(paper_providers::Kimi::new(
+                    &self.provider_configs.kimi,
+                    Some(key),
+                )?)),
             };
         }
         self.providers.get(&route.provider).cloned().ok_or_else(|| {

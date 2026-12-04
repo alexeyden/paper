@@ -7,6 +7,7 @@ pub enum ProviderId {
     #[default]
     Deepseek,
     Openai,
+    Kimi,
 }
 
 impl ProviderId {
@@ -14,6 +15,7 @@ impl ProviderId {
         match name {
             "deepseek" => Ok(Self::Deepseek),
             "openai" => Ok(Self::Openai),
+            "kimi" => Ok(Self::Kimi),
             _ => anyhow::bail!("Unsupported provider"),
         }
     }
@@ -22,6 +24,7 @@ impl ProviderId {
         match self {
             Self::Deepseek => "deepseek",
             Self::Openai => "openai",
+            Self::Kimi => "kimi",
         }
     }
 }
@@ -110,6 +113,7 @@ impl Selection {
         let model = model
             .or_else(|| (selected == base.route.provider).then_some(base.model.as_str()))
             .or_else(|| (selected == ProviderId::Deepseek).then_some("deepseek-flash"))
+            .or_else(|| (selected == ProviderId::Kimi).then_some("kimi-k3.1-pro"))
             .context("Specify a model for the selected provider")?;
         let slug = model.split_once('/').map_or(model, |(_, slug)| slug);
         ensure!(

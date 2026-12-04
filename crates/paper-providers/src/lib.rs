@@ -1,5 +1,7 @@
+mod chat;
 mod deepseek;
 mod http;
+mod kimi;
 mod openai;
 mod sse;
 
@@ -7,8 +9,9 @@ pub use openai::OpenAi;
 mod schema;
 
 pub use deepseek::DeepSeek;
+pub use kimi::Kimi;
 
-/// The tool name exposed in DeepSeek requests.
+/// The tool name exposed in chat-completions requests.
 pub fn deepseek_tool_name(name: &str) -> String {
     schema::wire_name(name)
 }

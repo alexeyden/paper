@@ -10,7 +10,7 @@
 
 ## 1. Summary
 
-Paper is an open-source, local-first AI agent harness for [Veter](../veter). It is a Claude-like CLI that renders its conversation as a **paper-like sheet** using the VGE protocol, backed by a long-lived **session daemon** (`paperd`). It supports GPT and DeepSeek models, background sessions, durable scheduling, and first-class inter-session messaging and subagents.
+Paper is an open-source, local-first AI agent harness for [Veter](../veter). It is a Claude-like CLI that renders its conversation as a **paper-like sheet** using the VGE protocol, backed by a long-lived **session daemon** (`paperd`). It supports GPT, DeepSeek, and Kimi K3.1 Pro models, background sessions, durable scheduling, and first-class inter-session messaging and subagents.
 
 Paper is designed for a single technical user who runs many parallel agent sessions, often against the same repositories, and wants them to coordinate directly instead of through copy-paste.
 
@@ -24,7 +24,7 @@ Paper is designed for a single technical user who runs many parallel agent sessi
 - **No interactive permission prompts.** Trusted-workspace model.
 - Standard tools: file editing, shell, web fetch/search, user questions, todos, scheduling (session cron, one-shots, monitors, long-horizon work).
 - **Subagents and inter-session messaging as a first-class feature**, including discovery of other sessions and awareness of overlapping file work.
-- **GPT and DeepSeek** providers, including OpenAI's sanctioned ChatGPT plan usage for open-source apps.
+- **GPT, DeepSeek, and Kimi** providers, including OpenAI's sanctioned ChatGPT plan usage for open-source apps.
 - **Open source from day one.**
 - A UI layer **independent of `vge-ui` and `vmd`**: code may be copied and adapted, but `paper-ui` must not depend on those crates.
 
@@ -120,7 +120,7 @@ paper/
 │   └── spec.md
 ├── crates/
 │   ├── paper-core/       # ids, events, config, errors, shared types
-│   ├── paper-providers/  # Provider trait; OpenAI, DeepSeek, OAuth
+│   ├── paper-providers/  # Provider trait; OpenAI, DeepSeek, Kimi, OAuth
 │   ├── paper-tools/      # tool registry and implementations
 │   ├── paper-session/    # event log, store, compaction
 │   ├── paper-daemon/     # paperd binary, IPC, scheduler, bus
@@ -232,7 +232,16 @@ Paper is intended to be open source, so it can use OpenAI's **Sign in with ChatG
 - Peak/off-peak pricing; cache hits are extremely cheap. Use off-peak for long jobs.
 - Thinking mode is supported; reasoning content is normalized into `ReasoningDelta`.
 
-### 8.6 Routing and cost policy
+### 8.6 Kimi
+
+- Endpoint: `POST https://api.moonshot.ai/v1/chat/completions` (OpenAI-compatible).
+- Auth: `Authorization: Bearer $KIMI_API_KEY`.
+- Default model: `kimi-k3.1-pro`; selecting the `kimi` provider without a model chooses it.
+- Reasoning content and tool calls use the shared chat-completions adapter and are replayed in subsequent tool rounds.
+- Prefix caching is automatic and needs no session cache key. Its default TTL is 5 minutes; cached usage is read from `usage.prompt_tokens_details.cached_tokens`.
+- The base URL and credential environment variable are configurable under `[providers.kimi]`.
+
+### 8.7 Routing and cost policy
 
 | Task | Default |
 |---|---|
@@ -257,7 +266,7 @@ Pricing snapshot (2026-11-28, per 1M tokens, standard speed):
 
 Sol long context (above 272K input): $4.00 input / $15.00 output / $0.20 cached. DeepSeek has no long-context surcharge.
 
-### 8.7 Schema sanitizer
+### 8.8 Schema sanitizer
 
 A provider-agnostic sanitizer runs before every request:
 
@@ -824,6 +833,10 @@ base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 auth = "api_key" # or "chatgpt_plan"
 
+[providers.kimi]
+base_url = "https://api.moonshot.ai/v1"
+api_key_env = "KIMI_API_KEY"
+
 [ui]
 style = "paper"
 theme = "light" # or "dark"
@@ -983,6 +996,11 @@ fail or overspend:
 - Pricing: <https://api-docs.deepseek.com/quick_start/pricing>
 - Claude Code integration: <https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code>
 
+### Kimi
+
+- K3.1 Pro API quickstart: <https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart>
+- Codex integration: <https://platform.kimi.ai/docs/guide/codex-kimi>
+
 ### Claude Code (semantics reference)
 
 - Cross-session messaging: <https://code.claude.com/docs/en/cross-session-messaging>
@@ -998,7 +1016,7 @@ fail or overspend:
 
 ## Appendix A — Pricing snapshot (2026-11-28)
 
-See §8.6. Prices are per 1M tokens, standard speed, USD.
+See §8.7. Prices are per 1M tokens, standard speed, USD.
 
 ## Appendix B — Codex local setup (development only)
 
@@ -1035,6 +1053,7 @@ Paper does **not** use Codex's ChatGPT backend. This is only for using Codex int
 | 2026-11-28 | No PRT/VSS; `vsd` handles terminal persistence. |
 | 2026-11-28 | Daemon-first; background sessions. |
 | 2026-11-28 | GPT + DeepSeek providers. |
+| 2026-12-04 | Kimi K3.1 Pro through the API-key chat-completions provider. |
 | 2026-11-28 | Subagents + inter-session messaging are first-class. |
 | 2026-11-28 | Paper style: minimal paper, collapsible blocks, slight shadows. |
 

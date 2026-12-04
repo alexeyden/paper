@@ -18,11 +18,13 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const OPTIONS: [&str; 3] = [
+const OPTIONS: [&str; 4] = [
     "Continue with ChatGPT",
     "OpenAI API key",
     "DeepSeek API key",
+    "Kimi API key",
 ];
+const KEY_PROVIDERS: [ProviderId; 3] = [ProviderId::Openai, ProviderId::Deepseek, ProviderId::Kimi];
 const POLL: Duration = Duration::from_millis(500);
 
 pub struct Login {
@@ -294,12 +296,7 @@ impl Login {
                 self.browser(requested.and_then(|s| s.account.clone()), false);
             }
             (Page::Picker(index), Key::Enter) => {
-                let provider = if *index == 1 {
-                    ProviderId::Openai
-                } else {
-                    ProviderId::Deepseek
-                };
-                self.page = Page::Key(provider, String::new());
+                self.page = Page::Key(KEY_PROVIDERS[*index - 1], String::new());
             }
             (Page::Key(_, key), Key::Text(text) | Key::Paste(text)) => {
                 let text = text.trim();
@@ -448,10 +445,10 @@ impl Login {
                 "↑/↓ Choose · Enter Continue · Esc Close",
             ),
             Page::Key(provider, key) => (
-                if *provider == ProviderId::Openai {
-                    "OpenAI API key"
-                } else {
-                    "DeepSeek API key"
+                match provider {
+                    ProviderId::Openai => "OpenAI API key",
+                    ProviderId::Deepseek => "DeepSeek API key",
+                    ProviderId::Kimi => "Kimi API key",
                 },
                 vec![
                     "Paste or type your API key.".into(),

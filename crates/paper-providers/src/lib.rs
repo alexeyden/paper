@@ -42,6 +42,9 @@ pub struct CompletionRequest {
     pub history: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
     pub model: String,
+    /// Stable key for provider prompt caching. Plan endpoints key their cache
+    /// by conversation; a session-stable value raises the cache hit rate.
+    pub cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,7 @@ pub enum ProviderEvent {
     ReasoningDelta(String),
     ToolCall(ToolCall),
     Usage(Usage),
+    RateLimit(paper_core::event::RateLimitSnapshot),
     Replay(paper_core::event::OpenAiReplay),
     Done(StopReason),
 }

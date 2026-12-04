@@ -1,4 +1,7 @@
-use crate::{schedule::invalid, session::Session};
+use crate::{
+    schedule::invalid,
+    session::{storage_error, Session},
+};
 use chrono::{DateTime, Utc};
 use paper_core::{
     event::Event,
@@ -164,6 +167,31 @@ impl Session {
             }
             "session.info" => {
                 let goal = self.stored.goal();
+                let (children, children_running, quota) = {
+                    let catalog = self.catalog.lock().expect("catalog");
+                    let (children, running) = catalog
+                        .spawn_counts(&self.stored.meta.id)
+                        .map_err(storage_error)?;
+                    let quota = catalog
+                        .quota_state(&self.stored.meta.route.quota_account())
+                        .map_err(storage_error)?
+                        .map(|state| {
+                            json!({
+                                "used_percent": state.used_percent,
+                                "window_minutes": state.window_minutes,
+                                "resets_at": state.resets_at,
+                                "observed_at": state.observed_at,
+                                "exhausted_until": state.exhausted_until,
+                            })
+                        });
+                    (children, running, quota)
+                };
+                let spawn_budget = self
+                    .stored
+                    .meta
+                    .policy
+                    .as_ref()
+                    .and_then(|policy| policy.token_budget);
                 Ok(json!({
                     "session": self.stored.meta,
                     "goal": goal,
@@ -171,6 +199,9 @@ impl Session {
                     "usage_by_selection": self.stored.usage_by_selection(),
                     "remaining_goal_tokens": goal.and_then(Goal::remaining),
                     "goal_overrun_tokens": goal.map(Goal::overrun),
+                    "spawn_budget": spawn_budget,
+                    "children": {"total": children, "running": children_running},
+                    "quota": quota,
                 }))
             }
             "session.goal" => {

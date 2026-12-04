@@ -117,6 +117,11 @@ enum Operation {
     Kill {
         session: String,
     },
+    /// Show recorded token usage and the provider's quota state.
+    Usage {
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+    },
     Fork {
         session: String,
         #[arg(long)]

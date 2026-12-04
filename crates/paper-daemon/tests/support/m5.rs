@@ -367,7 +367,7 @@ async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children(
     fs::create_dir_all(env.config.join("paper")).unwrap();
     fs::write(
         env.config.join("paper/config.toml"),
-        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'openai/gpt-fixture'\n\n[providers.openai]\nauth = 'chatgpt_plan'\n",
+        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'openai/gpt-fixture'\n\n[providers.openai]\nauth = 'chatgpt_plan'\n\n[agents]\nplan_auth_children = 'inherit'\n",
     )
     .unwrap();
 
@@ -458,6 +458,164 @@ async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children(
     assert_eq!(
         explicit["result"]["selection"]["account"], "account-b",
         "{explicit}"
+    );
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn default_plan_parent_spawns_api_key_children_with_a_budget_and_a_cap() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(
+        env.config.join("paper/config.toml"),
+        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'openai/gpt-fixture'\n\n[providers.openai]\nauth = 'chatgpt_plan'\n\n[providers.deepseek]\napi_key_env = 'M5_FIXTURE_KEY'\n\n[agents]\nmax_children = 1\n",
+    )
+    .unwrap();
+    let mut credentials = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(env.config.join("paper/credentials.json"))
+        .unwrap();
+    write!(
+        credentials,
+        "{}",
+        json!({"active":"account-a","accounts":{"account-a":{
+            "subject":"fixture-a",
+            "client_id":"oaiapp_fixture_a",
+            "credentials":{
+                "access_token":"synthetic-access-a",
+                "refresh_token":"synthetic-refresh-a",
+                "scope":"offline_access resource.invoke chatgpt.tokens.use.direct",
+                "expires_at":chrono::Utc::now().timestamp() + 3600,
+            }
+        }}}),
+    )
+    .unwrap();
+    drop(credentials);
+
+    // Child dispatch may begin immediately; sink its HTTPS CONNECT on loopback.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon = env
+        .command(daemon_binary())
+        .env(
+            "HTTPS_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .env("M5_FIXTURE_KEY", TEST_KEY)
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let parent = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"account":"account-a"}),
+        )
+        .await["result"]["session_id"]
+        .clone();
+    assert!(parent.is_string());
+    let child = client
+        .call(
+            "agent.spawn",
+            json!({
+                "session_id":parent,"operation_id":"first","prompt":"Child fixture","tools":[]
+            }),
+        )
+        .await;
+    let child_id = child["result"]["session_id"].clone();
+    assert!(child_id.is_string(), "{child}");
+    let resolved = client
+        .call("session.resolve", json!({"session_id":child_id}))
+        .await;
+    assert_eq!(
+        resolved["result"]["route"]["provider"], "deepseek",
+        "{resolved}"
+    );
+    assert_eq!(resolved["result"]["route"]["auth"], "api_key", "{resolved}");
+    assert_eq!(
+        resolved["result"]["model"], "deepseek/deepseek-flash",
+        "{resolved}"
+    );
+    let info = client
+        .call("session.info", json!({"session_id":child_id}))
+        .await;
+    assert_eq!(info["result"]["spawn_budget"], json!(1_000_000), "{info}");
+    let parent_info = client
+        .call("session.info", json!({"session_id":parent}))
+        .await;
+    assert_eq!(
+        parent_info["result"]["children"]["total"],
+        json!(1),
+        "{parent_info}"
+    );
+    let second = client
+        .call(
+            "agent.spawn",
+            json!({
+                "session_id":parent,"operation_id":"second","prompt":"Second child","tools":[]
+            }),
+        )
+        .await;
+    assert!(
+        second["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Spawn limit"),
+        "{second}"
+    );
+    let db = rusqlite::Connection::open(env.paper_state().join("paper.db")).unwrap();
+    db.execute(
+        "INSERT INTO quota_state(account, exhausted_until) VALUES (?1, ?2)
+         ON CONFLICT(account) DO UPDATE SET exhausted_until=excluded.exhausted_until",
+        rusqlite::params!["account-a", chrono::Utc::now().timestamp() + 3600],
+    )
+    .unwrap();
+    drop(db);
+    let turn = client
+        .call(
+            "session.prompt",
+            json!({"session_id":parent,"text":"Blocked"}),
+        )
+        .await["result"]["turn_id"]
+        .clone();
+    let record = m3::wait_for(&env, &parent, |record| {
+        json!(record.turn_id) == turn
+            && matches!(record.event, Event::TurnCompleted(_) | Event::TurnFailed(_))
+    })
+    .await;
+    match record.event {
+        Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {
+            assert!(
+                terminal
+                    .message
+                    .clone()
+                    .unwrap_or_default()
+                    .contains("quota is exhausted"),
+                "{terminal:?}"
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let db = rusqlite::Connection::open(env.paper_state().join("paper.db")).unwrap();
+    db.execute(
+        "INSERT INTO quota_usage(account,auth,model,day,fresh_input,cached_input,output,turns)
+         VALUES ('account-a','chatgpt_plan','openai/gpt-fixture',?1,1000,500,50,3)",
+        rusqlite::params![chrono::Utc::now().format("%Y-%m-%d").to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let report = client.call("account.usage", json!({"days":7})).await;
+    let account = &report["result"]["accounts"][0];
+    assert_eq!(account["account"], "account-a", "{report}");
+    assert_eq!(account["fresh_input"], json!(1000), "{report}");
+    assert_eq!(account["cached_input"], json!(500), "{report}");
+    assert!(
+        account["quota"]["exhausted_until"].as_i64().is_some(),
+        "{report}"
     );
     stop(daemon).await;
 }

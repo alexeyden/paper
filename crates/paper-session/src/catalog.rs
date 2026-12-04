@@ -24,7 +24,7 @@ impl Catalog {
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 7 {
+        if version > 8 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = db.transaction()?;
@@ -84,6 +84,30 @@ impl Catalog {
                 );
                 CREATE INDEX IF NOT EXISTS project_memory_repo ON project_memory(repo, id);
                 PRAGMA user_version = 7;",
+            )?;
+        }
+        if version < 8 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS quota_usage (
+                    account TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    fresh_input INTEGER NOT NULL DEFAULT 0,
+                    cached_input INTEGER NOT NULL DEFAULT 0,
+                    output INTEGER NOT NULL DEFAULT 0,
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account, auth, model, day)
+                );
+                CREATE TABLE IF NOT EXISTS quota_state (
+                    account TEXT PRIMARY KEY,
+                    used_percent REAL,
+                    window_minutes INTEGER,
+                    resets_at INTEGER,
+                    observed_at INTEGER,
+                    exhausted_until INTEGER
+                );
+                PRAGMA user_version = 8;",
             )?;
         }
         tx.commit()?;
@@ -387,6 +411,224 @@ impl Catalog {
         )?;
         Ok(())
     }
+
+    pub fn record_usage(
+        &self,
+        account: &str,
+        auth: &str,
+        model: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        usage: &paper_core::event::Usage,
+    ) -> rusqlite::Result<()> {
+        let cached = usage.cached_input_tokens.unwrap_or(0);
+        let fresh = usage.prompt_tokens.saturating_sub(cached);
+        let output = usage.completion_tokens;
+        let day = at.format("%Y-%m-%d").to_string();
+        self.0.execute(
+            "INSERT INTO quota_usage(account,auth,model,day,fresh_input,cached_input,output,turns)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,1)
+             ON CONFLICT(account,auth,model,day) DO UPDATE SET
+               fresh_input=fresh_input+excluded.fresh_input,
+               cached_input=cached_input+excluded.cached_input,
+               output=output+excluded.output,
+               turns=turns+1",
+            params![account, auth, model, day, fresh, cached, output],
+        )?;
+        Ok(())
+    }
+
+    /// Store a provider rate-limit snapshot. Returns whether it differed
+    /// materially from the previous one, so callers can avoid journal spam.
+    pub fn record_rate_limit(
+        &self,
+        account: &str,
+        snapshot: &paper_core::event::RateLimitSnapshot,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let current: Option<(Option<f64>, Option<i64>, Option<i64>)> = self
+            .0
+            .query_row(
+                "SELECT used_percent, window_minutes, resets_at FROM quota_state WHERE account=?1",
+                [account],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let changed = match current {
+            Some((used, window, resets)) => {
+                // Reset times derived from a relative header drift by the
+                // length of each turn; only a materially different horizon
+                // means the window moved.
+                let reset_changed = match (resets, snapshot.resets_at) {
+                    (Some(old), Some(new)) => (old - new).abs() >= 120,
+                    (None, None) => false,
+                    _ => true,
+                };
+                used.is_none_or(|used| (used - snapshot.used_percent).abs() >= 0.5)
+                    || window != Some(snapshot.window_minutes as i64)
+                    || reset_changed
+            }
+            None => true,
+        };
+        self.0.execute(
+            "INSERT INTO quota_state(account,used_percent,window_minutes,resets_at,observed_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(account) DO UPDATE SET
+               used_percent=excluded.used_percent,
+               window_minutes=excluded.window_minutes,
+               resets_at=excluded.resets_at,
+               observed_at=excluded.observed_at",
+            params![
+                account,
+                snapshot.used_percent,
+                snapshot.window_minutes as i64,
+                snapshot.resets_at,
+                now
+            ],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn quota_state(&self, account: &str) -> rusqlite::Result<Option<QuotaState>> {
+        self.0
+            .query_row(
+                "SELECT used_percent, window_minutes, resets_at, observed_at, exhausted_until
+                 FROM quota_state WHERE account=?1",
+                [account],
+                |row| {
+                    Ok(QuotaState {
+                        used_percent: row.get(0)?,
+                        window_minutes: row.get(1)?,
+                        resets_at: row.get(2)?,
+                        observed_at: row.get(3)?,
+                        exhausted_until: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn set_exhausted_until(&self, account: &str, until: i64) -> rusqlite::Result<()> {
+        self.0.execute(
+            "INSERT INTO quota_state(account,exhausted_until) VALUES (?1,?2)
+             ON CONFLICT(account) DO UPDATE SET exhausted_until=excluded.exhausted_until",
+            params![account, until],
+        )?;
+        Ok(())
+    }
+
+    pub fn fresh_tokens_since(&self, account: &str, day: &str) -> rusqlite::Result<u64> {
+        let total: i64 = self.0.query_row(
+            "SELECT COALESCE(SUM(fresh_input + output),0) FROM quota_usage
+             WHERE account=?1 AND day>=?2",
+            params![account, day],
+            |row| row.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    pub fn quota_report(&self, since: &str) -> rusqlite::Result<Vec<QuotaUsageRow>> {
+        let mut stmt = self.0.prepare(
+            "SELECT account, auth, model, day, fresh_input, cached_input, output, turns
+             FROM quota_usage WHERE day>=?1 ORDER BY account, day, model",
+        )?;
+        let rows = stmt.query_map([since], |row| {
+            Ok(QuotaUsageRow {
+                account: row.get(0)?,
+                auth: row.get(1)?,
+                model: row.get(2)?,
+                day: row.get(3)?,
+                fresh_input: row.get(4)?,
+                cached_input: row.get(5)?,
+                output: row.get(6)?,
+                turns: row.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Lifetime children of `parent` and how many are currently running.
+    pub fn spawn_counts(&self, parent: &SessionId) -> rusqlite::Result<(usize, usize)> {
+        let total: i64 = self.0.query_row(
+            "SELECT COUNT(*) FROM spawns WHERE parent=?1 AND failure IS NULL",
+            [&parent.0],
+            |row| row.get(0),
+        )?;
+        let running: i64 = self.0.query_row(
+            "SELECT COUNT(*) FROM spawns s JOIN sessions c ON c.id=s.child
+             WHERE s.parent=?1 AND s.failure IS NULL AND c.status='busy'",
+            [&parent.0],
+            |row| row.get(0),
+        )?;
+        Ok((total.max(0) as usize, running.max(0) as usize))
+    }
+
+    /// Returns a rejection message when a spawn would exceed the configured
+    /// child, concurrency or depth limits.
+    pub fn spawn_admission(
+        &self,
+        parent: &SessionId,
+        max_children: usize,
+        max_concurrent: usize,
+        max_depth: usize,
+    ) -> rusqlite::Result<Option<String>> {
+        let mut depth = 0usize;
+        let mut current = parent.0.clone();
+        for _ in 0..64 {
+            let up: Option<String> = self
+                .0
+                .query_row(
+                    "SELECT parent FROM spawns WHERE child=?1",
+                    [&current],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match up {
+                Some(up) => {
+                    depth += 1;
+                    current = up;
+                }
+                None => break,
+            }
+        }
+        if depth >= max_depth {
+            return Ok(Some(format!(
+                "Spawn depth limit of {max_depth} reached; this session cannot spawn children"
+            )));
+        }
+        let (children, running) = self.spawn_counts(parent)?;
+        if children >= max_children {
+            return Ok(Some(format!(
+                "Spawn limit of {max_children} children reached for this session"
+            )));
+        }
+        if running >= max_concurrent {
+            return Ok(Some(format!(
+                "Concurrent child limit of {max_concurrent} reached for this session"
+            )));
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuotaState {
+    pub used_percent: Option<f64>,
+    pub window_minutes: Option<i64>,
+    pub resets_at: Option<i64>,
+    pub observed_at: Option<i64>,
+    pub exhausted_until: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuotaUsageRow {
+    pub account: String,
+    pub auth: String,
+    pub model: String,
+    pub day: String,
+    pub fresh_input: i64,
+    pub cached_input: i64,
+    pub output: i64,
+    pub turns: i64,
 }
 
 #[cfg(test)]
@@ -534,12 +776,82 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(schema, 7);
+            assert_eq!(schema, 8);
             assert_eq!(
                 catalog.preferences(&session).unwrap().get("4").copied(),
                 (version >= 2).then_some(true)
             );
             assert!(catalog.indexed(&session).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn quota_ledger_and_spawn_admission_follow_the_configured_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(root.path()).unwrap();
+        let at = chrono::Utc::now();
+        let first = paper_core::event::Usage {
+            prompt_tokens: 1_000,
+            completion_tokens: 50,
+            total_tokens: 1_050,
+            cached_input_tokens: Some(400),
+            ..Default::default()
+        };
+        let second = paper_core::event::Usage {
+            prompt_tokens: 200,
+            completion_tokens: 10,
+            total_tokens: 210,
+            cached_input_tokens: Some(0),
+            ..Default::default()
+        };
+        catalog
+            .record_usage("acct", "chatgpt_plan", "openai/gpt-fixture", at, &first)
+            .unwrap();
+        catalog
+            .record_usage("acct", "chatgpt_plan", "openai/gpt-fixture", at, &second)
+            .unwrap();
+        let day = at.format("%Y-%m-%d").to_string();
+        assert_eq!(catalog.fresh_tokens_since("acct", &day).unwrap(), 860);
+
+        let snapshot = paper_core::event::RateLimitSnapshot {
+            used_percent: 40.0,
+            window_minutes: 10_080,
+            resets_at: Some(1_800_000_000),
+        };
+        assert!(catalog.record_rate_limit("acct", &snapshot, 100).unwrap());
+        assert!(!catalog.record_rate_limit("acct", &snapshot, 200).unwrap());
+        let changed = paper_core::event::RateLimitSnapshot {
+            used_percent: 41.0,
+            ..snapshot
+        };
+        assert!(catalog.record_rate_limit("acct", &changed, 300).unwrap());
+        catalog.set_exhausted_until("acct", 9_999).unwrap();
+        let state = catalog.quota_state("acct").unwrap().unwrap();
+        assert_eq!(state.used_percent, Some(41.0));
+        assert_eq!(state.window_minutes, Some(10_080));
+        assert_eq!(state.exhausted_until, Some(9_999));
+
+        let root = SessionId("root".into());
+        let child = SessionId("child".into());
+        catalog
+            .0
+            .execute(
+                "INSERT INTO spawns(child,parent,operation,payload) VALUES(?1,?2,'op','{}')",
+                params![child.0, root.0],
+            )
+            .unwrap();
+        assert!(catalog
+            .spawn_admission(&root, 1, 4, 1)
+            .unwrap()
+            .unwrap()
+            .contains("Spawn limit"));
+        assert!(catalog.spawn_admission(&root, 8, 4, 1).unwrap().is_none());
+        assert!(catalog
+            .spawn_admission(&child, 8, 4, 1)
+            .unwrap()
+            .unwrap()
+            .contains("depth"));
+        assert!(catalog.spawn_admission(&root, 8, 4, 2).unwrap().is_none());
+        assert_eq!(catalog.spawn_counts(&root).unwrap(), (1, 0));
     }
 }

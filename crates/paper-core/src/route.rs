@@ -43,6 +43,24 @@ pub struct Route {
     pub account: Option<String>,
 }
 
+impl Route {
+    /// The accounting key for this route. Plan usage is per ChatGPT account;
+    /// API-key usage is per provider.
+    pub fn quota_account(&self) -> String {
+        match self.auth {
+            AuthMode::ChatgptPlan => self
+                .account
+                .clone()
+                .unwrap_or_else(|| "chatgpt_plan".into()),
+            AuthMode::ApiKey => format!("api-key:{}", self.provider.name()),
+        }
+    }
+
+    pub fn is_plan(&self) -> bool {
+        self.auth == AuthMode::ChatgptPlan
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskClass {

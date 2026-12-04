@@ -20,6 +20,9 @@ async fn run() -> Result<()> {
     let config = Config::load(&paths.config)?;
     let selection = config.selection()?;
     let task_routes = config.task_routes()?;
+    let child_route = config.agent_child_selection()?;
+    let agents = config.agents.clone();
+    let limits = config.limits.clone();
     let key = |name: &str| env::var(name).ok().filter(|key| !key.is_empty());
     let deepseek_key = key(&config.providers.deepseek.api_key_env);
     let openai_key = key(&config.providers.openai.api_key_env);
@@ -81,6 +84,8 @@ async fn run() -> Result<()> {
     )?
     .with_web_tools(web)
     .with_task_routes(task_routes)
+    .with_agents(agents, child_route)
+    .with_limits(limits)
     .with_pricing(config.pricing)
     .with_credentials(
         paths.config.with_file_name("credentials.json"),

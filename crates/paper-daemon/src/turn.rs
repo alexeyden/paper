@@ -10,6 +10,7 @@ use paper_core::{
     event::{Event, FailureKind, Outcome, RoundTool, Terminal},
     ids::{GoalId, QuestionId, ToolCallId, TurnId},
     question::{AskRequest, WaitingQuestion},
+    route::AuthMode,
     tool::{ToolCall, ToolResult},
     work::Goal,
 };
@@ -34,6 +35,11 @@ pub(crate) struct Worker {
     pub allowed: Option<Vec<String>>,
     pub id: TurnId,
     pub goal: Option<GoalId>,
+    pub token_budget: Option<u64>,
+    pub prior_tokens: u64,
+    pub limits: paper_core::config::LimitsConfig,
+    pub plan_turns: Arc<tokio::sync::Semaphore>,
+    pub cache_key: String,
     pub resume_pending: std::sync::atomic::AtomicBool,
     pub cwd: PathBuf,
     pub session_dir: PathBuf,
@@ -57,6 +63,7 @@ pub(crate) struct Worker {
 enum End {
     Cancelled,
     Limit,
+    Budget,
     Provider(String),
     ProviderFailure(anyhow::Error),
     Storage,
@@ -110,11 +117,19 @@ impl Worker {
                 Outcome::StepLimit,
                 Some(format!("Turn exceeded the {} round limit", self.max_steps)),
             )),
+            Err(End::Budget) => Some(terminal(
+                Outcome::BudgetExhausted,
+                Some(format!(
+                    "Spawned session token budget of {} tokens exhausted",
+                    self.token_budget.unwrap_or(0)
+                )),
+            )),
             Err(End::Provider(message)) => Some(terminal(
                 Outcome::ProviderFailure,
                 Some(self.redactor.text(&message)),
             )),
             Err(End::ProviderFailure(error)) => {
+                self.note_quota_failure(&error);
                 let mut result = terminal(
                     Outcome::ProviderFailure,
                     Some(self.redactor.text(&error.to_string())),
@@ -154,6 +169,110 @@ impl Worker {
             .await
             .map_err(|_| End::Storage)?
             .map_err(|_| End::Storage)
+    }
+
+    fn account(&self) -> String {
+        self.selection.route.quota_account()
+    }
+
+    fn note_quota_failure(&self, error: &anyhow::Error) {
+        let Some(failure) = error.downcast_ref::<paper_providers::Failure>() else {
+            return;
+        };
+        if !matches!(failure.kind, FailureKind::PlanLimit | FailureKind::Quota)
+            || !self.selection.route.is_plan()
+        {
+            return;
+        }
+        let account = self.account();
+        let now = chrono::Utc::now().timestamp();
+        let cooldown = self.limits.exhaustion_cooldown_secs.max(1) as i64;
+        let Ok(catalog) = self.catalog.lock() else {
+            return;
+        };
+        let until = catalog
+            .quota_state(&account)
+            .ok()
+            .flatten()
+            .and_then(|state| state.resets_at)
+            .filter(|reset| *reset > now)
+            .unwrap_or_else(|| now.saturating_add(cooldown));
+        let _ = catalog.set_exhausted_until(&account, until);
+    }
+
+    fn record_usage(&self, usage: &paper_core::event::Usage) {
+        let selection = usage.selection.as_ref().unwrap_or(&self.selection);
+        let auth = match selection.route.auth {
+            AuthMode::ChatgptPlan => "chatgpt_plan",
+            AuthMode::ApiKey => "api_key",
+        };
+        if let Ok(catalog) = self.catalog.lock() {
+            let _ = catalog.record_usage(
+                &selection.route.quota_account(),
+                auth,
+                &selection.model,
+                chrono::Utc::now(),
+                usage,
+            );
+        }
+    }
+
+    async fn note_rate_limit(
+        &self,
+        snapshot: paper_core::event::RateLimitSnapshot,
+    ) -> Result<(), End> {
+        let account = self.account();
+        let changed = self
+            .catalog
+            .lock()
+            .ok()
+            .and_then(|catalog| {
+                catalog
+                    .record_rate_limit(&account, &snapshot, chrono::Utc::now().timestamp())
+                    .ok()
+            })
+            .unwrap_or(false);
+        if changed {
+            self.store(Event::RateLimit { snapshot }).await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse to call a plan-billed provider when Paper knows the account is
+    /// exhausted, or when Paper's own configured weekly share is used up.
+    fn quota_gate(&self) -> Result<(), End> {
+        if !self.selection.route.is_plan() {
+            return Ok(());
+        }
+        let account = self.account();
+        let now = chrono::Utc::now();
+        let catalog = self.catalog.lock().map_err(|_| End::Storage)?;
+        if let Some(state) = catalog.quota_state(&account).map_err(|_| End::Storage)? {
+            if let Some(until) = state
+                .exhausted_until
+                .filter(|until| *until > now.timestamp())
+            {
+                let at = chrono::DateTime::from_timestamp(until, 0)
+                    .map_or_else(|| "later".into(), |at| at.to_rfc3339());
+                return Err(End::Provider(format!(
+                    "ChatGPT plan quota is exhausted; Paper will not call the plan again until {at}"
+                )));
+            }
+        }
+        if let Some(cap) = self.limits.plan_weekly_fresh_tokens {
+            let since = (now - chrono::Duration::days(7))
+                .format("%Y-%m-%d")
+                .to_string();
+            let used = catalog
+                .fresh_tokens_since(&account, &since)
+                .map_err(|_| End::Storage)?;
+            if used >= cap {
+                return Err(End::Provider(format!(
+                    "Paper's weekly fresh-token share is used ({used} of {cap}); adjust [limits] plan_weekly_fresh_tokens or wait for the quota reset"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn check_cancel(&self) -> Result<(), End> {
@@ -300,8 +419,14 @@ impl Worker {
                 project.observe(call, result);
             }
         }
+        let mut spent = self.prior_tokens;
         for step in first_step..self.max_steps {
             self.check_cancel()?;
+            if let Some(budget) = self.token_budget {
+                if spent >= budget {
+                    return Err(End::Budget);
+                }
+            }
             if step > 0 {
                 current.extend(self.drain(true).await?.into_iter().map(Message::User));
             }
@@ -354,6 +479,11 @@ impl Worker {
                     Some(Ok(ProviderEvent::ToolCall(call))) => calls.push(call),
                     Some(Ok(ProviderEvent::Replay(state))) => replay = Some(state),
                     Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
+                    Some(Ok(ProviderEvent::RateLimit(snapshot))) => {
+                        if let Err(error) = self.note_rate_limit(snapshot).await {
+                            break Err(error);
+                        }
+                    }
                     Some(Ok(ProviderEvent::Done(stop))) => break Ok(stop),
                     Some(Err(e)) => break Err(End::ProviderFailure(e)),
                     None => {
@@ -365,6 +495,9 @@ impl Worker {
             };
             drop(stream);
             let used = usage.as_ref().map(|usage| usage.total_tokens);
+            if let Some(used) = used {
+                spent = spent.saturating_add(used);
+            }
             if let Some(mut usage) = usage {
                 usage.selection = Some(self.selection.clone());
                 usage.cost_estimate = self.price.as_ref().map(|price| price.estimate(&usage));
@@ -378,6 +511,7 @@ impl Worker {
                     })
                     .await?;
                 }
+                self.record_usage(&usage);
                 self.store(Event::Usage(usage)).await?;
             }
             self.charge_request(
@@ -879,11 +1013,24 @@ impl Worker {
                 }
             }
         }
+        self.quota_gate()?;
+        request.cache_key = Some(self.cache_key.clone());
+        let permit = if self.selection.route.is_plan() {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(End::Cancelled),
+                permit = self.plan_turns.clone().acquire_owned() => {
+                    Some(permit.map_err(|_| End::Storage)?)
+                }
+            }
+        } else {
+            None
+        };
         let provider = self
             .provider
             .as_ref()
             .map_err(|error| End::Provider(error.to_string()))?;
-        tokio::select! {
+        let stream = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(End::Cancelled),
             stream = provider.stream(request, self.cancel.clone()) =>
@@ -894,6 +1041,18 @@ impl Worker {
                         End::ProviderFailure(error)
                     }
                 }),
+        }?;
+        match permit {
+            Some(permit) => {
+                let mut stream = stream;
+                Ok(Box::pin(async_stream::try_stream! {
+                    let _permit = permit;
+                    while let Some(item) = stream.next().await {
+                        yield item?;
+                    }
+                }))
+            }
+            None => Ok(stream),
         }
     }
 
@@ -955,6 +1114,7 @@ impl Worker {
                     .filter(|t| self.permits(t.name))
                     .collect(),
                 model: self.model.clone(),
+                cache_key: None,
             }
         };
         let threshold = (self.context_window as f64 * self.compaction_threshold) as usize;
@@ -967,6 +1127,7 @@ impl Worker {
                 history: Vec::new(),
                 tools: Vec::new(),
                 model: self.model.clone(),
+                cache_key: None,
             };
             if let Some(previous) = memory.as_ref() {
                 summary_request.history.push(Message::User(format!(
@@ -1087,6 +1248,11 @@ impl Worker {
                     break Ok(self.redactor.text(&summary));
                 }
                 Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
+                Some(Ok(ProviderEvent::RateLimit(snapshot))) => {
+                    if let Err(error) = self.note_rate_limit(snapshot).await {
+                        break Err(error);
+                    }
+                }
                 Some(Ok(ProviderEvent::ReasoningDelta(_) | ProviderEvent::Replay(_))) => {}
                 Some(Err(error)) => break Err(End::ProviderFailure(error)),
                 _ => {
@@ -1100,6 +1266,7 @@ impl Worker {
         if let Some(mut usage) = usage {
             usage.selection = Some(self.selection.clone());
             usage.cost_estimate = self.price.as_ref().map(|price| price.estimate(&usage));
+            self.record_usage(&usage);
             self.store(Event::Usage(usage)).await?;
         }
         self.charge_request(charge, used, summary.len()).await?;

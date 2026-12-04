@@ -666,6 +666,7 @@ impl Transcript {
             | Event::OpenAiReplay { .. }
             | Event::ContextCalibrated { .. }
             | Event::ScheduleCount { .. }
+            | Event::RateLimit { .. }
             | Event::ContextCompacted { .. } => {}
             Event::Usage(usage) => self.usage = Some(usage.clone()),
             Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {

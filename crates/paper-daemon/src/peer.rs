@@ -405,7 +405,7 @@ impl Session {
             .map_err(invalid)?
             .unwrap_or(paper_core::route::TaskClass::Bulk);
         let model = args["model"].as_str();
-        let selection = self
+        let mut selection = self
             .settings
             .select(&meta.selection(), None, model, Some(task_class), None, None)
             .map_err(invalid)?;
@@ -422,6 +422,37 @@ impl Session {
                 "Child model route requires explicit user selection",
             ));
         }
+        if selection.route.is_plan() {
+            match self.settings.agents.plan_auth_children {
+                paper_core::config::PlanAuthChildren::Inherit => {}
+                paper_core::config::PlanAuthChildren::Deny => {
+                    return Err(invalid(
+                        "Subagents cannot use ChatGPT plan billing; pass an API-key model or task_class",
+                    ));
+                }
+                paper_core::config::PlanAuthChildren::ApiKey => {
+                    selection = self.settings.child_route.clone().ok_or_else(|| {
+                        invalid(
+                            "Subagents cannot use ChatGPT plan billing; configure [agents] child_route with an API-key route",
+                        )
+                    })?;
+                    if let Err(error) = self.settings.provider(&selection.route) {
+                        return Err(invalid(format!(
+                            "The configured [agents] child_route is unavailable: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+        let token_budget = match args.get("token_budget").filter(|value| !value.is_null()) {
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|budget| *budget > 0)
+                    .ok_or_else(|| invalid("token_budget must be a positive integer"))?,
+            ),
+            None => self.settings.agents.default_child_token_budget,
+        };
         let grants = meta
             .policy
             .as_ref()
@@ -466,6 +497,7 @@ impl Session {
                 parent: Some(meta.id.clone()),
                 tools,
                 siblings: args["siblings"].as_bool().unwrap_or(false),
+                token_budget,
             },
             goal: self.stored.turn_goal().cloned().or_else(|| {
                 self.stored
@@ -475,12 +507,22 @@ impl Session {
             }),
             at: (self.settings.clock)(),
         };
-        let (spawn, ready) = self
-            .catalog
-            .lock()
-            .expect("catalog")
+        let mut catalog = self.catalog.lock().expect("catalog");
+        if let Some(reason) = catalog
+            .spawn_admission(
+                &meta.id,
+                self.settings.agents.max_children,
+                self.settings.agents.max_concurrent_children,
+                self.settings.agents.max_depth,
+            )
+            .map_err(storage_error)?
+        {
+            return Err(invalid(reason));
+        }
+        let (spawn, ready) = catalog
             .reserve_spawn(&meta.id, &op, &spawn)
             .map_err(storage_error)?;
+        drop(catalog);
         self.activate_spawn(spawn, ready)
     }
 

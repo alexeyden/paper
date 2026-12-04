@@ -332,7 +332,7 @@ No MCP. A static registry with hand-written, simple schemas.
 | `schedule.list` | List schedules. |
 | `schedule.delete` | Delete a schedule. |
 | `schedule.wake` | Schedule the next self-paced wakeup. |
-| `agent.spawn` | Create a child session. |
+| `agent.spawn` | Create a child session with an optional token budget. |
 | `agent.list` | Discover sessions and claims. |
 | `agent.send` | Send a message to another session. |
 | `agent.wait` | Wait for a child or peer to go idle. |
@@ -743,10 +743,11 @@ Shadows:
 | `session.fork` | Fork from an event. |
 | `agent.list` | Discover sessions and claims. |
 | `agent.send` | Send a message. |
-| `agent.spawn` | Create a child session. |
+| `agent.spawn` | Create a child session with an optional token budget. |
 | `agent.wait` | Wait for idle/completion. |
 | `agent.claim` / `agent.release` | Advisory claims. |
 | `schedule.create` / `list` / `delete` | Scheduling. |
+| `account.usage` | Recorded token usage and provider quota state. |
 | `config.get` / `config.set` | Runtime config. |
 
 ### 15.4 Events
@@ -821,6 +822,21 @@ auth = "api_key" # or "chatgpt_plan"
 style = "paper"
 theme = "light" # or "dark"
 content_width = 100
+
+[agents]
+# Children of a ChatGPT-plan session go to an API-key route by default.
+plan_auth_children = "api_key" # inherit | api_key | deny
+child_route = "deepseek/deepseek-flash"
+max_children = 8
+max_concurrent_children = 4
+max_depth = 1
+default_child_token_budget = 1000000
+max_concurrent_plan_turns = 3
+
+[limits]
+# Optional cap on Paper's own weekly fresh-token share. Omit to disable.
+# plan_weekly_fresh_tokens = 40000000
+exhaustion_cooldown_secs = 3600
 ```
 
 Credentials:
@@ -828,6 +844,33 @@ Credentials:
 - `~/.config/paper/credentials.json` (0600) for SIWC OAuth tokens.
 - Environment variables for API keys.
 - Never log or commit secrets.
+
+### 16.4 Usage guardrails
+
+ChatGPT plan quota is shared across Codex, Work, Workspace Agents and other
+agentic surfaces. Paper keeps its own ledger and refuses work it knows will
+fail or overspend:
+
+- Every response's prompt, cached-input and output tokens are recorded per
+  account, auth mode, model and UTC day in the state database.
+- When the provider returns `x-codex-primary-*` / `x-codex-secondary-*`
+  rate-limit headers, the weekly used percentage, window and reset time are
+  recorded and surfaced by `session.info` and `paper usage`.
+- Plan-billed child sessions are rerouted to `[agents] child_route` by default
+  (`plan_auth_children = "api_key"`). `inherit` restores route inheritance;
+  `deny` rejects plan-billed children outright.
+- Spawn fan-out is capped by `max_children`, `max_concurrent_children` and
+  `max_depth`. Each child gets `default_child_token_budget` unless
+  `agent.spawn` overrides it; the child stops with `budget_exhausted` when its
+  cumulative usage reaches the budget.
+- At most `max_concurrent_plan_turns` plan-billed requests run concurrently
+  across all sessions.
+- Before a plan-billed request, Paper checks the ledger: an exhausted account
+  fails fast until the provider reset (or `exhaustion_cooldown_secs`), and an
+  optional `[limits] plan_weekly_fresh_tokens` caps Paper's own share.
+- `paper usage [--days N]` prints the ledger. Paper cannot see traffic from
+  other clients on the same subscription, so the local ledger is a guardrail,
+  not a mirror of the provider's meter.
 
 ---
 
@@ -852,7 +895,7 @@ Credentials:
 - Tool errors: returned to the model as structured results.
 - Tool timeouts: default 2 minutes for foreground shell; configurable; background jobs can run indefinitely.
 - Provider stream idle timeout: configurable; abort and surface.
-- SIWC usage-limit errors: `response.failed` with `subscription_sharing_usage_limit_exceeded` / `unavailable`; show a plan-limit notice, do not retry blindly.
+- SIWC usage-limit errors: `response.failed` with `subscription_sharing_usage_limit_exceeded` / `unavailable`; show a plan-limit notice, do not retry blindly. On a plan-limit failure, record the provider reset time (else `exhaustion_cooldown_secs`) and fail plan-billed turns fast until then.
 - Daemon crash recovery: mark interrupted turns; reload schedules/messages/claims.
 
 ---

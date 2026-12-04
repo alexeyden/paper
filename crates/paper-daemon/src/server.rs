@@ -224,6 +224,12 @@ impl Server {
                     provider_configs: Arc::default(),
                     pricing: Arc::default(),
                     task_routes: HashMap::new(),
+                    agents: paper_core::config::AgentsConfig::default(),
+                    child_route: None,
+                    limits: paper_core::config::LimitsConfig::default(),
+                    plan_turns: Arc::new(tokio::sync::Semaphore::new(
+                        paper_core::config::AgentsConfig::default().max_concurrent_plan_turns,
+                    )),
                     web: paper_tools::WebTools::new(None)?,
                     clock: Arc::new(chrono::Utc::now),
                     dispatch: Arc::new(Notify::new()),
@@ -297,6 +303,30 @@ impl Server {
             .expect("server has not started")
             .settings
             .task_routes = routes;
+        self
+    }
+
+    pub fn with_agents(
+        mut self,
+        agents: paper_core::config::AgentsConfig,
+        child_route: Option<Selection>,
+    ) -> Self {
+        let settings = &mut Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings;
+        settings.plan_turns = Arc::new(tokio::sync::Semaphore::new(
+            agents.max_concurrent_plan_turns.max(1),
+        ));
+        settings.agents = agents;
+        settings.child_route = child_route;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: paper_core::config::LimitsConfig) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .limits = limits;
         self
     }
 
@@ -878,6 +908,66 @@ impl Connection {
             "daemon.stop" => {
                 self.stop_after_reply = true;
                 Ok(json!({"stopping": true}))
+            }
+            "account.usage" => {
+                #[derive(Deserialize)]
+                struct UsageRequest {
+                    #[serde(default)]
+                    days: Option<u64>,
+                }
+                let UsageRequest { days } = params(request.params)?;
+                let days = days.unwrap_or(7).clamp(1, 90);
+                let since = (chrono::Utc::now() - chrono::Duration::days(days as i64))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                let catalog = state.catalog.lock().expect("catalog");
+                let rows = catalog.quota_report(&since).map_err(storage_error)?;
+                let mut report: std::collections::BTreeMap<
+                    (String, String),
+                    Vec<paper_session::QuotaUsageRow>,
+                > = std::collections::BTreeMap::new();
+                for row in rows {
+                    report
+                        .entry((row.account.clone(), row.auth.clone()))
+                        .or_default()
+                        .push(row);
+                }
+                let accounts: Vec<Value> = report
+                    .iter()
+                    .map(|((account, auth), rows)| {
+                        let quota = catalog.quota_state(account).ok().flatten().map(|state| {
+                            json!({
+                                "used_percent": state.used_percent,
+                                "window_minutes": state.window_minutes,
+                                "resets_at": state.resets_at,
+                                "observed_at": state.observed_at,
+                                "exhausted_until": state.exhausted_until,
+                            })
+                        });
+                        let fresh: i64 = rows.iter().map(|row| row.fresh_input).sum();
+                        let cached: i64 = rows.iter().map(|row| row.cached_input).sum();
+                        let output: i64 = rows.iter().map(|row| row.output).sum();
+                        let turns: i64 = rows.iter().map(|row| row.turns).sum();
+                        json!({
+                            "account": account,
+                            "auth": auth,
+                            "quota": quota,
+                            "fresh_input": fresh,
+                            "cached_input": cached,
+                            "output": output,
+                            "turns": turns,
+                            "usage": rows.iter().map(|row| json!({
+                                "day": row.day,
+                                "model": row.model,
+                                "fresh_input": row.fresh_input,
+                                "cached_input": row.cached_input,
+                                "output": row.output,
+                                "turns": row.turns,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({"days": days, "since": since, "accounts": accounts}))
             }
             "session.list" => Ok(json!({
                 "sessions": state.catalog.lock().expect("catalog").list().map_err(storage_error)?,

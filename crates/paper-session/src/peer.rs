@@ -880,7 +880,7 @@ mod tests {
                     .0
                     .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                7
+                8
             );
         }
     }

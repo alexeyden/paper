@@ -131,6 +131,10 @@ pub(crate) struct Settings {
     pub provider_configs: Arc<paper_core::config::Providers>,
     pub pricing: Arc<HashMap<String, paper_core::config::ModelPrice>>,
     pub task_routes: HashMap<TaskClass, Selection>,
+    pub agents: paper_core::config::AgentsConfig,
+    pub child_route: Option<Selection>,
+    pub limits: paper_core::config::LimitsConfig,
+    pub plan_turns: Arc<tokio::sync::Semaphore>,
     pub web: paper_tools::WebTools,
     pub state_lock: Arc<File>,
     pub max_steps: usize,
@@ -1168,6 +1172,16 @@ impl Session {
         Worker {
             allowed: self.stored.meta.policy.as_ref().map(|p| p.tools.clone()),
             goal,
+            token_budget: self
+                .stored
+                .meta
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.token_budget),
+            prior_tokens: self.stored.usage().total_tokens,
+            cache_key: self.stored.meta.id.0.clone(),
+            limits: self.settings.limits.clone(),
+            plan_turns: self.settings.plan_turns.clone(),
             resume_pending: std::sync::atomic::AtomicBool::new(self.stored.waiting().is_some()),
             id: id.clone(),
             cwd: self.stored.meta.cwd.clone().into(),

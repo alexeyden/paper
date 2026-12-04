@@ -413,6 +413,7 @@ async fn reservation_and_published_journal_recover_one_child_and_task() {
                 parent: Some(parent.clone()),
                 tools: vec!["shell.run".into()],
                 siblings: false,
+                token_budget: None,
             },
             goal: None,
             at: chrono::Utc::now(),
@@ -903,7 +904,7 @@ async fn queued_child_completion_survives_two_restarts_behind_a_question() {
         db(&env)
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     let attached = c
         .call("session.attach", json!({"session_id":parent,"format":1}))
@@ -1100,6 +1101,7 @@ async fn child_acceptance_and_terminal_journal_reconcile_before_sqlite_ack() {
                 parent: Some(caller.clone()),
                 tools: Vec::new(),
                 siblings: false,
+                token_budget: None,
             },
             goal: None,
             at: chrono::Utc::now(),
@@ -1195,4 +1197,88 @@ async fn child_acceptance_and_terminal_journal_reconcile_before_sqlite_ack() {
         }
         assert_eq!(requests.await.unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn spawn_budget_stops_a_child_mid_turn() {
+    let (url, requests) = mock(vec![
+        Response::Stream(
+            choice(json!({"content":"Working."}), None)
+                + &multi(&[(
+                    "write",
+                    "fs_write",
+                    json!({"path":"note.txt","content":"changed"}),
+                )]),
+        ),
+        final_text("Budget should stop this round."),
+    ])
+    .await;
+    let env = Env::new();
+    let provider = Arc::new(
+        paper_providers::DeepSeek::new(
+            &paper_core::config::DeepSeekConfig {
+                base_url: url,
+                ..Default::default()
+            },
+            Some(TEST_KEY.into()),
+        )
+        .unwrap(),
+    );
+    let server = Server::bind(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        5,
+        vec![],
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let serve = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let parent = create(&env).await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let child = client
+        .call(
+            "agent.spawn",
+            json!({
+                "session_id":parent,"operation_id":"budget","prompt":"Budget child","tools":["fs.write"],"token_budget":12
+            }),
+        )
+        .await;
+    let child_id = child["result"]["session_id"].clone();
+    assert!(child_id.is_string(), "{child}");
+    let info = client
+        .call("session.info", json!({"session_id":child_id}))
+        .await;
+    assert_eq!(info["result"]["spawn_budget"], json!(12), "{info}");
+    let record = wait_for(&env, &child_id, |record| {
+        matches!(record.event, Event::TurnFailed(_) | Event::TurnCompleted(_))
+    })
+    .await;
+    match record.event {
+        Event::TurnFailed(terminal) | Event::TurnCompleted(terminal) => {
+            assert_eq!(terminal.outcome, Outcome::BudgetExhausted, "{terminal:?}");
+            assert!(
+                terminal
+                    .message
+                    .clone()
+                    .unwrap_or_default()
+                    .contains("token budget"),
+                "{terminal:?}"
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let usage_events = records(&env, &child_id)
+        .iter()
+        .filter(|record| matches!(record.event, Event::Usage(_)))
+        .count();
+    assert_eq!(
+        usage_events, 1,
+        "child should make one provider request before its budget stops it"
+    );
+    let _ = requests.await;
+    shutdown.cancel();
+    let _ = serve.await;
 }

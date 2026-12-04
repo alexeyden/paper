@@ -67,6 +67,10 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
                 }
             }
         }
+        Operation::Usage { days } => {
+            let value = client.call("account.usage", json!({"days":days})).await?;
+            print_usage(&value);
+        }
         Operation::Logs {
             session,
             tail,
@@ -401,4 +405,71 @@ async fn daemon_status() -> Result<Value> {
             .await
     })
     .await?
+}
+
+fn print_usage(value: &Value) {
+    let accounts = value["accounts"].as_array().cloned().unwrap_or_default();
+    if accounts.is_empty() {
+        println!(
+            "No token usage recorded in the last {} days",
+            value["days"].as_u64().unwrap_or(7)
+        );
+        return;
+    }
+    for account in accounts {
+        let name = account["account"].as_str().unwrap_or("unknown");
+        let auth = account["auth"].as_str().unwrap_or("unknown");
+        println!("{name} ({auth})");
+        if let Some(quota) = account.get("quota").filter(|quota| !quota.is_null()) {
+            let mut parts = Vec::new();
+            if let Some(used) = quota["used_percent"].as_f64() {
+                parts.push(format!("{used:.1}% used"));
+            }
+            if let Some(reset) = quota["resets_at"].as_i64() {
+                parts.push(format!("resets {}", stamp(reset)));
+            }
+            if let Some(until) = quota["exhausted_until"].as_i64() {
+                parts.push(format!("paused until {}", stamp(until)));
+            }
+            if !parts.is_empty() {
+                println!("  quota: {}", parts.join(" · "));
+            }
+        }
+        println!(
+            "  fresh {} · cached {} · output {} · turns {}",
+            compact(account["fresh_input"].as_i64().unwrap_or(0)),
+            compact(account["cached_input"].as_i64().unwrap_or(0)),
+            compact(account["output"].as_i64().unwrap_or(0)),
+            account["turns"].as_i64().unwrap_or(0),
+        );
+        println!(
+            "  {:<12} {:<30} {:>10} {:>10} {:>9} {:>6}",
+            "day", "model", "fresh", "cached", "output", "turns"
+        );
+        for row in account["usage"].as_array().cloned().unwrap_or_default() {
+            println!(
+                "  {:<12} {:<30} {:>10} {:>10} {:>9} {:>6}",
+                row["day"].as_str().unwrap_or("?"),
+                row["model"].as_str().unwrap_or("?"),
+                compact(row["fresh_input"].as_i64().unwrap_or(0)),
+                compact(row["cached_input"].as_i64().unwrap_or(0)),
+                compact(row["output"].as_i64().unwrap_or(0)),
+                row["turns"].as_i64().unwrap_or(0),
+            );
+        }
+        println!();
+    }
+}
+
+fn compact(value: i64) -> String {
+    match value.abs() {
+        0..=9_999 => value.to_string(),
+        10_000..=999_999 => format!("{:.1}k", value as f64 / 1_000.0),
+        _ => format!("{:.1}M", value as f64 / 1_000_000.0),
+    }
+}
+
+fn stamp(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .map_or_else(|| epoch.to_string(), |at| at.to_rfc3339())
 }

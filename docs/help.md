@@ -174,6 +174,23 @@ Schedules and monitors keep running when a sheet detaches. For recurring
 schedules, add `--catch-up` before the pipe to run one missed occurrence
 after a daemon restart.
 
+## Usage and limits
+
+Paper records every response's token usage per account, model and day.
+`paper usage` (optionally `--days N`) prints fresh, cached and output tokens
+plus the latest provider quota snapshot. `session.info` carries the same data
+for one session.
+
+ChatGPT plan quota is shared with Codex, Work and other agentic surfaces. By
+default, children spawned from a plan-billed session go to an API-key route
+(DeepSeek in the stock configuration) instead of the plan. Configure
+`[agents]` in `config.toml` to change child routing, spawn caps, the default
+child token budget, and the number of concurrent plan requests. When a
+plan-limit failure is seen, Paper fails plan-billed turns fast until the
+provider reset time (or `exhaustion_cooldown_secs`) instead of retrying into
+the wall. `[limits] plan_weekly_fresh_tokens` can cap Paper's own weekly
+share; it cannot see traffic from other clients.
+
 ## Headless use and recovery
 
 ```sh

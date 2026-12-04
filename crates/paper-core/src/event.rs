@@ -35,6 +35,7 @@ pub enum Outcome {
     Cancelled,
     StepLimit,
     GoalStopped,
+    BudgetExhausted,
     ProviderFailure,
     Interrupted,
 }
@@ -296,10 +297,20 @@ pub enum Event {
     },
     #[serde(rename = "usage")]
     Usage(Usage),
+    #[serde(rename = "rate.limit")]
+    RateLimit { snapshot: RateLimitSnapshot },
     #[serde(rename = "turn.completed")]
     TurnCompleted(Terminal),
     #[serde(rename = "turn.failed")]
     TurnFailed(Terminal),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RateLimitSnapshot {
+    pub used_percent: f64,
+    pub window_minutes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

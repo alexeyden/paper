@@ -51,6 +51,59 @@ pub struct Config {
     pub ui: UiConfig,
     pub web: WebConfig,
     pub project_memory: ProjectMemoryConfig,
+    pub agents: AgentsConfig,
+    pub limits: LimitsConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAuthChildren {
+    Inherit,
+    #[default]
+    ApiKey,
+    Deny,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    pub max_children: usize,
+    pub max_concurrent_children: usize,
+    pub max_depth: usize,
+    pub plan_auth_children: PlanAuthChildren,
+    pub child_route: Option<String>,
+    pub default_child_token_budget: Option<u64>,
+    pub max_concurrent_plan_turns: usize,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            max_children: 8,
+            max_concurrent_children: 4,
+            max_depth: 1,
+            plan_auth_children: PlanAuthChildren::ApiKey,
+            child_route: Some("deepseek/deepseek-flash".into()),
+            default_child_token_budget: Some(1_000_000),
+            max_concurrent_plan_turns: 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub plan_weekly_fresh_tokens: Option<u64>,
+    pub exhaustion_cooldown_secs: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            plan_weekly_fresh_tokens: None,
+            exhaustion_cooldown_secs: 3600,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -265,6 +318,21 @@ impl Config {
         Selection::resolve(&base, Some(provider.name()), Some(&base.model))
     }
 
+    pub fn agent_child_selection(&self) -> Result<Option<Selection>> {
+        let Some(route) = self.agents.child_route.as_deref() else {
+            return Ok(None);
+        };
+        let mut selection = Selection::resolve(&self.selection()?, None, Some(route))?;
+        if selection.route.provider == ProviderId::Openai {
+            selection.route.auth = self.providers.openai.auth;
+        }
+        ensure!(
+            selection.route.auth == AuthMode::ApiKey,
+            "[agents] child_route must use API-key billing"
+        );
+        Ok(Some(selection))
+    }
+
     pub fn task_routes(&self) -> Result<HashMap<TaskClass, Selection>> {
         let base = self.selection()?;
         self.routes
@@ -309,8 +377,24 @@ impl Config {
             );
         }
         config.task_routes()?;
+        config.agent_child_selection()?;
         config.defaults.context.validate()?;
         ensure!(config.defaults.max_steps > 0, "max_steps must be positive");
+        ensure!(
+            config.agents.max_children > 0
+                && config.agents.max_concurrent_children > 0
+                && config.agents.max_depth > 0
+                && config.agents.max_concurrent_plan_turns > 0,
+            "Agent limits must be positive"
+        );
+        ensure!(
+            config.agents.default_child_token_budget != Some(0),
+            "default_child_token_budget must be positive"
+        );
+        ensure!(
+            config.limits.plan_weekly_fresh_tokens != Some(0),
+            "plan_weekly_fresh_tokens must be positive"
+        );
         for (key, timeout) in [
             (
                 &config.providers.deepseek.api_key_env,

@@ -154,9 +154,13 @@ impl OpenAi {
             refresh,
         )
         .await?;
+        let rate_limit = rate_limit_snapshot(response.headers());
         let idle = self.idle;
         let plan = self.plan;
         Ok(Box::pin(async_stream::try_stream! {
+            if let Some(snapshot) = rate_limit {
+                yield ProviderEvent::RateLimit(snapshot);
+            }
             let mut sse = Sse::default();
             loop {
                 let chunk = http::chunk(&mut response, idle, &cancel, "OpenAI stream ended before completion").await?;
@@ -246,11 +250,66 @@ fn request_body(request: &CompletionRequest, plan: bool) -> Result<Value> {
         .model
         .strip_prefix("openai/")
         .unwrap_or(&request.model);
-    Ok(json!({
+    let mut body = json!({
         "model":model, "instructions":request.instructions,
         "input":wire_input(&request.history, &request.model, plan), "tools":tools,
         "stream":true, "store":false, "include":["reasoning.encrypted_content"],
-    }))
+    });
+    if let Some(key) = request.cache_key.as_deref().filter(|key| !key.is_empty()) {
+        body["prompt_cache_key"] = json!(key);
+    }
+    Ok(body)
+}
+
+fn header_number(headers: &reqwest::header::HeaderMap, name: &str) -> Option<f64> {
+    headers
+        .get(name)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn header_integer(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64> {
+    header_number(headers, name).map(|value| value as u64)
+}
+
+fn rate_limit_snapshot(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<paper_core::event::RateLimitSnapshot> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64);
+    let snapshot = |prefix: &str| {
+        let used_percent = header_number(headers, &format!("{prefix}-used-percent"))?;
+        let window_minutes = header_integer(headers, &format!("{prefix}-window-minutes"))?;
+        let resets_at = header_integer(headers, &format!("{prefix}-reset-at"))
+            .map(|value| value as i64)
+            .or_else(|| {
+                header_integer(headers, &format!("{prefix}-reset-after-seconds"))
+                    .map(|seconds| now.saturating_add(seconds as i64))
+            });
+        Some(paper_core::event::RateLimitSnapshot {
+            used_percent,
+            window_minutes,
+            resets_at,
+        })
+    };
+    let primary = snapshot("x-codex-primary");
+    let secondary = snapshot("x-codex-secondary");
+    match (primary, secondary) {
+        (Some(primary), Some(secondary)) => {
+            Some(if secondary.window_minutes > primary.window_minutes {
+                secondary
+            } else {
+                primary
+            })
+        }
+        (primary, None) => primary,
+        (None, secondary) => secondary,
+    }
 }
 
 fn usage(response: &Value) -> Result<Option<Usage>> {
@@ -343,6 +402,7 @@ mod tests {
             instructions: "Use workspace tools".into(),
             model: "openai/gpt-fixture".into(),
             history: vec![Message::User("Ask".into())],
+            cache_key: None,
             tools: vec![ToolDefinition {
                 name: "ask.user",
                 description: "Ask a question",
@@ -369,5 +429,59 @@ mod tests {
         assert_eq!(plan["store"], false);
         assert_eq!(plan["stream"], true);
         assert!(plan.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn cache_key_is_sent_when_present() {
+        let request = CompletionRequest {
+            instructions: "x".into(),
+            model: "openai/gpt-fixture".into(),
+            history: vec![Message::User("hi".into())],
+            cache_key: Some("ses_fixture".into()),
+            tools: Vec::new(),
+        };
+        let body = request_body(&request, false).unwrap();
+        assert_eq!(body["prompt_cache_key"], "ses_fixture");
+        let request = CompletionRequest {
+            cache_key: None,
+            ..request
+        };
+        let body = request_body(&request, false).unwrap();
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn codex_rate_limit_headers_prefer_the_weekly_window() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("42.5"),
+        );
+        headers.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("300"),
+        );
+        headers.insert(
+            "x-codex-primary-reset-after-seconds",
+            HeaderValue::from_static("60"),
+        );
+        headers.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("17"),
+        );
+        headers.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        headers.insert(
+            "x-codex-secondary-reset-at",
+            HeaderValue::from_static("1800000000"),
+        );
+        let snapshot = rate_limit_snapshot(&headers).expect("snapshot");
+        assert_eq!(snapshot.used_percent, 17.0);
+        assert_eq!(snapshot.window_minutes, 10080);
+        assert_eq!(snapshot.resets_at, Some(1_800_000_000));
+        assert!(rate_limit_snapshot(&HeaderMap::new()).is_none());
     }
 }

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 paper-core.workspace = true
+chrono.workspace = true
 paper-ui.workspace = true
 paper-blocks.workspace = true
 anyhow.workspace = true

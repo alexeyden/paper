@@ -165,6 +165,8 @@ impl Default for Defaults {
     }
 }
 
+const KIMI_PRO_CONTEXT_WINDOW: usize = 1_048_576;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ContextLimits {
@@ -190,7 +192,13 @@ impl ContextLimits {
             .get(model)
             .or_else(|| self.model_context_windows.get(model_name))
             .copied()
-            .unwrap_or(self.context_window)
+            .unwrap_or_else(|| {
+                if model_name == "k3.1-pro" {
+                    KIMI_PRO_CONTEXT_WINDOW
+                } else {
+                    self.context_window
+                }
+            })
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -203,6 +211,24 @@ impl ContextLimits {
             "compaction_threshold must be between zero and one"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod context_limit_tests {
+    use super::*;
+
+    #[test]
+    fn kimi_pro_defaults_to_one_million_and_accepts_overrides() {
+        let mut limits = ContextLimits::default();
+        assert_eq!(limits.window("kimi/k3.1-pro"), 1_048_576);
+        assert_eq!(limits.window("k3.1-pro"), 1_048_576);
+        assert_eq!(limits.window("deepseek/deepseek-flash"), 128_000);
+
+        limits
+            .model_context_windows
+            .insert("kimi/k3.1-pro".into(), 262_144);
+        assert_eq!(limits.window("kimi/k3.1-pro"), 262_144);
     }
 }
 

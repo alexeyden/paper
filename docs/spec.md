@@ -239,6 +239,7 @@ Paper is intended to be open source, so it can use OpenAI's **Sign in with ChatG
 - Default endpoint: `POST https://api.kimi.ai/coding/v1/chat/completions` for Kimi Pro/Coding subscriptions (OpenAI-compatible). Use `https://api.kimi.com/coding/v1` for the domestic console.
 - Auth: `Authorization: Bearer $KIMI_API_KEY`.
 - Default model: `k3.1-pro`; selecting the `kimi` provider without a model chooses it.
+- Paper's compaction window defaults to 1,048,576 tokens for this model and can be overridden under `[defaults.model_context_windows]`.
 - For the pay-as-you-go developer API, configure `https://api.moonshot.ai/v1` and select `kimi/kimi-k3.1-pro` explicitly.
 - Reasoning content and tool calls use the shared chat-completions adapter and are replayed in subsequent tool rounds.
 - Explicit session effort is sent as top-level `reasoning_effort` (`low`, `high`, or `max`). Paper maps the shared `medium` setting to `high`; omission uses Kimi's default.

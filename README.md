@@ -59,7 +59,7 @@ paper daemon stop
 
 Set a name with `--name` at creation. `paper logs` emits sequenced JSONL records. Headless turns accept `text`, `json`, and `stream-json` output formats. Set `--cwd`, `--model`, or `--provider` when creating a session. Resume inherits those settings. `paper kill` cancels the turn and archives the session. An explicit resume reopens it. A daemon restart restores waiting questions and marks unfinished dispatched tools as outcome unknown.
 
-Set `context_window` and `compaction_threshold` under `[defaults]` to adjust when Paper summarizes older exchanges. Use `[defaults.model_context_windows]` for per-model window overrides. Summaries live in `memory.md` alongside the original journal.
+Set `context_window` and `compaction_threshold` under `[defaults]` to adjust when Paper summarizes older exchanges. The default window is 128K tokens, except `kimi/k3.1-pro`, which defaults to 1M. Use `[defaults.model_context_windows]` for per-model overrides. Summaries live in `memory.md` alongside the original journal.
 
 Run `cargo test --locked --workspace` for the credential-free suite. The credential-free suite drives both CLI modes against a loopback DeepSeek-compatible fixture. See the [M2 validation notes](docs/m2-validation.md) for crash, replay, and Veter coverage.
 

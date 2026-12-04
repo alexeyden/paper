@@ -113,9 +113,35 @@ pub struct ToolEntry {
     pub status: ToolStatus,
 }
 
+fn display_name(name: &str) -> &str {
+    match name {
+        "fs.read" => "Read",
+        "fs.write" => "Write",
+        "fs.edit" => "Edit",
+        "fs.list" => "List",
+        "fs.glob" => "Glob",
+        "fs.grep" => "Search",
+        "shell.run" => "Shell",
+        "web.search" => "Web search",
+        "web.fetch" => "Fetch",
+        "ask.user" => "Question",
+        "agent.spawn" => "Spawn agent",
+        "agent.send" => "Send message",
+        "agent.wait" => "Wait for agent",
+        "memory.save" => "Save memory",
+        "memory.read" => "Read memory",
+        _ => name,
+    }
+}
+
 impl ToolEntry {
     pub fn heading(&self, index: usize) -> String {
-        format!("{}. {} · {}", index + 1, self.name, self.status.label())
+        format!(
+            "{}. {} · {}",
+            index + 1,
+            display_name(&self.name),
+            self.status.label()
+        )
     }
 
     pub(crate) fn description(&self) -> String {
@@ -128,7 +154,7 @@ impl ToolEntry {
     pub fn details(&self) -> String {
         let arguments = self.arguments.as_deref().unwrap_or("Unavailable");
         let output = self.output.as_deref().unwrap_or("—");
-        format!("Arguments\n{arguments}\n\nOutput\n{output}")
+        format!("Input\n{arguments}\n\nResult\n{output}")
     }
 }
 

@@ -690,8 +690,8 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
     terminal.send(b"\t\x1b[B\r").await;
     terminal
         .until("tool details ordered in the inspector", |pty| {
-            pty.screen.text("chrome", "1. fs.read · Completed")
-                && pty.screen.text("chrome", "2. shell.run · Running")
+            pty.screen.text("chrome", "1. Read · Completed")
+                && pty.screen.text("chrome", "2. Shell · Running")
         })
         .await;
     notify_fixture(&mut peer, 7, "tool.completed", json!({"call_id":"check","name":"shell.run","result":{"ok":false,"error":{"code":"exit","message":"shell failed"}}})).await;
@@ -699,7 +699,7 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
     notify_fixture(&mut peer, 8, "text.delta", json!({"text":text})).await;
     terminal
         .until("tool inspector updates live", |pty| {
-            pty.screen.text("chrome", "2. shell.run · Failed")
+            pty.screen.text("chrome", "2. Shell · Failed")
                 && pty.screen.text("sheet", "Reply after tools")
                 && pty.screen.text("sheet", "Responding…")
         })
@@ -766,8 +766,8 @@ async fn interactive_reasoning_folds_into_the_tool_inspector() {
     )
     .await;
     terminal
-        .until("reasoning streams as a disclosure", |pty| {
-            pty.screen.text("sheet", "Reasoning")
+        .until("reasoning streams as a thought-only activity", |pty| {
+            pty.screen.text("sheet", "Thought for 1s") && !pty.screen.text("sheet", "Reasoning")
         })
         .await;
     notify_fixture(
@@ -802,7 +802,22 @@ async fn interactive_reasoning_folds_into_the_tool_inspector() {
             pty.screen.text("chrome", "Tool call inspector")
                 && pty.screen.text("chrome", "Thought for 1s")
                 && pty.screen.text("chrome", "I should read note.txt first")
-                && pty.screen.text("chrome", "1. fs.read · Completed")
+                && pty.screen.text("chrome", "1. Read · Completed")
+                && pty.screen.text("chrome", "Outline")
+                && pty.screen.text("chrome", "Tab Outline")
+        })
+        .await;
+    terminal.send(b"\t\x1b[B").await;
+    terminal
+        .until("outline jumps to the selected tool", |pty| {
+            pty.screen.text("chrome", "› 1. Read · Completed")
+                && pty.screen.text("chrome", "Enter Read")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("outline returns focus to the content", |pty| {
+            pty.screen.text("chrome", "Tab Outline")
         })
         .await;
     terminal.send(b"\x1b").await;
@@ -2047,14 +2062,13 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         .await;
     terminal
         .until("full-screen tool inspector", |pty| {
-            pty.screen.text("chrome", "Tool call inspector")
-                && pty.screen.text("chrome", "Arguments")
+            pty.screen.text("chrome", "Tool call inspector") && pty.screen.text("chrome", "Input")
         })
         .await;
     terminal.send(b"\x1b[F").await;
     terminal
         .until("scroll to shell call", |pty| {
-            pty.screen.text("chrome", "3. shell.run · Completed")
+            pty.screen.text("chrome", "3. Shell · Completed")
                 && pty.screen.text("chrome", "[REDACTED]")
         })
         .await;
@@ -2062,7 +2076,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.send(b"\x1b").await;
     terminal
         .until("return to the transcript", |pty| {
-            !pty.screen.text("chrome", "Arguments")
+            !pty.screen.text("chrome", "Input")
                 && pty
                     .screen
                     .text("sheet", "Read 1 file, edited 1 file, ran 1 shell command")

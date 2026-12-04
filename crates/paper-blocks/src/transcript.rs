@@ -84,6 +84,8 @@ pub struct Transcript {
     tools: HashMap<(Option<TurnId>, ToolCallId), ToolLocation>,
     tool_group: Option<(Option<TurnId>, usize)>,
     reasoning_span: (i64, i64),
+    reasoning_base_seconds: i64,
+    reasoning_block: Option<(Option<TurnId>, usize)>,
     passage: Option<(Option<TurnId>, Passage, usize)>,
 }
 
@@ -115,6 +117,8 @@ impl Transcript {
             tools: HashMap::new(),
             tool_group: None,
             reasoning_span: (0, 0),
+            reasoning_base_seconds: 0,
+            reasoning_block: None,
             passage: None,
         }
     }
@@ -197,6 +201,13 @@ impl Transcript {
             .is_some_and(|(_, index)| !shift(index))
         {
             self.tool_group = None;
+        }
+        if self
+            .reasoning_block
+            .as_mut()
+            .is_some_and(|(_, index)| !shift(index))
+        {
+            self.reasoning_block = None;
         }
         if self
             .passage
@@ -587,23 +598,18 @@ impl Transcript {
             Event::TurnStarted {} => {
                 self.active.clone_from(turn);
                 self.passage = None;
+                self.reasoning_block = None;
+                self.reasoning_base_seconds = 0;
                 self.tool_group = None;
             }
-            Event::TextDelta { text } => self.delta(turn, Passage::Text, text),
+            Event::TextDelta { text } => self.text_delta(turn, text),
             Event::ImageArtifact {
                 first_text_seq,
                 source,
                 path,
             } => self.image_artifact(*first_text_seq, source, path),
             Event::ReasoningDelta { text } if !text.is_empty() => {
-                let at = record.at.timestamp_millis();
-                if matches!(&self.passage, Some((active, Passage::Reasoning, _)) if active == turn)
-                {
-                    self.reasoning_span.1 = at;
-                } else {
-                    self.reasoning_span = (at, at);
-                }
-                self.delta(turn, Passage::Reasoning, text);
+                self.reasoning_delta(turn, text, record.at.timestamp_millis());
             }
             Event::ReasoningDelta { .. } => {}
             Event::ToolStarted {
@@ -619,7 +625,7 @@ impl Transcript {
                             name: name.clone(),
                             path: arguments["path"].as_str().map(str::to_owned),
                             preview: tool_preview(name, arguments),
-                            arguments: serde_json::to_string_pretty(arguments).ok(),
+                            arguments: tool_arguments(arguments),
                             output: None,
                             status: ToolStatus::Running,
                         },
@@ -812,19 +818,18 @@ impl Transcript {
     }
 
     fn append_tool(&mut self, turn: &Option<TurnId>, entry: ToolEntry) -> ToolLocation {
-        if let Some((index, reasoning)) = self.take_reasoning(turn) {
-            self.replace(
-                index,
-                Content::ToolGroup(ToolGroup {
-                    calls: vec![entry],
-                    reasoning: Some(reasoning),
-                }),
-            );
-            self.tool_group = Some((turn.clone(), index));
-            return ToolLocation {
-                block: index,
-                call: 0,
-            };
+        if let Some((active, Passage::Reasoning, index)) = self.passage.take() {
+            if &active == turn && index + 1 == self.blocks.len() {
+                let Content::ToolGroup(group) = &mut self.blocks[index].content else {
+                    unreachable!()
+                };
+                let call = group.calls.len();
+                group.calls.push(entry);
+                self.touch(index);
+                self.tool_group = Some((turn.clone(), index));
+                self.reasoning_block = Some((turn.clone(), index));
+                return ToolLocation { block: index, call };
+            }
         }
         if let Some((active, index)) = &self.tool_group {
             let block = *index;
@@ -835,6 +840,7 @@ impl Transcript {
                 let call = group.calls.len();
                 group.calls.push(entry);
                 self.touch(block);
+                self.reasoning_block = Some((turn.clone(), block));
                 return ToolLocation { block, call };
             }
         }
@@ -843,27 +849,105 @@ impl Transcript {
             reasoning: None,
         }));
         self.tool_group = Some((turn.clone(), block));
+        self.reasoning_block = Some((turn.clone(), block));
         ToolLocation { block, call: 0 }
     }
 
-    /// Replaces a reasoning passage that directly precedes a tool call with
-    /// the tool group carrying its transcription.
-    fn take_reasoning(&mut self, turn: &Option<TurnId>) -> Option<(usize, ToolReasoning)> {
-        let (active, kind, index) = self.passage.take()?;
-        if kind != Passage::Reasoning || &active != turn || index + 1 != self.blocks.len() {
-            return None;
+    fn reasoning_delta(&mut self, turn: &Option<TurnId>, text: &str, at: i64) {
+        if let Some((active, Passage::Reasoning, index)) = &self.passage {
+            if active == turn {
+                let index = *index;
+                self.reasoning_span.1 = at;
+                let elapsed = (self.reasoning_span.1 - self.reasoning_span.0).max(0) / 1000;
+                let seconds = self.reasoning_base_seconds + elapsed.max(1);
+                let Content::ToolGroup(group) = &mut self.blocks[index].content else {
+                    unreachable!()
+                };
+                let reasoning = group.reasoning.as_mut().expect("reasoning passage");
+                reasoning.text.push_str(text);
+                reasoning.seconds = Some(seconds);
+                self.touch(index);
+                return;
+            }
         }
-        let Content::Disclosure { text, .. } = &mut self.blocks[index].content else {
-            return None;
+        // A provider may finish a fragmented reasoning passage after visible
+        // text. Reattach it without counting the intervening text time.
+        if self.merge_late_reasoning(turn, text, at) {
+            return;
+        }
+
+        self.reasoning_span = (at, at);
+        let existing = self.tool_group.as_ref().and_then(|(active, index)| {
+            (active == turn && index + 1 == self.blocks.len()).then_some(*index)
+        });
+        let new = existing.is_none();
+        let index = existing.unwrap_or_else(|| {
+            self.push(Content::ToolGroup(ToolGroup {
+                calls: Vec::new(),
+                reasoning: None,
+            }))
+        });
+        let Content::ToolGroup(group) = &mut self.blocks[index].content else {
+            unreachable!()
         };
-        let seconds = (self.reasoning_span.1 - self.reasoning_span.0).max(0) / 1000;
-        Some((
-            index,
-            ToolReasoning {
-                text: std::mem::take(text),
-                seconds: Some(seconds.max(1)),
-            },
-        ))
+        let previous = group
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.seconds)
+            .unwrap_or(0);
+        if let Some(reasoning) = &mut group.reasoning {
+            if !reasoning.text.is_empty() {
+                reasoning.text.push_str("\n\n");
+            }
+            reasoning.text.push_str(text);
+            reasoning.seconds = Some(previous + 1);
+        } else {
+            group.reasoning = Some(ToolReasoning {
+                text: text.into(),
+                seconds: Some(1),
+            });
+        }
+        self.reasoning_base_seconds = previous;
+        if !new {
+            self.touch(index);
+        }
+        self.tool_group = Some((turn.clone(), index));
+        self.reasoning_block = Some((turn.clone(), index));
+        self.passage = Some((turn.clone(), Passage::Reasoning, index));
+    }
+
+    fn merge_late_reasoning(&mut self, turn: &Option<TurnId>, text: &str, at: i64) -> bool {
+        if !matches!(&self.passage, Some((active, Passage::Text, _)) if active == turn) {
+            return false;
+        }
+        let Some((active, index)) = &self.reasoning_block else {
+            return false;
+        };
+        if active != turn {
+            return false;
+        }
+        let index = *index;
+        let Content::ToolGroup(group) = &mut self.blocks[index].content else {
+            return false;
+        };
+        let previous = group
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.seconds)
+            .unwrap_or(0);
+        if let Some(reasoning) = &mut group.reasoning {
+            reasoning.text.push_str(text);
+        } else {
+            group.reasoning = Some(ToolReasoning {
+                text: text.into(),
+                seconds: Some(1),
+            });
+        }
+        self.reasoning_base_seconds = previous;
+        self.reasoning_span = (at, at);
+        self.touch(index);
+        self.passage = Some((turn.clone(), Passage::Reasoning, index));
+        true
     }
 
     fn tool_entry(&mut self, location: &ToolLocation) -> &mut ToolEntry {
@@ -873,39 +957,122 @@ impl Transcript {
         &mut group.calls[location.call]
     }
 
-    fn delta(&mut self, turn: &Option<TurnId>, kind: Passage, text: &str) {
+    fn text_delta(&mut self, turn: &Option<TurnId>, text: &str) {
         if text.is_empty() {
             return;
         }
-        if let Some((active, last, index)) = &self.passage {
-            if active == turn && *last == kind {
+        if let Some((active, Passage::Text, index)) = &self.passage {
+            if active == turn {
                 let index = *index;
-                match &mut self.blocks[index].content {
-                    Content::Markdown(body) | Content::Disclosure { text: body, .. } => {
-                        body.push_str(text)
-                    }
-                    Content::Activity { .. }
-                    | Content::User(_)
-                    | Content::Plain { .. }
-                    | Content::ToolGroup(_) => {
-                        unreachable!()
-                    }
-                }
+                let Content::Markdown(body) = &mut self.blocks[index].content else {
+                    unreachable!()
+                };
+                body.push_str(text);
                 self.touch(index);
                 return;
             }
         }
-        let index = self.push(match kind {
-            Passage::Text => Content::Markdown(text.into()),
-            Passage::Reasoning => Content::Disclosure {
-                title: "Reasoning".into(),
-                text: text.into(),
-                tone: Tone::Muted,
-                open: false,
-            },
-        });
-        self.passage = Some((turn.clone(), kind, index));
+        let index = self.push(Content::Markdown(text.into()));
+        self.passage = Some((turn.clone(), Passage::Text, index));
     }
+}
+
+fn tool_arguments(arguments: &Value) -> Option<String> {
+    let object = arguments.as_object()?;
+    (!object.is_empty()).then(|| human_object(object))
+}
+
+fn human_object(object: &serde_json::Map<String, Value>) -> String {
+    const ORDER: &[&str] = &[
+        "path",
+        "command",
+        "query",
+        "url",
+        "pattern",
+        "old_string",
+        "new_string",
+        "content",
+        "text",
+        "prompt",
+        "start_line",
+        "limit",
+        "timeout",
+        "stdout",
+        "stderr",
+        "exit_code",
+    ];
+    let mut keys = ORDER
+        .iter()
+        .filter(|key| object.contains_key(**key))
+        .map(|key| (*key).to_owned())
+        .collect::<Vec<_>>();
+    let mut remaining = object
+        .keys()
+        .filter(|key| !ORDER.contains(&key.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    remaining.sort();
+    keys.extend(remaining);
+    keys.iter()
+        .filter_map(|key| object.get(key).map(|value| human_field(key, value)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn human_field(key: &str, value: &Value) -> String {
+    let label = match key {
+        "id" => "ID".into(),
+        "url" => "URL".into(),
+        "cwd" => "Working directory".into(),
+        "old_string" => "Find".into(),
+        "new_string" => "Replace".into(),
+        "start_line" => "First line".into(),
+        "timeout" => "Timeout (seconds)".into(),
+        "stdout" => "Standard output".into(),
+        "stderr" => "Standard error".into(),
+        "exit_code" => "Exit code".into(),
+        "lines" => "Content".into(),
+        _ => {
+            let words = key.replace('_', " ");
+            let mut chars = words.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        }
+    };
+    match value {
+        Value::String(text) if !text.contains('\n') && text.len() <= 160 => {
+            format!("{label}: {}", if text.is_empty() { "—" } else { text })
+        }
+        Value::Number(_) | Value::Bool(_) => format!("{label}: {}", human_value(value)),
+        _ => format!("{label}:\n{}", indent(&human_value(value))),
+    }
+}
+
+fn human_value(value: &Value) -> String {
+    match value {
+        Value::Null => "—".into(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Object(_) | Value::Array(_) => human_value(item),
+                _ => format!("- {}", human_value(item)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        Value::Object(object) => human_object(object),
+    }
+}
+
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn tool_preview(name: &str, arguments: &Value) -> Option<String> {
@@ -933,13 +1100,15 @@ fn tool_preview(name: &str, arguments: &Value) -> Option<String> {
 }
 
 fn tool_output(result: &ToolResult) -> Option<String> {
-    let data = result
-        .data
+    let error = result
+        .error
         .as_ref()
-        .and_then(|data| serde_json::to_string_pretty(data).ok());
-    match (&result.error, data) {
-        (Some(error), Some(data)) => Some(format!("{}: {}\n\n{data}", error.code, error.message)),
-        (Some(error), None) => Some(format!("{}: {}", error.code, error.message)),
-        (None, data) => data,
+        .map(|error| format!("Error ({}): {}", error.code, error.message));
+    let data = result.data.as_ref().map(human_value);
+    match (error, data) {
+        (Some(error), Some(data)) => Some(format!("{error}\n\n{data}")),
+        (Some(error), None) => Some(error),
+        (None, Some(data)) => Some(data),
+        (None, None) => None,
     }
 }

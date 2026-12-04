@@ -639,10 +639,14 @@ struct Block {
 - Collapsed height is one row; expanded height is computed lazily.
 - Collapse state is keyed by block id and persisted in session UI state.
 - Tool results start collapsed (`Bash: cargo test — 42 lines, 1.2 s`).
-- Reasoning that directly precedes a tool call is folded into that tool group.
-  The group summarizes it as `Thought for 12s`; the tool inspector shows the
-  full transcription. Reasoning without a following tool call stays a
-  collapsed disclosure.
+- Consecutive reasoning and tool rounds between visible replies share one
+  collapsed activity group. The summary accumulates thinking time and calls;
+  the tool inspector shows the full reasoning transcription and call details.
+  Inputs and results use labeled, human-readable sections instead of raw JSON.
+  A right-hand outline lists reasoning and calls; Tab focuses it, Up/Down
+  selects and jumps, and Enter returns focus to the content.
+  Reasoning without tools is a thought-only activity, and late reasoning
+  fragments reattach to their earlier group instead of forming disclosures.
 - Errors auto-expand.
 - The active streaming assistant block is always expanded.
 - Collapsing affects only the view; the model always receives the full content.

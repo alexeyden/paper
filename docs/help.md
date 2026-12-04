@@ -43,11 +43,15 @@ For example, ask Paper to summarize the files in the current directory.
   Press Enter to read their details.
   Select an agent message and press `i` to inspect its session and message IDs, or `r` to reply.
 - Running tool calls show their names and argument previews in the sheet.
-  Finished calls fold into an activity summary such as “Thought for 12s, read 3 files, ran 1 shell command.”
-  Reasoning that precedes a tool call is kept with that group, and the group
-  shows only how long the model thought. Select the group and press Enter to
-  inspect its reasoning transcription, calls and outputs.
-  Esc returns to the selected entry.
+  Consecutive reasoning and tool rounds between visible replies share one
+  collapsed activity summary such as “Thought for 12s, read 3 files, ran 1
+  shell command.” Thinking time and calls accumulate across the group.
+  Reasoning without tools is a thought-only activity rather than a separate
+  disclosure. Select the group and press Enter to inspect its reasoning
+  transcription, calls and outputs. Inputs and results use labeled, readable
+  sections rather than raw JSON. On wide sheets, the inspector has an outline
+  on the right: Tab focuses it, Up/Down jumps to reasoning or a call, and Enter
+  returns to the text. Esc returns to the selected entry.
 - With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.
 - Click a Markdown link to open its chooser, or press `l` on a selected entry

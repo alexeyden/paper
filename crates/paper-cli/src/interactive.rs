@@ -400,6 +400,22 @@ struct Reader {
     blocks: Vec<Block>,
     viewport: Viewport,
     group: Option<InspectedGroup>,
+    outline: Vec<OutlineEntry>,
+    selected: usize,
+    focus: ReaderFocus,
+    outline_visible: bool,
+}
+
+struct OutlineEntry {
+    block: usize,
+    label: String,
+}
+
+#[derive(Default, PartialEq)]
+enum ReaderFocus {
+    #[default]
+    Content,
+    Outline,
 }
 
 struct InspectedGroup {
@@ -462,6 +478,10 @@ impl Reader {
             blocks,
             viewport,
             group: None,
+            outline: Vec::new(),
+            selected: 0,
+            focus: ReaderFocus::Content,
+            outline_visible: false,
         }
     }
 
@@ -488,8 +508,10 @@ impl Reader {
 
     fn tool_blocks(&mut self, group: &ToolGroup, revision: u64) {
         self.blocks.truncate(1);
+        self.outline.clear();
         let mut sequence = 1;
         if let Some(reasoning) = &group.reasoning {
+            let block = self.blocks.len();
             self.blocks.push(Block {
                 id: BlockId {
                     session: String::new(),
@@ -503,10 +525,15 @@ impl Reader {
                     tone: Tone::Muted,
                 },
             });
+            self.outline.push(OutlineEntry {
+                block,
+                label: reasoning.title(),
+            });
             sequence += 1;
         }
-        self.blocks
-            .extend(group.calls.iter().enumerate().map(|(index, call)| Block {
+        for (index, call) in group.calls.iter().enumerate() {
+            let block = self.blocks.len();
+            self.blocks.push(Block {
                 id: BlockId {
                     session: String::new(),
                     sequence: sequence + index as u64,
@@ -518,12 +545,54 @@ impl Reader {
                     text: call.details(),
                     tone: call.status.tone(),
                 },
-            }));
+            });
+            self.outline.push(OutlineEntry {
+                block,
+                label: call.heading(index),
+            });
+        }
+        self.selected = self.selected.min(self.outline.len().saturating_sub(1));
+    }
+
+    fn jump_to_outline(&mut self) {
+        let Some(entry) = self.outline.get(self.selected) else {
+            return;
+        };
+        let top = f64::from(self.viewport.y(entry.block)) + self.viewport.scroll();
+        self.viewport.scroll_to(top, &self.blocks);
     }
 
     fn key(&mut self, key: Key) -> bool {
+        if matches!(key, Key::Escape | Key::Ctrl('c')) {
+            return true;
+        }
+        if self.outline_visible && matches!(key, Key::Tab | Key::BackTab) {
+            self.focus = if self.focus == ReaderFocus::Outline {
+                ReaderFocus::Content
+            } else {
+                self.jump_to_outline();
+                ReaderFocus::Outline
+            };
+            return false;
+        }
+        if self.focus == ReaderFocus::Outline {
+            match key {
+                Key::Up | Key::Down | Key::Home | Key::End => {
+                    self.selected = match key {
+                        Key::Up => self.selected.saturating_sub(1),
+                        Key::Down => (self.selected + 1).min(self.outline.len() - 1),
+                        Key::Home => 0,
+                        Key::End => self.outline.len() - 1,
+                        _ => unreachable!(),
+                    };
+                    self.jump_to_outline();
+                }
+                Key::Enter | Key::Left | Key::Right => self.focus = ReaderFocus::Content,
+                _ => {}
+            }
+            return false;
+        }
         let amount = match key {
-            Key::Escape | Key::Ctrl('c') => return true,
             Key::Up => -1.0,
             Key::Down => 1.0,
             Key::PageUp => -(self.viewport.page() - 1.0).max(1.0),
@@ -538,22 +607,88 @@ impl Reader {
         false
     }
 
+    fn paint_outline(&self, page: Page, width: usize, theme: Theme) -> Vec<Draw> {
+        if width == 0 {
+            return Vec::new();
+        }
+        let x = page.x + (page.width - width) as f32;
+        let mut draws = vec![Draw::Rect {
+            bounds: [x, 0.0, width as f32, page.height],
+            color: theme.code_paper,
+        }];
+        draws.push(paint::text(
+            [x + 1.0, 0.4],
+            "Outline".into(),
+            theme.muted,
+            false,
+        ));
+        let row_height = 1.4;
+        let top = 2.0;
+        let room = (((page.height - top).max(0.0) as usize) / 2).max(1);
+        let first = self
+            .selected
+            .saturating_sub(room / 2)
+            .min(self.outline.len().saturating_sub(room));
+        for (row, (index, entry)) in self
+            .outline
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(room)
+            .enumerate()
+        {
+            let y = top + row as f32 * row_height;
+            let selected = index == self.selected;
+            if selected {
+                draws.push(Draw::Rect {
+                    bounds: [x + 0.25, y - 0.2, width as f32 - 0.5, 1.2],
+                    color: theme.user_paper,
+                });
+            }
+            let marker = if selected { "› " } else { "  " };
+            let label = layout::elide(&entry.label, width.saturating_sub(4));
+            draws.push(paint::text(
+                [x + 0.7, y],
+                format!("{marker}{label}"),
+                if selected && self.focus == ReaderFocus::Outline {
+                    theme.accent
+                } else {
+                    theme.ink
+                },
+                false,
+            ));
+        }
+        draws
+    }
+
     fn draw(&mut self, mut page: Page, rows: u16, theme: Theme, limit: usize) -> Vec<Draw> {
         page.height = f32::from(rows.saturating_sub(1));
+        let outline_width = if !self.outline.is_empty() && page.width >= 64 {
+            28.min(page.width / 3)
+        } else {
+            0
+        };
+        self.outline_visible = outline_width > 0;
+        if !self.outline_visible {
+            self.focus = ReaderFocus::Content;
+        }
+        let mut content = page;
+        content.width -= outline_width;
+        content.columns = (content.columns - outline_width as f32).max(1.0);
         let geometry = Geometry {
-            width: page.width,
-            cell: page.cell,
+            width: content.width,
+            cell: content.cell,
         };
         let visible = self.viewport.measure(
             &self.blocks,
-            f64::from(page.height),
+            f64::from(content.height),
             geometry,
             theme,
             [],
             |_| None,
         );
         let mut draws = paint::sheet(
-            page,
+            content,
             theme,
             &self.viewport,
             visible,
@@ -562,14 +697,22 @@ impl Reader {
             |_| None,
         )
         .commands;
+        draws.extend(self.paint_outline(page, outline_width, theme));
         let bottom = f32::from(rows.saturating_sub(1));
         draws.push(Draw::Rect {
             bounds: [0.0, bottom, page.columns, 1.0],
             color: theme.paper,
         });
+        let help = if self.focus == ReaderFocus::Outline {
+            "↑/↓ Jump · Enter Read · Tab Back · Esc Close"
+        } else if self.outline_visible {
+            "Tab Outline · ↑/↓ Scroll · PgUp/PgDn · Esc Close"
+        } else {
+            "↑/↓ Scroll · PgUp/PgDn · Esc Close"
+        };
         draws.push(paint::text(
             [page.x, bottom],
-            layout::elide("↑/↓ Scroll · PgUp/PgDn · Esc Close", page.width),
+            layout::elide(help, page.width),
             theme.muted,
             false,
         ));

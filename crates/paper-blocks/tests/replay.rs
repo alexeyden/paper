@@ -166,6 +166,62 @@ fn preserves_passages_tool_identity_and_pending_terminal_record() {
 }
 
 #[test]
+fn inspector_formats_inputs_and_results_as_readable_sections() {
+    let session = paper_core::ids::SessionId("ses_readable_tools".into());
+    let mut view = Transcript::new(session.clone());
+    for (index, (kind, data)) in [
+        (
+            "tool.started",
+            json!({"call_id":"edit","name":"fs.edit","arguments":{
+                "path":"note.txt","old_string":"draft\nline","new_string":"ready\nline"
+            }}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"edit","name":"fs.edit","result":{"ok":true,"data":{"bytes_written":10}}}),
+        ),
+        (
+            "tool.started",
+            json!({"call_id":"check","name":"shell.run","arguments":{
+                "command":"cargo test --workspace","timeout":30
+            }}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"check","name":"shell.run","result":{
+                "ok":true,"data":{"stdout":"all passed\n","stderr":"","exit_code":0}
+            }}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = serde_json::from_value(json!({"v":1,"at":"2026-11-28T10:00:01Z",
+            "seq":index+1,"session_id":session,"turn_id":"turn_readable","type":kind,"data":data}))
+        .unwrap();
+        view.apply(&record).unwrap();
+    }
+    let Content::ToolGroup(group) = &view.blocks()[0].content else {
+        panic!("expected tool group")
+    };
+    let edit = group.calls[0].details();
+    assert_eq!(group.calls[0].heading(0), "1. Edit · Completed");
+    assert!(edit.contains("Path: note.txt"));
+    assert!(edit.contains("Find:\n  draft\n  line"));
+    assert!(edit.contains("Replace:\n  ready\n  line"));
+    assert!(edit.contains("Bytes written: 10"));
+    assert!(!edit.contains("\"old_string\""));
+
+    let shell = group.calls[1].details();
+    assert_eq!(group.calls[1].heading(1), "2. Shell · Completed");
+    assert!(shell.contains("Command: cargo test --workspace"));
+    assert!(shell.contains("Timeout (seconds): 30"));
+    assert!(shell.contains("Standard output:\n  all passed"));
+    assert!(shell.contains("Exit code: 0"));
+    assert!(!shell.contains("\"stdout\""));
+}
+
+#[test]
 fn activity_summary_uses_observed_thinking_time_and_distinct_file_paths() {
     let session = paper_core::ids::SessionId("ses_summary".into());
     let mut view = Transcript::new(session.clone());
@@ -215,7 +271,7 @@ fn activity_summary_uses_observed_thinking_time_and_distinct_file_paths() {
 }
 
 #[test]
-fn each_tool_round_keeps_its_own_reasoning() {
+fn consecutive_tool_rounds_share_one_activity_group() {
     let session = paper_core::ids::SessionId("ses_rounds".into());
     let mut view = Transcript::new(session.clone());
     let events = [
@@ -244,35 +300,30 @@ fn each_tool_round_keeps_its_own_reasoning() {
         .unwrap();
         view.apply(&record).unwrap();
     }
-    let [first, second] = view.blocks() else {
-        panic!("expected one tool group per round")
+    let [group] = view.blocks() else {
+        panic!("expected one shared activity group")
     };
-    let Content::ToolGroup(first) = &first.content else {
-        panic!("expected the first group")
+    let Content::ToolGroup(group) = &group.content else {
+        panic!("expected an activity group")
     };
-    let Content::ToolGroup(second) = &second.content else {
-        panic!("expected the second group")
-    };
-    assert_eq!(first.calls[0].name, "fs.read");
+    assert_eq!(group.calls.len(), 2);
+    assert_eq!(group.calls[0].name, "fs.read");
+    assert_eq!(group.calls[1].name, "fs.write");
     assert_eq!(
-        first
+        group
             .reasoning
             .as_ref()
             .map(|reasoning| reasoning.text.as_str()),
-        Some("Read first")
+        Some("Read first\n\nNow write")
     );
-    assert_eq!(second.calls[0].name, "fs.write");
     assert_eq!(
-        second
-            .reasoning
-            .as_ref()
-            .map(|reasoning| reasoning.text.as_str()),
-        Some("Now write")
+        group.finished_summary().unwrap().0,
+        "Thought for 2s, read 1 file, wrote 1 file"
     );
 }
 
 #[test]
-fn reasoning_stays_a_disclosure_when_no_tool_call_follows() {
+fn reasoning_without_tools_is_a_thought_only_activity() {
     let session = paper_core::ids::SessionId("ses_reasoning".into());
     let mut view = Transcript::new(session.clone());
     let mut append = |second: u8, kind: &str, data: serde_json::Value| {
@@ -285,12 +336,93 @@ fn reasoning_stays_a_disclosure_when_no_tool_call_follows() {
     };
     append(1, "reasoning.delta", json!({"text":"Consider the options"}));
     append(2, "text.delta", json!({"text":"The answer."}));
-    assert!(matches!(
-        &view.blocks()[0].content,
-        Content::Disclosure { title, text, .. }
-            if title == "Reasoning" && text == "Consider the options"
-    ));
+    let Content::ToolGroup(group) = &view.blocks()[0].content else {
+        panic!("expected a thought-only activity")
+    };
+    assert!(group.calls.is_empty());
+    assert_eq!(
+        group
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.text.as_str()),
+        Some("Consider the options")
+    );
     assert_eq!(view.blocks()[1].content.text(), "The answer.");
+}
+
+#[test]
+fn late_reasoning_merges_back_into_its_activity() {
+    let session = paper_core::ids::SessionId("ses_late_reasoning".into());
+    let mut view = Transcript::new(session.clone());
+    for (index, (kind, data)) in [
+        ("reasoning.delta", json!({"text":"Keep it sho"})),
+        ("text.delta", json!({"text":"Visible reply"})),
+        ("reasoning.delta", json!({"text":"rt."})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = serde_json::from_value(json!({"v":1,"at":"2026-11-28T10:00:01Z",
+            "seq":index+1,"session_id":session,"turn_id":"turn_late_reasoning","type":kind,"data":data}))
+        .unwrap();
+        view.apply(&record).unwrap();
+    }
+    let [reasoning, reply] = view.blocks() else {
+        panic!("late reasoning should not add a trailing block")
+    };
+    let Content::ToolGroup(group) = &reasoning.content else {
+        panic!("expected a thought-only activity")
+    };
+    assert!(group.calls.is_empty());
+    assert_eq!(
+        group
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.text.as_str()),
+        Some("Keep it short.")
+    );
+    assert_eq!(reply.content.text(), "Visible reply");
+}
+
+#[test]
+fn late_reasoning_merges_into_folded_tool_reasoning() {
+    let session = paper_core::ids::SessionId("ses_late_folded_reasoning".into());
+    let mut view = Transcript::new(session.clone());
+    for (index, (kind, data)) in [
+        ("reasoning.delta", json!({"text":"Keep it sho"})),
+        (
+            "tool.started",
+            json!({"call_id":"read","name":"fs.read","arguments":{"path":"note.txt"}}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"read","name":"fs.read","result":{"ok":true}}),
+        ),
+        ("text.delta", json!({"text":"Visible reply"})),
+        ("reasoning.delta", json!({"text":"rt."})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = serde_json::from_value(json!({"v":1,"at":"2026-11-28T10:00:01Z",
+            "seq":index+1,"session_id":session,"turn_id":"turn_late_folded","type":kind,"data":data}))
+        .unwrap();
+        view.apply(&record).unwrap();
+    }
+    let [tools, reply] = view.blocks() else {
+        panic!("late folded reasoning should not add a trailing block")
+    };
+    let Content::ToolGroup(group) = &tools.content else {
+        panic!("expected tool group")
+    };
+    assert_eq!(
+        group
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.text.as_str()),
+        Some("Keep it short.")
+    );
+    assert_eq!(reply.content.text(), "Visible reply");
 }
 
 #[test]

@@ -57,15 +57,21 @@ impl Content {
             | Self::Markdown(text)
             | Self::Activity { text, .. }
             | Self::Disclosure { text, .. } => Cow::Borrowed(text),
-            Self::ToolGroup(group) => Cow::Owned(
-                group
-                    .calls
-                    .iter()
-                    .enumerate()
-                    .map(|(index, call)| format!("{}\n{}", call.heading(index), call.details()))
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            ),
+            Self::ToolGroup(group) => {
+                let reasoning = group
+                    .reasoning
+                    .as_ref()
+                    .map(|reasoning| format!("{}\n{}", reasoning.title(), reasoning.text));
+                Cow::Owned(
+                    reasoning
+                        .into_iter()
+                        .chain(group.calls.iter().enumerate().map(|(index, call)| {
+                            format!("{}\n{}", call.heading(index), call.details())
+                        }))
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                )
+            }
         }
     }
 }
@@ -127,9 +133,24 @@ impl ToolEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolReasoning {
+    pub text: String,
+    pub seconds: Option<i64>,
+}
+
+impl ToolReasoning {
+    pub fn title(&self) -> String {
+        match self.seconds.filter(|seconds| *seconds > 0) {
+            Some(seconds) => format!("Thought for {seconds}s"),
+            None => "Thought".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolGroup {
     pub calls: Vec<ToolEntry>,
-    pub thinking_seconds: Option<i64>,
+    pub reasoning: Option<ToolReasoning>,
 }
 
 impl ToolGroup {
@@ -181,11 +202,11 @@ impl ToolGroup {
                 actions.push((verb, noun, 1));
             }
         }
-        if actions.is_empty() && failed == 0 && unknown == 0 {
+        if actions.is_empty() && failed == 0 && unknown == 0 && self.reasoning.is_none() {
             return None;
         }
-        if let Some(seconds) = self.thinking_seconds {
-            clauses.push(format!("thought for {seconds}s"));
+        if let Some(reasoning) = &self.reasoning {
+            clauses.push(reasoning.title().to_lowercase());
         }
         for (verb, noun, count) in actions {
             let plural = match (count, noun) {

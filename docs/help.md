@@ -43,8 +43,10 @@ For example, ask Paper to summarize the files in the current directory.
   Press Enter to read their details.
   Select an agent message and press `i` to inspect its session and message IDs, or `r` to reply.
 - Running tool calls show their names and argument previews in the sheet.
-  Finished calls fold into an activity summary such as “Read 3 files, ran 1 shell command.” Select the group and press Enter
-  to inspect its calls and outputs.
+  Finished calls fold into an activity summary such as “Thought for 12s, read 3 files, ran 1 shell command.”
+  Reasoning that precedes a tool call is kept with that group, and the group
+  shows only how long the model thought. Select the group and press Enter to
+  inspect its reasoning transcription, calls and outputs.
   Esc returns to the selected entry.
 - With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.
@@ -184,8 +186,9 @@ after a daemon restart.
 
 Paper records every response's token usage per account, model and day.
 `paper usage` (optionally `--days N`) prints fresh, cached and output tokens
-plus the latest provider quota snapshot. `session.info` carries the same data
-for one session.
+plus the latest provider quota snapshot. Use `/usage` or `/usage DAYS` in the
+sheet to read the same report and provider limits without leaving the session.
+`session.info` carries the same data for one session.
 
 ChatGPT plan quota is shared with Codex, Work and other agentic surfaces. By
 default, children spawned from a plan-billed session go to an API-key route

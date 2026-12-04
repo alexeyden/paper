@@ -180,6 +180,10 @@ impl Layout {
                 if let Some((summary, tone)) = group.finished_summary() {
                     view.activity_row("🔧", &summary, w, view.color(tone), false);
                     if open {
+                        if let Some(reasoning) = &group.reasoning {
+                            view.label(&reasoning.title(), w);
+                            view.lines(&reasoning.text, 0.0, w, view.color(Tone::Muted));
+                        }
                         for (index, call) in group.calls.iter().enumerate() {
                             if call.status != ToolStatus::Running {
                                 view.label(&call.heading(index), w);

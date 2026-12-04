@@ -747,6 +747,112 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
 }
 
 #[tokio::test]
+async fn interactive_reasoning_folds_into_the_tool_inspector() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(
+        &mut peer,
+        2,
+        "user.prompt",
+        json!({"text":"Inspect note.txt"}),
+    )
+    .await;
+    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
+    notify_fixture(
+        &mut peer,
+        4,
+        "reasoning.delta",
+        json!({"text":"I should read note.txt first"}),
+    )
+    .await;
+    terminal
+        .until("reasoning streams as a disclosure", |pty| {
+            pty.screen.text("sheet", "Reasoning")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        5,
+        "tool.started",
+        json!({"call_id":"file","name":"fs.read","arguments":{"path":"note.txt"}}),
+    )
+    .await;
+    terminal
+        .until("reasoning folds into the tool group", |pty| {
+            pty.screen.text("sheet", "Thought for 1s")
+                && pty.screen.text("sheet", "Running · fs.read note.txt")
+                && !pty.screen.text("sheet", "Reasoning")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        6,
+        "tool.completed",
+        json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["note"]}}}),
+    )
+    .await;
+    terminal
+        .until("finished group summarizes the thinking", |pty| {
+            pty.screen.text("sheet", "Thought for 1s, read 1 file")
+        })
+        .await;
+    terminal.send(b"\t\x1b[B\r").await;
+    terminal
+        .until("inspector shows the reasoning transcription", |pty| {
+            pty.screen.text("chrome", "Tool call inspector")
+                && pty.screen.text("chrome", "Thought for 1s")
+                && pty.screen.text("chrome", "I should read note.txt first")
+                && pty.screen.text("chrome", "1. fs.read · Completed")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("inspector closes", |pty| {
+            !pty.screen.text("chrome", "Tool call inspector")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn interactive_usage_command_shows_provider_limits() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    // Clear the key retained from the VGE probe before entering the command.
+    terminal.send(b"\x7f/usage\r").await;
+    let request = expect_cli_request(&mut peer, "account.usage").await;
+    assert_eq!(request["params"]["days"], 7);
+    reply_to_cli(
+        &mut peer,
+        &request,
+        json!({"days":7,"since":"2026-11-28","accounts":[{
+            "account":"api-key:deepseek","auth":"api_key","quota":null,
+            "fresh_input":12_000,"cached_input":3_000,"output":4_500,"turns":3,
+            "usage":[]
+        }]}),
+    )
+    .await;
+    terminal
+        .until("usage dialog lists the account", |pty| {
+            pty.screen.text("chrome", "Usage and limits")
+                && pty
+                    .screen
+                    .text("chrome", "api-key:deepseek (api_key) · current")
+                && pty.screen.text("chrome", "fresh 12.0k")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("usage dialog closes", |pty| {
+            !pty.screen.text("chrome", "Usage and limits")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_prompt_moves_by_character_word_and_line_with_a_centered_caret() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

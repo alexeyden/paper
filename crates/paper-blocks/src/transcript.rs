@@ -4,7 +4,9 @@ use paper_core::{
     rpc::Attached,
     tool::ToolResult,
 };
-use paper_ui::sheet::{Block, BlockId, Content, Tone, ToolEntry, ToolGroup, ToolStatus};
+use paper_ui::sheet::{
+    Block, BlockId, Content, Tone, ToolEntry, ToolGroup, ToolReasoning, ToolStatus,
+};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -810,14 +812,20 @@ impl Transcript {
     }
 
     fn append_tool(&mut self, turn: &Option<TurnId>, entry: ToolEntry) -> ToolLocation {
-        let thinking_seconds = self.passage.take().and_then(|(active, kind, index)| {
-            let seconds = (self.reasoning_span.1 - self.reasoning_span.0) / 1000;
-            (kind == Passage::Reasoning
-                && &active == turn
-                && index + 1 == self.blocks.len()
-                && seconds > 0)
-                .then_some(seconds)
-        });
+        if let Some((index, reasoning)) = self.take_reasoning(turn) {
+            self.replace(
+                index,
+                Content::ToolGroup(ToolGroup {
+                    calls: vec![entry],
+                    reasoning: Some(reasoning),
+                }),
+            );
+            self.tool_group = Some((turn.clone(), index));
+            return ToolLocation {
+                block: index,
+                call: 0,
+            };
+        }
         if let Some((active, index)) = &self.tool_group {
             let block = *index;
             if active == turn && block + 1 == self.blocks.len() {
@@ -832,10 +840,30 @@ impl Transcript {
         }
         let block = self.push(Content::ToolGroup(ToolGroup {
             calls: vec![entry],
-            thinking_seconds,
+            reasoning: None,
         }));
         self.tool_group = Some((turn.clone(), block));
         ToolLocation { block, call: 0 }
+    }
+
+    /// Replaces a reasoning passage that directly precedes a tool call with
+    /// the tool group carrying its transcription.
+    fn take_reasoning(&mut self, turn: &Option<TurnId>) -> Option<(usize, ToolReasoning)> {
+        let (active, kind, index) = self.passage.take()?;
+        if kind != Passage::Reasoning || &active != turn || index + 1 != self.blocks.len() {
+            return None;
+        }
+        let Content::Disclosure { text, .. } = &mut self.blocks[index].content else {
+            return None;
+        };
+        let seconds = (self.reasoning_span.1 - self.reasoning_span.0).max(0) / 1000;
+        Some((
+            index,
+            ToolReasoning {
+                text: std::mem::take(text),
+                seconds: Some(seconds.max(1)),
+            },
+        ))
     }
 
     fn tool_entry(&mut self, location: &ToolLocation) -> &mut ToolEntry {

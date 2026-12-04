@@ -408,57 +408,80 @@ async fn daemon_status() -> Result<Value> {
 }
 
 fn print_usage(value: &Value) {
+    for line in usage_lines(value, None) {
+        println!("{line}");
+    }
+}
+
+/// Formats an `account.usage` reply for the CLI and the sheet's `/usage`
+/// dialog. `current` marks the account selected by the calling session.
+pub(crate) fn usage_lines(value: &Value, current: Option<&str>) -> Vec<String> {
     let accounts = value["accounts"].as_array().cloned().unwrap_or_default();
     if accounts.is_empty() {
-        println!(
+        return vec![format!(
             "No token usage recorded in the last {} days",
             value["days"].as_u64().unwrap_or(7)
-        );
-        return;
+        )];
     }
+    let mut lines = Vec::new();
     for account in accounts {
         let name = account["account"].as_str().unwrap_or("unknown");
         let auth = account["auth"].as_str().unwrap_or("unknown");
-        println!("{name} ({auth})");
-        if let Some(quota) = account.get("quota").filter(|quota| !quota.is_null()) {
-            let mut parts = Vec::new();
-            if let Some(used) = quota["used_percent"].as_f64() {
-                parts.push(format!("{used:.1}% used"));
+        let marker = if current == Some(name) {
+            " · current"
+        } else {
+            ""
+        };
+        lines.push(format!("{name} ({auth}){marker}"));
+        match account.get("quota").filter(|quota| !quota.is_null()) {
+            Some(quota) => {
+                let mut parts = Vec::new();
+                if let Some(used) = quota["used_percent"].as_f64() {
+                    let window = quota["window_minutes"]
+                        .as_u64()
+                        .map_or_else(String::new, |minutes| format!(" of {minutes}m window"));
+                    parts.push(format!("{used:.1}% used{window}"));
+                }
+                if let Some(reset) = quota["resets_at"].as_i64() {
+                    parts.push(format!("resets {}", stamp(reset)));
+                }
+                if let Some(until) = quota["exhausted_until"].as_i64() {
+                    parts.push(format!("paused until {}", stamp(until)));
+                }
+                if !parts.is_empty() {
+                    lines.push(format!("  quota: {}", parts.join(" · ")));
+                }
             }
-            if let Some(reset) = quota["resets_at"].as_i64() {
-                parts.push(format!("resets {}", stamp(reset)));
+            None if account["auth"].as_str() == Some("chatgpt_plan") => {
+                lines.push("  quota: no provider snapshot yet".into())
             }
-            if let Some(until) = quota["exhausted_until"].as_i64() {
-                parts.push(format!("paused until {}", stamp(until)));
-            }
-            if !parts.is_empty() {
-                println!("  quota: {}", parts.join(" · "));
-            }
+            None => {}
         }
-        println!(
+        lines.push(format!(
             "  fresh {} · cached {} · output {} · turns {}",
             compact(account["fresh_input"].as_i64().unwrap_or(0)),
             compact(account["cached_input"].as_i64().unwrap_or(0)),
             compact(account["output"].as_i64().unwrap_or(0)),
             account["turns"].as_i64().unwrap_or(0),
-        );
-        println!(
-            "  {:<12} {:<30} {:>10} {:>10} {:>9} {:>6}",
+        ));
+        lines.push(format!(
+            "  {:<12} {:<24} {:>8} {:>8} {:>7} {:>5}",
             "day", "model", "fresh", "cached", "output", "turns"
-        );
+        ));
         for row in account["usage"].as_array().cloned().unwrap_or_default() {
-            println!(
-                "  {:<12} {:<30} {:>10} {:>10} {:>9} {:>6}",
+            lines.push(format!(
+                "  {:<12} {:<24} {:>8} {:>8} {:>7} {:>5}",
                 row["day"].as_str().unwrap_or("?"),
                 row["model"].as_str().unwrap_or("?"),
                 compact(row["fresh_input"].as_i64().unwrap_or(0)),
                 compact(row["cached_input"].as_i64().unwrap_or(0)),
                 compact(row["output"].as_i64().unwrap_or(0)),
                 row["turns"].as_i64().unwrap_or(0),
-            );
+            ));
         }
-        println!();
+        lines.push(String::new());
     }
+    lines
 }
 
 fn compact(value: i64) -> String {
@@ -472,4 +495,35 @@ fn compact(value: i64) -> String {
 fn stamp(epoch: i64) -> String {
     chrono::DateTime::from_timestamp(epoch, 0)
         .map_or_else(|| epoch.to_string(), |at| at.to_rfc3339())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_lines_show_quota_limits_and_mark_the_current_account() {
+        let value = json!({"days":7,"accounts":[
+            {"account":"acct","auth":"chatgpt_plan",
+             "quota":{"used_percent":42.5,"window_minutes":300,"resets_at":1_800_000_000,
+                "exhausted_until":null},
+             "fresh_input":12_000,"cached_input":3_000,"output":4_500,"turns":3,
+             "usage":[{"day":"2026-12-04","model":"openai/gpt-6.1","fresh_input":12_000,
+                "cached_input":3_000,"output":4_500,"turns":3}]},
+            {"account":"api-key:kimi","auth":"api_key","quota":null,
+             "fresh_input":0,"cached_input":0,"output":0,"turns":0,"usage":[]}
+        ]});
+        let lines = usage_lines(&value, Some("acct"));
+        assert_eq!(lines[0], "acct (chatgpt_plan) · current");
+        assert!(lines[1].contains("42.5% used of 300m window"));
+        assert!(lines[1].contains("resets "));
+        assert!(lines.iter().any(|line| line.starts_with("  fresh 12.0k")));
+        assert!(lines.iter().any(|line| line == "api-key:kimi (api_key)"));
+    }
+
+    #[test]
+    fn usage_lines_report_an_empty_ledger() {
+        let lines = usage_lines(&json!({"days":14,"accounts":[]}), None);
+        assert_eq!(lines, ["No token usage recorded in the last 14 days"]);
+    }
 }

@@ -201,13 +201,96 @@ fn activity_summary_uses_observed_thinking_time_and_distinct_file_paths() {
         "tool.completed",
         json!({"call_id":"sh","name":"shell.run","result":{"ok":true}}),
     );
-    let Content::ToolGroup(group) = &view.blocks()[1].content else {
+    assert_eq!(view.blocks().len(), 1);
+    let Content::ToolGroup(group) = &view.blocks()[0].content else {
         panic!("expected tool group")
     };
+    let reasoning = group.reasoning.as_ref().expect("folded reasoning");
+    assert_eq!(reasoning.text, "First thought");
+    assert_eq!(reasoning.title(), "Thought for 13s");
     assert_eq!(
         group.finished_summary().unwrap().0,
         "Thought for 13s, read 3 files, ran 1 shell command"
     );
+}
+
+#[test]
+fn each_tool_round_keeps_its_own_reasoning() {
+    let session = paper_core::ids::SessionId("ses_rounds".into());
+    let mut view = Transcript::new(session.clone());
+    let events = [
+        ("reasoning.delta", json!({"text":"Read first"})),
+        (
+            "tool.started",
+            json!({"call_id":"read","name":"fs.read","arguments":{"path":"one.txt"}}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"read","name":"fs.read","result":{"ok":true}}),
+        ),
+        ("reasoning.delta", json!({"text":"Now write"})),
+        (
+            "tool.started",
+            json!({"call_id":"write","name":"fs.write","arguments":{"path":"two.txt"}}),
+        ),
+        (
+            "tool.completed",
+            json!({"call_id":"write","name":"fs.write","result":{"ok":true}}),
+        ),
+    ];
+    for (index, (kind, data)) in events.into_iter().enumerate() {
+        let record = serde_json::from_value(json!({"v":1,"at":"2026-11-28T10:00:01Z",
+            "seq":index+1,"session_id":session,"turn_id":"turn_rounds","type":kind,"data":data}))
+        .unwrap();
+        view.apply(&record).unwrap();
+    }
+    let [first, second] = view.blocks() else {
+        panic!("expected one tool group per round")
+    };
+    let Content::ToolGroup(first) = &first.content else {
+        panic!("expected the first group")
+    };
+    let Content::ToolGroup(second) = &second.content else {
+        panic!("expected the second group")
+    };
+    assert_eq!(first.calls[0].name, "fs.read");
+    assert_eq!(
+        first
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.text.as_str()),
+        Some("Read first")
+    );
+    assert_eq!(second.calls[0].name, "fs.write");
+    assert_eq!(
+        second
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.text.as_str()),
+        Some("Now write")
+    );
+}
+
+#[test]
+fn reasoning_stays_a_disclosure_when_no_tool_call_follows() {
+    let session = paper_core::ids::SessionId("ses_reasoning".into());
+    let mut view = Transcript::new(session.clone());
+    let mut append = |second: u8, kind: &str, data: serde_json::Value| {
+        let record = serde_json::from_value(json!({
+            "v":1, "at":format!("2026-11-28T10:00:{second:02}Z"), "seq":view.sequence + 1,
+            "session_id":session, "turn_id":"turn_reasoning", "type":kind, "data":data
+        }))
+        .unwrap();
+        view.apply(&record).unwrap();
+    };
+    append(1, "reasoning.delta", json!({"text":"Consider the options"}));
+    append(2, "text.delta", json!({"text":"The answer."}));
+    assert!(matches!(
+        &view.blocks()[0].content,
+        Content::Disclosure { title, text, .. }
+            if title == "Reasoning" && text == "Consider the options"
+    ));
+    assert_eq!(view.blocks()[1].content.text(), "The answer.");
 }
 
 #[test]

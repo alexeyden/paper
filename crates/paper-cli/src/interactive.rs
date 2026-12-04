@@ -488,11 +488,28 @@ impl Reader {
 
     fn tool_blocks(&mut self, group: &ToolGroup, revision: u64) {
         self.blocks.truncate(1);
+        let mut sequence = 1;
+        if let Some(reasoning) = &group.reasoning {
+            self.blocks.push(Block {
+                id: BlockId {
+                    session: String::new(),
+                    sequence,
+                },
+                revision,
+                image_artifacts: Vec::new(),
+                content: Content::Plain {
+                    label: Some(reasoning.title()),
+                    text: reasoning.text.clone(),
+                    tone: Tone::Muted,
+                },
+            });
+            sequence += 1;
+        }
         self.blocks
             .extend(group.calls.iter().enumerate().map(|(index, call)| Block {
                 id: BlockId {
                     session: String::new(),
-                    sequence: index as u64 + 1,
+                    sequence: sequence + index as u64,
                 },
                 revision,
                 image_artifacts: Vec::new(),
@@ -1295,6 +1312,13 @@ impl App {
                 })
                 .collect();
             self.info = Some(("Monitors".into(), rows, 0));
+        } else if method == "account.usage" {
+            let current = self.transcript.route.quota_account();
+            self.info = Some((
+                "Usage and limits".into(),
+                commands::usage_lines(&value, Some(&current)),
+                0,
+            ));
         } else if method == "session.goal" {
             let goal = &value["goal"];
             self.notice = Some(if goal.is_null() {
@@ -3029,6 +3053,13 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
                 "Use /auth status, /auth login [ACCOUNT], /auth logout [ACCOUNT] or /auth cancel",
             ),
         },
+        "/usage" if tail.is_empty() => Ok(("account.usage", json!({"days":7}))),
+        "/usage" => tail
+            .parse::<u64>()
+            .ok()
+            .filter(|days| (1..=90).contains(days))
+            .map(|days| ("account.usage", json!({"days":days})))
+            .ok_or("Use /usage [DAYS] with a number from 1 to 90"),
         "/effort" if tail.is_empty() => Ok(("session.effort", json!({}))),
         "/effort" => paper_core::route::Effort::parse(tail)
             .map(|effort| ("session.effort", json!({"effort":effort})))
@@ -3127,6 +3158,19 @@ mod effort_command_tests {
         }
         assert!(background_command("/effort extreme").unwrap().is_err());
         assert!(background_command("/effort high now").unwrap().is_err());
+    }
+
+    #[test]
+    fn usage_command_reads_the_ledger_for_the_default_or_given_days() {
+        let (method, args) = background_command("/usage").unwrap().unwrap();
+        assert_eq!(method, "account.usage");
+        assert_eq!(args, json!({"days":7}));
+        let (method, args) = background_command("/usage 30").unwrap().unwrap();
+        assert_eq!(method, "account.usage");
+        assert_eq!(args, json!({"days":30}));
+        for invalid in ["/usage 0", "/usage 91", "/usage week", "/usage 7 days"] {
+            assert!(background_command(invalid).unwrap().is_err(), "{invalid}");
+        }
     }
 }
 

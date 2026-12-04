@@ -639,6 +639,10 @@ struct Block {
 - Collapsed height is one row; expanded height is computed lazily.
 - Collapse state is keyed by block id and persisted in session UI state.
 - Tool results start collapsed (`Bash: cargo test — 42 lines, 1.2 s`).
+- Reasoning that directly precedes a tool call is folded into that tool group.
+  The group summarizes it as `Thought for 12s`; the tool inspector shows the
+  full transcription. Reasoning without a following tool call stays a
+  collapsed disclosure.
 - Errors auto-expand.
 - The active streaming assistant block is always expanded.
 - Collapsing affects only the view; the model always receives the full content.
@@ -697,7 +701,7 @@ Shadows:
 - History, slash commands, `@agent` mentions, `@file` completion.
 - VGE caret; no reliance on the terminal cursor.
 - `Esc` cancels the active turn; `Ctrl-C` twice exits.
-- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/effort`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
+- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/effort`, `/usage`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
 
 ### 14.8 Modals
 
@@ -892,9 +896,10 @@ fail or overspend:
 - Before a plan-billed request, Paper checks the ledger: an exhausted account
   fails fast until the provider reset (or `exhaustion_cooldown_secs`), and an
   optional `[limits] plan_weekly_fresh_tokens` caps Paper's own share.
-- `paper usage [--days N]` prints the ledger. Paper cannot see traffic from
-  other clients on the same subscription, so the local ledger is a guardrail,
-  not a mirror of the provider's meter.
+- `paper usage [--days N]` prints the ledger; the sheet's `/usage [DAYS]`
+  shows the same report and marks the current account. Paper cannot see
+  traffic from other clients on the same subscription, so the local ledger is
+  a guardrail, not a mirror of the provider's meter.
 
 ---
 

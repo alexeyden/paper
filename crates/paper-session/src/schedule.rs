@@ -458,8 +458,13 @@ fn validate_input(input: &PendingInput) -> anyhow::Result<()> {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
         "Invalid durable input ID or version"
     );
+    let limit = if matches!(input.source, InputSource::User { .. }) {
+        1024 * 1024
+    } else {
+        128 * 1024
+    };
     anyhow::ensure!(
-        !input.text.trim().is_empty() && input.text.len() <= 128 * 1024,
+        !input.text.trim().is_empty() && input.text.len() <= limit,
         "Invalid durable input text"
     );
     Ok(())
@@ -473,7 +478,8 @@ pub(crate) fn insert_input(tx: &Transaction<'_>, input: &PendingInput) -> anyhow
             intended_at,
             ..
         } => (Some(&schedule_id.0), intended_at),
-        InputSource::Session { intended_at, .. }
+        InputSource::User { intended_at }
+        | InputSource::Session { intended_at, .. }
         | InputSource::Message { intended_at, .. }
         | InputSource::Monitor { intended_at, .. } => (None, intended_at),
     };

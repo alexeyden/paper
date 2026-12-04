@@ -265,6 +265,87 @@ async fn wait_for_link_opener(log: &Path, invocation: &str) {
 }
 
 #[tokio::test]
+async fn queued_prompts_survive_daemon_crash_and_sheet_accepts_another_turn() {
+    let env = Env::new();
+    let command = "while [ ! -f release ]; do sleep .05; done";
+    let reply = |text| Response::Stream(choice(json!({"content":text}), None) + &done("stop"));
+    let (url, requests) = mock(vec![
+        Response::Stream(tool("wait", "shell_run", json!({"command":command}))),
+        reply("First queued reply"),
+        reply("Second queued reply"),
+        reply("After restart reply"),
+    ])
+    .await;
+    let mut daemon = env.daemon(&url).await;
+    let mut start = env.command(cli_binary());
+    start.arg("--cwd").arg(&env.cwd);
+    let mut terminal = pty::Pty::spawn(start, 110, 30);
+    terminal.probe(b"").await;
+    terminal
+        .until("ready", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+    terminal.send(b"Start work\r").await;
+    terminal
+        .until("running tool", |pty| {
+            pty.screen.text("sheet", "Running · shell.run")
+        })
+        .await;
+    for text in ["First follow-up", "Second follow-up"] {
+        terminal.send(text.as_bytes()).await;
+        terminal
+            .until("editable follow-up", |pty| pty.screen.text("chrome", text))
+            .await;
+        terminal.send(b"\r").await;
+        terminal
+            .until("queued follow-up", |pty| {
+                pty.screen.text("chrome", "Message queued") && !pty.screen.text("chrome", text)
+            })
+            .await;
+    }
+    daemon.kill().await.unwrap();
+    fs::write(env.cwd.join("release"), b"").unwrap();
+    let daemon = env.daemon(&url).await;
+    terminal
+        .until("queue drained after restart", |pty| {
+            pty.screen.text("sheet", "Second queued reply") && pty.screen.text("chrome", "Ready")
+        })
+        .await;
+    terminal.send(b"Continue in the same sheet\r").await;
+    terminal
+        .until("new turn after recovery", |pty| {
+            pty.screen.text("sheet", "After restart reply")
+        })
+        .await;
+    let requests = requests.await.unwrap();
+    let last_user: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            r["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        last_user,
+        [
+            "Start work",
+            "First follow-up",
+            "Second follow-up",
+            "Continue in the same sheet"
+        ]
+    );
+    terminal.send(b"/quit\r").await;
+    verify_pty_exit(terminal).await;
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn missing_ack_preserves_draft_and_late_ack_preserves_edits() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
@@ -994,13 +1075,15 @@ async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
         .await;
     assert_eq!(terminal.screen.updates - previous_updates, 1);
 
-    terminal.send(b"Retry me\r").await;
-    assert!(
-        timeout(Duration::from_millis(75), peer.fill_buf())
-            .await
-            .is_err(),
-        "submitted while terminal record pending"
-    );
+    terminal.send(b"After cancellation\r").await;
+    let queued = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(queued["params"]["queue_if_busy"], true);
+    reply_to_cli(&mut peer, &queued, json!({"queued":true})).await;
+    terminal
+        .until("queued while cancellation finishes", |pty| {
+            pty.screen.text("chrome", "Message queued")
+        })
+        .await;
     notify_fixture(
         &mut peer,
         106,
@@ -1014,7 +1097,7 @@ async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
         })
         .await;
     assert!(terminal.screen.text("sheet", "Partial"));
-    terminal.send(b"\r").await;
+    terminal.send(b"Retry me\r").await;
     let retry = expect_cli_request(&mut peer, "session.prompt").await;
     assert_eq!(retry["params"]["text"], "Retry me");
     let busy = rpc::response(

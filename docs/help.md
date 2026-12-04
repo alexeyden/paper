@@ -21,7 +21,9 @@ For example, ask Paper to summarize the files in the current directory.
 
 ## Sheet keys
 
-- Enter submits. Ctrl+J inserts a newline.
+- Enter submits. During a turn, Enter queues your message for the next turn.
+  Queued messages run in submission order and survive a daemon restart.
+  Ctrl+J inserts a newline.
 - In the prompt, Ctrl+A/E move to the start or end of the line, Ctrl+B/F
   move one character, and Alt+B/F or Ctrl+Left/Right move by word.
   Alt+D or Ctrl+Delete deletes forward by word. Ctrl+W or Alt+Backspace

@@ -1246,6 +1246,7 @@ impl Connection {
             }
             "session.prompt" => {
                 let Prompt {
+                    queue_if_busy,
                     session_id,
                     text,
                     submission_id,
@@ -1266,6 +1267,7 @@ impl Connection {
                 forward(&state.session(&session_id)?, |reply| Command::Prompt {
                     text,
                     submission: submission_id,
+                    queue_if_busy,
                     reply,
                 })
                 .await
@@ -1557,6 +1559,8 @@ struct Attach {
 
 #[derive(Deserialize)]
 struct Prompt {
+    #[serde(default)]
+    queue_if_busy: bool,
     session_id: SessionId,
     text: String,
     submission_id: Option<String>,

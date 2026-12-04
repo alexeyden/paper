@@ -40,6 +40,9 @@ pub struct Schedule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputSource {
+    User {
+        intended_at: DateTime<Utc>,
+    },
     Schedule {
         schedule_id: ScheduleId,
         intended_at: DateTime<Utc>,
@@ -78,7 +81,7 @@ impl InputSource {
     pub fn goal_id(&self) -> Option<&GoalId> {
         match self {
             Self::Schedule { goal_id, .. } | Self::Message { goal_id, .. } => goal_id.as_ref(),
-            Self::Session { .. } | Self::Monitor { .. } => None,
+            Self::User { .. } | Self::Session { .. } | Self::Monitor { .. } => None,
         }
     }
 }

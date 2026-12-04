@@ -6,7 +6,7 @@ use paper_core::{
     ids::{QuestionId, SessionId, TurnId},
     question::{Resolution, WaitingQuestion},
     rpc::{notification, RpcError, MAX_RESPONSE_BYTES},
-    schedule::{InputSource, PendingInput},
+    schedule::{InputDelivery, InputSource, PendingInput},
     session::Provenance,
 };
 use paper_providers::Provider;
@@ -74,6 +74,7 @@ pub(crate) enum Command {
         reply: Reply,
     },
     Prompt {
+        queue_if_busy: bool,
         text: String,
         submission: Option<String>,
         reply: Reply,
@@ -545,12 +546,16 @@ impl Session {
                 }
             }
             Command::Submission { id, reply } => {
-                let _ = reply.send(
-                    self.stored
-                        .submission(&id)
-                        .map(|turn_id| json!({"turn_id":turn_id}))
-                        .map_err(storage_error),
-                );
+                let _ = reply.send(self.queued_receipt(&id).and_then(|receipt| {
+                    match receipt {
+                        Some(receipt) => Ok(receipt),
+                        None => self
+                            .stored
+                            .submission(&id)
+                            .map(|turn_id| json!({"turn_id":turn_id}))
+                            .map_err(storage_error),
+                    }
+                }));
             }
             Command::Resume(reply) => {
                 let result = if self.close.is_empty() {
@@ -585,6 +590,7 @@ impl Session {
                 });
             }
             Command::Prompt {
+                queue_if_busy,
                 text,
                 submission,
                 reply,
@@ -593,7 +599,9 @@ impl Session {
                     .upgrade()
                     .filter(|_| !shutting_down)
                     .ok_or_else(|| RpcError::new(-32005, "Daemon is stopping"))
-                    .and_then(|sender| self.prompt(text, submission, None, sender));
+                    .and_then(|sender| {
+                        self.submit_user_prompt(text, submission, queue_if_busy, sender)
+                    });
                 let _ = reply.send(result);
             }
             Command::Input(input, reply) => {
@@ -937,12 +945,11 @@ impl Session {
                     _ => None,
                 };
                 let text = self.display_message(&input, receipt_turn)?;
-                let result = self.prompt(
-                    text,
-                    Some(input.id.0.clone()),
-                    Some(input.source.clone()),
-                    sender,
-                )?;
+                let source = match &input.source {
+                    InputSource::User { .. } => None,
+                    source => Some(source.clone()),
+                };
+                let result = self.prompt(text, Some(input.id.0.clone()), source, sender)?;
                 Some(serde_json::from_value(result["turn_id"].clone()).map_err(storage_error)?)
             }
         };
@@ -978,6 +985,87 @@ impl Session {
             }
             _ => self.work_operation(method, args, start_seq),
         }
+    }
+
+    fn queue_id(&self, submission: &str) -> paper_core::ids::InputId {
+        use base64::Engine;
+        let key = format!("{}\0{submission}", self.stored.meta.id.0);
+        let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        paper_core::ids::InputId(format!(
+            "input_user_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+        ))
+    }
+
+    fn queued_receipt(&self, submission: &str) -> Result<Option<Value>, RpcError> {
+        let delivery = self
+            .catalog
+            .lock()
+            .expect("catalog")
+            .input_delivery(&self.stored.meta.id, &self.queue_id(submission))
+            .map_err(storage_error)?;
+        Ok(delivery.map(|receipt| match receipt {
+            InputDelivery::Queued => json!({"queued":true}),
+            InputDelivery::Accepted { turn_id } => json!({"turn_id":turn_id}),
+            InputDelivery::Settled => json!({"settled":true}),
+        }))
+    }
+
+    fn submit_user_prompt(
+        &mut self,
+        text: String,
+        submission: Option<String>,
+        queue_if_busy: bool,
+        sender: mpsc::Sender<Command>,
+    ) -> Result<Value, RpcError> {
+        if queue_if_busy {
+            let key = submission
+                .as_deref()
+                .ok_or_else(|| RpcError::new(-32602, "Queueing requires a submission ID"))?;
+            if let Some(receipt) = self.queued_receipt(key)? {
+                return Ok(receipt);
+            }
+            if self.active.is_some()
+                || self.stored.waiting().is_some()
+                || self
+                    .catalog
+                    .lock()
+                    .expect("catalog")
+                    .queued_head(&self.stored.meta.id)
+                    .map_err(storage_error)?
+                    .is_some()
+            {
+                if let Some(turn) = self.stored.submission(key).map_err(storage_error)? {
+                    return Ok(json!({"turn_id":turn}));
+                }
+                if self.stored.meta.archived || !self.close.is_empty() || self.failed {
+                    return Err(RpcError::new(
+                        -32009,
+                        "Session unavailable for queued messages",
+                    ));
+                }
+                if text.trim().is_empty() {
+                    return Err(RpcError::new(-32602, "Prompt must not be empty"));
+                }
+                let input = PendingInput {
+                    version: 1,
+                    id: self.queue_id(key),
+                    session_id: self.stored.meta.id.clone(),
+                    text: self.settings.redactor.text(&text),
+                    source: InputSource::User {
+                        intended_at: (self.settings.clock)(),
+                    },
+                };
+                self.catalog
+                    .lock()
+                    .expect("catalog")
+                    .enqueue_input(&input)
+                    .map_err(storage_error)?;
+                self.settings.dispatch.notify_one();
+                return Ok(json!({"queued":true}));
+            }
+        }
+        self.prompt(text, submission, None, sender)
     }
 
     fn prompt(

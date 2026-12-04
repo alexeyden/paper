@@ -29,8 +29,31 @@ pub enum Command {
     Resume(String),
 }
 
+pub enum PromptReceipt {
+    Started(TurnId),
+    Finished,
+    Queued,
+    Missing,
+}
+
+impl PromptReceipt {
+    fn parse(value: &Value) -> Result<Self> {
+        if value["queued"] == true {
+            return Ok(Self::Queued);
+        }
+        anyhow::ensure!(
+            value["settled"] != true,
+            "Queued message was closed before delivery"
+        );
+        Ok(match serde_json::from_value(value["turn_id"].clone())? {
+            Some(id) => Self::Started(id),
+            None => Self::Missing,
+        })
+    }
+}
+
 pub enum Message {
-    Prompt(Result<Option<TurnId>>),
+    Prompt(Result<PromptReceipt>),
     Cancel(Result<bool>),
     PreferenceError(anyhow::Error),
     Operation(&'static str, Result<Value>),
@@ -394,7 +417,27 @@ async fn run(
     messages: &mpsc::Sender<Message>,
 ) -> Result<()> {
     let mut pending = HashMap::new();
+    let mut connection_error = None;
     loop {
+        if let Some(error) = connection_error.take() {
+            if !client.paged {
+                return Err(error);
+            }
+            let submission = pending.values().find_map(|op| match op {
+                Pending::Prompt(id, _) => Some(id.clone()),
+                _ => None,
+            });
+            client = reconnect(
+                &session,
+                &mut sequence,
+                &mut cursor_token,
+                submission,
+                &error,
+                messages,
+            )
+            .await?;
+            pending.clear();
+        }
         let prompt_deadline = client
             .paged
             .then(|| {
@@ -420,7 +463,7 @@ async fn run(
             command = commands.recv() => match command {
                 Some(Command::Prompt { text, submission }) => {
                     let result = timeout(Duration::from_secs(3), client.start_call("session.prompt", json!({
-                        "session_id":session,"text":text,"submission_id":submission,
+                        "session_id":session,"text":text,"submission_id":submission,"queue_if_busy":true,
                     }))).await;
                     match result {
                         Ok(Ok(id)) => {
@@ -440,23 +483,20 @@ async fn run(
                         }
                     }
                 }
-                Some(Command::Operation { method, mut args }) => {
-                    args["session_id"] = json!(session);
-                    let id = client.start_call(method, args).await?;
-                    pending.insert(id, Pending::Operation(method));
-                    continue;
-                }
-                Some(Command::Cancel(turn)) => {
-                    let id = client.start_call("session.cancel", json!({"session_id":session,"turn_id":turn})).await?;
-                    pending.insert(id, Pending::Cancel);
-                    continue;
-                }
-                Some(Command::Preference { block, collapsed }) => {
-                    if client.paged {
-                        let id = client.start_call("session.preference", json!({
-                            "session_id":session, "block_id":block, "collapsed":collapsed,
-                        })).await?;
-                        pending.insert(id, Pending::Preference);
+                Some(command @ (Command::Operation { .. } | Command::Cancel(_) | Command::Preference { .. })) => {
+                    let (method, args, request) = match command {
+                        Command::Operation { method, mut args } => {
+                            args["session_id"] = json!(session);
+                            (method, args, Pending::Operation(method))
+                        }
+                        Command::Cancel(turn) => ("session.cancel", json!({"session_id":session,"turn_id":turn}), Pending::Cancel),
+                        Command::Preference { block, collapsed } if client.paged => ("session.preference",
+                            json!({"session_id":session, "block_id":block, "collapsed":collapsed}), Pending::Preference),
+                        _ => continue,
+                    };
+                    match client.start_call(method, args).await {
+                        Ok(id) => { pending.insert(id, request); }
+                        Err(error) => { connection_error = Some(error); }
                     }
                     continue;
                 }
@@ -498,20 +538,22 @@ async fn run(
                 let frame = match received {
                     Ok(frame) => frame,
                     Err(error) => {
-                        if !client.paged { return Err(error); }
-                        let submission = pending.values().find_map(|op| match op {
-                            Pending::Prompt(id, _) => Some(id.clone()),
-                            _ => None,
-                        });
-                        client = reconnect(&session, &mut sequence, &mut cursor_token, submission, &error, messages).await?;
-                        pending.clear();
+                        connection_error = Some(error);
                         continue;
                     }
                 };
                 if frame["method"].is_string() {
+                    if frame["method"] == "connection.error" || (frame["method"] == "session.error" && frame["params"]["session_id"] == session.0) {
+                        let params = &frame["params"];
+                        connection_error = rpc_failure::<()>(params.get("error").unwrap_or(params)).err();
+                        continue;
+                    }
                     if frame["method"] == "session.event" && frame["params"]["session_id"] == session.0 {
                         let last = frame["params"]["seq"].as_u64().context("Missing event sequence")?;
-                        anyhow::ensure!(last == sequence + 1, "Session event sequence gap");
+                        if last != sequence + 1 {
+                            connection_error = Some(anyhow::anyhow!("Session event sequence gap"));
+                            continue;
+                        }
                         sequence = last;
                     }
                     Message::Notice(frame)
@@ -523,9 +565,7 @@ async fn run(
                         rpc_failure,
                     );
                     match operation {
-                        Pending::Prompt(..) => Message::Prompt(result.and_then(|value| {
-                            Ok(Some(serde_json::from_value(value["turn_id"].clone())?))
-                        })),
+                        Pending::Prompt(..) => Message::Prompt(result.and_then(PromptReceipt::parse)),
                         Pending::Cancel => Message::Cancel(result.and_then(|value| {
                             value["cancelled"].as_bool().context("Missing cancellation result")
                         })),
@@ -569,7 +609,7 @@ async fn reconnect(
         .await;
         if let Ok(Ok((mut client, mut baseline))) = connected {
             let result = async {
-                let reset = if baseline.reset {
+                let reset = if baseline.reset || baseline.after != *sequence {
                     Some(project(&mut client, &mut baseline).await?)
                 } else {
                     while *sequence < baseline.watermark {
@@ -591,7 +631,14 @@ async fn reconnect(
                             }),
                         )
                         .await?;
-                    Some(serde_json::from_value(result["turn_id"].clone())?)
+                    Some(PromptReceipt::parse(&result).map(|receipt| match receipt {
+                        PromptReceipt::Started(id)
+                            if baseline.active_turn_id.as_ref() != Some(&id) =>
+                        {
+                            PromptReceipt::Finished
+                        }
+                        receipt => receipt,
+                    }))
                 } else {
                     None
                 };
@@ -602,7 +649,7 @@ async fn reconnect(
                 *cursor_token = Some(baseline.cursor_token.clone());
                 messages.send(Message::Reconnected(baseline)).await?;
                 if let Some(accepted) = accepted {
-                    messages.send(Message::Prompt(Ok(accepted))).await?;
+                    messages.send(Message::Prompt(accepted)).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             }

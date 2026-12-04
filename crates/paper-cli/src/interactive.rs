@@ -1,12 +1,12 @@
 use crate::{
-    client::{rpc_failure, Client, ConnectionError, RemoteError},
+    client::{Client, ConnectionError, RemoteError},
     commands,
     composer::Composer,
     history::{History, Position},
     images::{Images, VIEW_LIMIT},
     input::{Input, Key},
     links,
-    live::{self, Command, Live, Message, Startup},
+    live::{self, Command, Live, Message, PromptReceipt, Startup},
     login::{self, Login},
     search::Search,
     tasks::{self, Tasks},
@@ -818,7 +818,7 @@ impl App {
                     return;
                 };
                 match result {
-                    Ok(Some(id)) => {
+                    Ok(PromptReceipt::Started(id)) => {
                         self.composer.accepted(text);
                         if completed.as_ref() != Some(&id) {
                             self.turn = Turn::Active {
@@ -830,7 +830,15 @@ impl App {
                             }
                         }
                     }
-                    Ok(None) => {
+                    Ok(PromptReceipt::Finished) => self.composer.accepted(text),
+                    Ok(PromptReceipt::Queued) => {
+                        self.composer.accepted(text);
+                        self.notice = Some("Message queued".into());
+                        if cancel {
+                            self.cancel(live);
+                        }
+                    }
+                    Ok(PromptReceipt::Missing) => {
                         self.retry = Some((submission, text));
                         self.notice = Some(
                             "Paper found no accepted submission. Press Enter to submit the draft."
@@ -940,7 +948,8 @@ impl App {
                     }
                 }
                 self.preferences(&baseline.preferences);
-                if matches!(self.turn, Turn::Active { .. }) && self.transcript.active.is_none() {
+                if matches!(&self.turn, Turn::Active { id, .. } if self.transcript.active.as_ref() != Some(id))
+                {
                     self.turn = Turn::Idle;
                 }
                 self.notice = None;
@@ -986,6 +995,13 @@ impl App {
                 self.transcript.apply(&record)?;
                 self.tasks.event(&record.event);
                 match record.event {
+                    Event::PromptAccepted {
+                        ref submission_id, ..
+                    } if submission_id.starts_with("input_user_")
+                        && self.notice.as_deref() == Some("Message queued") =>
+                    {
+                        self.notice = None;
+                    }
                     Event::ScheduleCount { count } => self.schedule_count = count,
                     Event::SessionArchive { archived: true } => self.schedule_count = 0,
                     _ => {}
@@ -1003,10 +1019,6 @@ impl App {
                 }
                 Ok(())
             }
-            Some("session.error") if params["session_id"] == self.transcript.session.0 => {
-                rpc_failure(&params["error"])
-            }
-            Some("connection.error") => rpc_failure(params),
             _ => Ok(()),
         }
     }
@@ -1453,7 +1465,9 @@ impl App {
                 }
             }
             "/new" | "/resume" | "/rename" => {}
-            _ if !self.connected || self.busy() || self.connecting => {}
+            _ if !self.connected
+                || matches!(self.turn, Turn::Pending { .. })
+                || self.connecting => {}
             _ if self.transcript.archived && !draft.is_empty() => {
                 self.notice = Some("Use /resume to reopen this archived session".into());
             }

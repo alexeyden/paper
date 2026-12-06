@@ -79,11 +79,10 @@ impl History {
         }
         if let Some(token) = self.token.clone() {
             let session = tail.session.clone();
-            let end = tail.sequence;
             self.job = Some((
                 position,
                 tokio::spawn(async move {
-                    live::history(session, token, after, through, Some(end))
+                    live::history(session, token, after, through, None)
                         .await
                         .map(Some)
                 }),
@@ -91,25 +90,26 @@ impl History {
         }
     }
 
-    pub(crate) fn earlier(&mut self, tail: &Transcript, rows: usize) {
+    pub(crate) fn earlier(&mut self, tail: &Transcript) {
         let view = self.displaying(tail);
-        if view.before != 0 {
-            let overlap = view.before.saturating_add(OVERLAP).min(view.sequence);
-            // Preserve all visible content, including streamed updates to a block.
-            let through = view
-                .blocks()
-                .iter()
-                .take(rows + 1)
-                .map(|block| block.revision)
-                .max()
-                .unwrap_or(overlap)
-                .max(overlap);
-            self.request(
-                tail,
-                overlap.saturating_sub(HISTORY_WINDOW),
-                through,
+        let before = view.before;
+        if before == 0 || self.job.is_some() {
+            return;
+        }
+        if let Some(token) = self.token.clone() {
+            let session = tail.session.clone();
+            let mut current = view.clone();
+            self.job = Some((
                 Position::Anchor,
-            );
+                tokio::spawn(async move {
+                    let start =
+                        live::activity_start(session.clone(), token.clone(), before).await?;
+                    let (older, preferences) =
+                        live::history(session, token, start, before, None).await?;
+                    current.prepend_history(older);
+                    Ok(Some((current, preferences)))
+                }),
+            ));
         }
     }
 

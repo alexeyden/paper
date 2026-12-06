@@ -1976,8 +1976,7 @@ impl App {
     fn scroll(&mut self, offset: f64) {
         let bottom = (self.viewport.total() - self.viewport.page()).max(0.0);
         if offset < 0.0 && self.history.displaying(&self.transcript).before != 0 {
-            self.history
-                .earlier(&self.transcript, self.viewport.page().ceil() as usize);
+            self.history.earlier(&self.transcript);
         } else if offset > bottom && self.history.window.is_some() && !self.history.loading() {
             if self
                 .history

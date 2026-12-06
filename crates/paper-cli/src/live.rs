@@ -335,6 +335,15 @@ fn fills_screen(
     viewport.total() >= height
 }
 
+pub async fn activity_start(session: SessionId, token: SessionId, before: u64) -> Result<u64> {
+    timeout(Duration::from_secs(8), async {
+        let mut client = handshake().await?;
+        client.activity_start(&session, &token, before).await
+    })
+    .await
+    .context("Timed out finding activity start")?
+}
+
 pub async fn history(
     session: SessionId,
     token: SessionId,
@@ -355,7 +364,7 @@ pub async fn history(
                     through.min(
                         transcript
                             .sequence
-                            .saturating_add(paper_core::rpc::HISTORY_WINDOW),
+                            .saturating_add(paper_core::rpc::HISTORY_PAGE),
                     ),
                 )
                 .await?;

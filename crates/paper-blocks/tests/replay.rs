@@ -78,6 +78,84 @@ fn live_projection_discards_old_blocks_and_preserves_a_streaming_reply() {
 }
 
 #[test]
+fn prepended_history_joins_split_markdown_without_changing_its_id() {
+    let session = paper_core::ids::SessionId("ses_prepend".into());
+    let event = |seq, text| {
+        serde_json::from_value::<Record>(json!({"v":1,"at":"2026-11-28T10:00:01Z",
+            "seq":seq,"session_id":session,"turn_id":"turn_prepend","type":"text.delta",
+            "data":{"text":text}}))
+        .unwrap()
+    };
+    let mut older = Transcript::new(session.clone());
+    older.apply(&event(1, "Earlier text. ")).unwrap();
+    let mut current = Transcript::starting_at(session.clone(), 1);
+    current.apply(&event(2, "Current text.")).unwrap();
+    let current_id = current.blocks()[0].id.clone();
+    current.prepend_history(older);
+    assert_eq!(current.blocks().len(), 1);
+    assert_eq!(current.blocks()[0].id, current_id);
+    assert_eq!(
+        current.blocks()[0].content.text(),
+        "Earlier text. Current text."
+    );
+    assert_eq!(current.before, 0);
+    assert_eq!(current.sequence, 2);
+}
+
+#[test]
+fn prepended_history_combines_activity_from_the_same_turn() {
+    let session = paper_core::ids::SessionId("ses_prepend_activity".into());
+    let events = [
+        json!({"v":1,"at":"2026-11-28T10:00:01Z","seq":1,"session_id":session,
+            "turn_id":"turn_prepend_activity","type":"reasoning.delta","data":{"text":"Earlier"}}),
+        json!({"v":1,"at":"2026-11-28T10:00:02Z","seq":2,"session_id":session,
+        "turn_id":"turn_prepend_activity","type":"tool.started","data":{
+            "call_id":"read","name":"fs.read","arguments":{"path":"note.txt"}
+        }}),
+        json!({"v":1,"at":"2026-11-28T10:00:03Z","seq":3,"session_id":session,
+        "turn_id":"turn_prepend_activity","type":"tool.completed","data":{
+            "call_id":"read","name":"fs.read","result":{"ok":true,"data":{"lines":"1\tready\n"}}
+        }}),
+        json!({"v":1,"at":"2026-11-28T10:00:04Z","seq":4,"session_id":session,
+            "turn_id":"turn_prepend_activity","type":"reasoning.delta","data":{"text":"Current"}}),
+    ];
+    let mut older = Transcript::new(session.clone());
+    let mut current = Transcript::starting_at(session, 3);
+    for value in &events {
+        let record: Record = serde_json::from_value(value.clone()).unwrap();
+        if record.seq <= 3 {
+            older.apply(&record).unwrap();
+        } else {
+            current.apply(&record).unwrap();
+        }
+    }
+    let current_id = current.blocks()[0].id.clone();
+    current.prepend_history(older);
+    assert_eq!(current.blocks().len(), 1);
+    assert_eq!(current.blocks()[0].id, current_id);
+    let Content::ToolGroup(group) = &current.blocks()[0].content else {
+        panic!("expected merged activity")
+    };
+    assert_eq!(group.calls.len(), 1);
+    assert_eq!(
+        group
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.text.as_str()),
+        Some("Earlier\n\nCurrent")
+    );
+    assert_eq!(
+        group
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.seconds),
+        Some(2)
+    );
+    assert_eq!(current.before, 0);
+    assert_eq!(current.sequence, 4);
+}
+
+#[test]
 fn snapshot_and_live_split_at_every_watermark() {
     for fixture in [
         include_str!("../../paper-session/tests/fixtures/m0.jsonl"),

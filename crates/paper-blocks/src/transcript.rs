@@ -79,6 +79,8 @@ pub struct Transcript {
     monitors: HashMap<MonitorId, MonitorBlock>,
     schedules: HashMap<ScheduleId, usize>,
     blocks: Vec<Block>,
+    block_turns: Vec<Option<TurnId>>,
+    event_turn: Option<TurnId>,
     changed: Vec<usize>,
     prompts: HashSet<TurnId>,
     tools: HashMap<(Option<TurnId>, ToolCallId), ToolLocation>,
@@ -112,6 +114,8 @@ impl Transcript {
             monitors: HashMap::new(),
             schedules: HashMap::new(),
             blocks: Vec::new(),
+            block_turns: Vec::new(),
+            event_turn: None,
             changed: Vec::new(),
             prompts: HashSet::new(),
             tools: HashMap::new(),
@@ -140,6 +144,126 @@ impl Transcript {
 
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    /// Prepend an older history projection while retaining the current block
+    /// identities used by viewport anchors and saved disclosure preferences.
+    pub fn prepend_history(&mut self, older: Transcript) {
+        let mut older = older;
+        let mut prefix = std::mem::take(&mut older.blocks);
+        let same_turn = match (older.block_turns.last(), self.block_turns.first()) {
+            (Some(Some(older)), Some(Some(current))) => older == current,
+            _ => false,
+        };
+        let merge_markdown = same_turn
+            && matches!(
+                prefix.last().map(|block| &block.content),
+                Some(Content::Markdown(_))
+            )
+            && matches!(
+                self.blocks.first().map(|block| &block.content),
+                Some(Content::Markdown(_))
+            );
+        let merge_activities = same_turn
+            && matches!(
+                prefix.last().map(|block| &block.content),
+                Some(Content::ToolGroup(_))
+            )
+            && matches!(
+                self.blocks.first().map(|block| &block.content),
+                Some(Content::ToolGroup(_))
+            );
+        if merge_activities {
+            let mut earlier = prefix.pop().expect("activity prefix");
+            let first = self.blocks.first_mut().expect("current activity");
+            let (Content::ToolGroup(before), Content::ToolGroup(current)) =
+                (&mut earlier.content, &mut first.content)
+            else {
+                unreachable!()
+            };
+            let mut calls = std::mem::take(&mut before.calls);
+            calls.append(&mut current.calls);
+            current.calls = calls;
+            match (before.reasoning.take(), &mut current.reasoning) {
+                (Some(before), Some(current)) => {
+                    if !before.text.is_empty() && !current.text.is_empty() {
+                        current.text.insert_str(0, "\n\n");
+                    }
+                    current.text.insert_str(0, &before.text);
+                    current.seconds = match (before.seconds, current.seconds) {
+                        (Some(before), Some(current)) => Some(before + current),
+                        (before, current) => before.or(current),
+                    };
+                }
+                (Some(before), None) => current.reasoning = Some(before),
+                _ => {}
+            }
+            let mut images = std::mem::take(&mut earlier.image_artifacts);
+            images.append(&mut first.image_artifacts);
+            first.image_artifacts = images;
+        } else if merge_markdown {
+            let mut earlier = prefix.pop().expect("markdown prefix");
+            let first = self.blocks.first_mut().expect("current markdown");
+            let (Content::Markdown(before), Content::Markdown(current)) =
+                (&mut earlier.content, &mut first.content)
+            else {
+                unreachable!()
+            };
+            let before = std::mem::take(before);
+            current.insert_str(0, &before);
+            let mut images = std::mem::take(&mut earlier.image_artifacts);
+            images.append(&mut first.image_artifacts);
+            first.image_artifacts = images;
+        }
+        let added = prefix.len();
+        let mut turns = std::mem::take(&mut older.block_turns);
+        if merge_activities || merge_markdown {
+            turns.pop();
+        }
+        self.block_turns.splice(0..0, turns);
+        self.blocks.splice(0..0, prefix);
+        for index in [
+            &mut self.question_block,
+            &mut self.todo_block,
+            &mut self.goal_block,
+        ] {
+            if let Some(index) = index {
+                *index += added;
+            }
+        }
+        for tracked in [&mut self.tool_group, &mut self.reasoning_block] {
+            if let Some((_, index)) = tracked {
+                *index += added;
+            }
+        }
+        if let Some((_, _, index)) = &mut self.passage {
+            *index += added;
+        }
+        for location in self.tools.values_mut() {
+            location.block += added;
+        }
+        for block in self.monitors.values_mut() {
+            block.index += added;
+        }
+        for index in self.schedules.values_mut() {
+            *index += added;
+        }
+        self.peer_blocks = std::mem::take(&mut self.peer_blocks)
+            .into_iter()
+            .map(|(index, peer)| (index + added, peer))
+            .collect();
+        self.peer_blocks.extend(older.peer_blocks);
+        self.received.extend(older.received);
+        self.prompts.extend(older.prompts);
+        self.before = older.before;
+        self.changed = (0..self.blocks.len()).collect();
+        if self.blocks.len() > 256 {
+            let cutoff = self.blocks[self.blocks.len() - 256]
+                .id
+                .sequence
+                .saturating_sub(1);
+            self.trim_before(cutoff);
+        }
     }
 
     pub fn starting_at(session: SessionId, after: u64) -> Self {
@@ -177,6 +301,7 @@ impl Transcript {
             return;
         }
         self.blocks.drain(..first);
+        self.block_turns.drain(..first);
         let shift = |index: &mut usize| {
             if let Some(new) = index.checked_sub(first) {
                 *index = new;
@@ -258,6 +383,7 @@ impl Transcript {
         }
         self.sequence = record.seq;
         let turn = &record.turn_id;
+        self.event_turn.clone_from(turn);
         match &record.event {
             Event::SessionCreated { cwd, model, route } => {
                 self.cwd.clone_from(cwd);
@@ -794,6 +920,7 @@ impl Transcript {
 
     fn push(&mut self, content: Content) -> usize {
         let index = self.blocks.len();
+        self.block_turns.push(self.event_turn.clone());
         self.blocks.push(Block {
             id: BlockId {
                 session: self.session.0.clone(),

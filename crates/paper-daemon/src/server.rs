@@ -1223,6 +1223,28 @@ impl Connection {
                 self.wake.notify_one();
                 Ok(json!({"ready": true}))
             }
+            "session.activity_start" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ActivityStart {
+                    session_id: SessionId,
+                    before: u64,
+                    cursor_token: SessionId,
+                }
+                let ActivityStart {
+                    session_id,
+                    before,
+                    cursor_token,
+                } = params(request.params)?;
+                forward(&state.session(&session_id)?, |reply| {
+                    Command::ActivityStart {
+                        before,
+                        token: cursor_token,
+                        reply,
+                    }
+                })
+                .await
+            }
             "session.history" => {
                 let History {
                     session_id,
@@ -1230,7 +1252,7 @@ impl Connection {
                     through,
                     cursor_token,
                 } = params(request.params)?;
-                if through <= after || through - after > rpc::HISTORY_WINDOW {
+                if through <= after || through - after > rpc::HISTORY_PAGE {
                     return Err(RpcError::new(-32602, "Invalid history window"));
                 }
                 forward(&state.session(&session_id)?, |reply| Command::History {

@@ -528,6 +528,23 @@ impl Client {
         Ok(())
     }
 
+    pub(crate) async fn activity_start(
+        &mut self,
+        session: &SessionId,
+        token: &SessionId,
+        before: u64,
+    ) -> Result<u64> {
+        let result = self
+            .call(
+                "session.activity_start",
+                json!({"session_id":session,"cursor_token":token,"before":before}),
+            )
+            .await?;
+        let start = result["start"].as_u64().context("Missing activity start")?;
+        ensure!(start < before, "Invalid activity start");
+        Ok(start)
+    }
+
     pub(crate) async fn history_page(
         &mut self,
         session: &SessionId,

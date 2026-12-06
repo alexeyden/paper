@@ -649,6 +649,10 @@ struct Block {
   fragments reattach to their earlier group instead of forming disclosures.
 - Errors auto-expand.
 - The active streaming assistant block is always expanded.
+- Explicit history navigation does not fill ahead. It finds the current
+  reasoning/tool streak's start, loads that streak with batched read pages, and
+  prepends it in one update. Current block IDs and streamed revisions are
+  retained; split Markdown and same-turn activity groups are joined.
 - Collapsing affects only the view; the model always receives the full content.
 
 ### 14.4 Paper style

@@ -55,6 +55,11 @@ pub(crate) enum Command {
         through: Option<u64>,
         reply: Reply,
     },
+    ActivityStart {
+        before: u64,
+        token: SessionId,
+        reply: Reply,
+    },
     History {
         after: u64,
         through: u64,
@@ -516,6 +521,23 @@ impl Session {
                     let reader = self.stored.journal.reader();
                     background.spawn_blocking(move || {
                         let _ = reply.send(Self::page(&reader, after, through));
+                    });
+                }
+            }
+            Command::ActivityStart {
+                before,
+                token,
+                reply,
+            } => {
+                if self.failed || &token != self.stored.cursor_token() {
+                    let _ = reply.send(Err(RpcError::new(
+                        -32006,
+                        "Session history changed. Reopen the session.",
+                    )));
+                } else {
+                    let reader = self.stored.journal.reader();
+                    background.spawn_blocking(move || {
+                        let _ = reply.send(Self::activity_start(&reader, before));
                     });
                 }
             }
@@ -1462,6 +1484,50 @@ impl Session {
         }
     }
 
+    fn activity_start(reader: &JournalReader, before: u64) -> Result<Value, RpcError> {
+        let mut through = before.min(reader.watermark());
+        let mut found_activity = false;
+        while through > 0 {
+            let after = through.saturating_sub(paper_core::rpc::HISTORY_WINDOW);
+            let records = reader
+                .page(after, through, LEGACY_RECORD_BYTES)
+                .map_err(storage_error)?;
+            let Some(first) = records.first() else {
+                break;
+            };
+            for record in records.iter().rev() {
+                if !found_activity
+                    && matches!(
+                        record.event,
+                        Event::ReasoningDelta { .. }
+                            | Event::ToolStarted { .. }
+                            | Event::ToolCompleted { .. }
+                    )
+                {
+                    found_activity = true;
+                    continue;
+                }
+                if found_activity
+                    && matches!(
+                        record.event,
+                        Event::TextDelta { .. }
+                            | Event::TurnStarted {}
+                            | Event::UserPrompt { .. }
+                            | Event::PeerReceived(_)
+                    )
+                {
+                    return Ok(json!({"start": record.seq}));
+                }
+            }
+            through = first.seq.saturating_sub(1);
+        }
+        Ok(json!({"start": if found_activity {
+            0
+        } else {
+            before.saturating_sub(paper_core::rpc::HISTORY_WINDOW)
+        }}))
+    }
+
     fn page(reader: &JournalReader, after: u64, through: Option<u64>) -> Result<Value, RpcError> {
         let watermark = through.unwrap_or_else(|| reader.watermark());
         let events = reader
@@ -1638,4 +1704,43 @@ pub(crate) fn storage_error(error: impl std::fmt::Display) -> RpcError {
 fn public_record(mut record: paper_core::event::Record) -> paper_core::event::Record {
     record.hide_provider_state();
     record
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn activity_start_skips_trailing_text_and_finds_the_turn_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(root.path(), SessionId("ses_activity".into())).unwrap();
+        for event in [
+            Event::SessionCreated {
+                cwd: "/tmp".into(),
+                model: "deepseek-flash".into(),
+                route: None,
+            },
+            Event::TurnStarted {},
+            Event::ReasoningDelta {
+                text: "Think".into(),
+            },
+            Event::ToolStarted {
+                call_id: paper_core::ids::ToolCallId("call".into()),
+                name: "fs.read".into(),
+                arguments: json!({"path":"note.txt"}),
+            },
+            Event::TextDelta {
+                text: "Visible response".into(),
+            },
+            Event::TextDelta {
+                text: " continued".into(),
+            },
+        ] {
+            journal.append(None, event).unwrap();
+        }
+        for before in [3, 5, 6] {
+            let result = Session::activity_start(&journal.reader(), before).unwrap();
+            assert_eq!(result["start"], 2, "before={before}");
+        }
+    }
 }

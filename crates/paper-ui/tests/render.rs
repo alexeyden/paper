@@ -85,6 +85,35 @@ fn overlapping_history_windows_preserve_the_visible_anchor() {
 }
 
 #[test]
+fn prepending_history_preserves_a_tall_blocks_exact_offset() {
+    let long = markdown(
+        100,
+        (0..100)
+            .map(|line| format!("Long response line {line}\n"))
+            .collect::<String>(),
+    );
+    let current = vec![long.clone()];
+    let geometry = Geometry {
+        width: 80,
+        cell: [10, 20],
+    };
+    let mut viewport = Viewport::default();
+    viewport.measure(&current, 24.0, geometry, Theme::LIGHT, [], |_| None);
+    viewport.scroll_to(12.0, &current);
+    viewport.measure(&current, 24.0, geometry, Theme::LIGHT, [], |_| None);
+    let anchor = viewport.top();
+    let y = viewport.y(anchor);
+    let mut older = (0..5)
+        .map(|id| markdown(id, format!("Earlier entry {id}")))
+        .collect::<Vec<_>>();
+    older.push(long);
+    viewport.replace_window(&older, true, false);
+    viewport.measure(&older, 24.0, geometry, Theme::LIGHT, [], |_| None);
+    assert_eq!(older[viewport.top()].id, current[anchor].id);
+    assert!((viewport.y(viewport.top()) - y).abs() < 0.01);
+}
+
+#[test]
 fn markdown_link_hits_follow_wrapped_labels_and_table_cells() {
     let md = markdown(1, "[One **long label**](first.md) [Again](first.md)\n\n| File |\n|---|\n| [![Icon](icon.png)](second.md) |");
     let geometry = Geometry {

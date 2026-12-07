@@ -30,6 +30,7 @@ const INSTRUCTIONS: &str = "You are Paper, a local coding assistant. Use the reg
     For a large task, also give a short update in the conversation as you finish each meaningful milestone. Report the work and results for that milestone \
     and any input you need, then continue if you can. Distinguish verified results from work still pending.";
 const MAX_ROUND_TEXT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const SUMMARY_INSTRUCTIONS: &str = "Summarize the conversation for a later agent. Preserve user goals, constraints, decisions, tool outcomes and unfinished work. Produce only a concise factual memory.";
 
 pub(crate) struct Worker {
     pub allowed: Option<Vec<String>>,
@@ -1125,7 +1126,7 @@ impl Worker {
             let covered = memory.as_ref().map_or(0, |memory| memory.through);
             let first = exchanges.partition_point(|(seq, _)| *seq <= covered);
             let mut summary_request = CompletionRequest {
-                instructions: "Summarize the conversation for a later agent. Preserve user goals, constraints, decisions, tool outcomes and unfinished work. Produce only a concise factual memory.".into(),
+                instructions: SUMMARY_INSTRUCTIONS.into(),
                 history: Vec::new(),
                 tools: Vec::new(),
                 model: self.model.clone(),
@@ -1140,12 +1141,12 @@ impl Worker {
             }
             let mut through = None;
             let mut compact = Vec::new();
-            // Always retain the newest completed exchange intact.
-            for (seq, messages) in exchanges
-                .iter()
-                .skip(first)
-                .take(exchanges.len().saturating_sub(first + 1))
-            {
+            // Retain the newest completed exchange while an older one can be
+            // summarized or while the request still fits the hard window. Once
+            // it would exceed the window, the newest must be summarized too.
+            let force_newest = estimate(&request) > self.context_window;
+            for index in compactable(exchanges.len(), first, force_newest) {
+                let (seq, messages) = &exchanges[index];
                 let mut next = compact.clone();
                 next.extend_from_slice(messages);
                 let encoded = serde_json::to_string(&next)
@@ -1336,6 +1337,36 @@ fn request_bytes(request: &CompletionRequest) -> usize {
         + request.model.len()
         + serde_json::to_vec(&request.history).map_or(0, |bytes| bytes.len())
         + serde_json::to_vec(&request.tools).map_or(0, |bytes| bytes.len())
+}
+
+/// The uncompacted exchanges eligible for summarization. The newest completed
+/// exchange is retained while an older one is available or while it still fits
+/// the hard context window; otherwise it becomes eligible too.
+fn compactable(len: usize, first: usize, force_newest: bool) -> std::ops::Range<usize> {
+    if first >= len {
+        return len..len;
+    }
+    if len > first + 1 {
+        return first..len - 1;
+    }
+    first..len.min(first + usize::from(force_newest)).max(first)
+}
+
+#[cfg(test)]
+mod compactable_tests {
+    use super::compactable;
+
+    #[test]
+    fn retains_the_newest_until_an_older_is_available_or_the_window_is_exceeded() {
+        assert_eq!(compactable(3, 0, false), 0..2);
+        assert_eq!(compactable(3, 1, false), 1..2);
+        assert_eq!(compactable(3, 2, false), 2..2);
+        assert_eq!(compactable(3, 2, true), 2..3);
+        assert_eq!(compactable(1, 0, false), 0..0);
+        assert_eq!(compactable(1, 0, true), 0..1);
+        assert_eq!(compactable(1, 1, true), 1..1);
+        assert_eq!(compactable(0, 0, true), 0..0);
+    }
 }
 
 #[derive(Default)]

@@ -771,6 +771,7 @@ async fn scheduled_goal_charges_zero_for_http_rejection_but_estimates_after_ambi
             paper_core::config::ContextLimits {
                 context_window: tools + 2200,
                 compaction_threshold: (tools + 1200) as f64 / (tools + 2200) as f64,
+                idle_compaction: false,
                 ..Default::default()
             }
         } else {

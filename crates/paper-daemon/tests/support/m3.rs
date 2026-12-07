@@ -868,6 +868,7 @@ async fn goal_replacement_invalidates_wakes_and_summary_charges_usage_once() {
         paper_core::config::ContextLimits {
             context_window: tools + 2200,
             compaction_threshold: (tools + 1200) as f64 / (tools + 2200) as f64,
+            idle_compaction: false,
             ..Default::default()
         },
     )

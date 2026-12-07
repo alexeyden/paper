@@ -173,6 +173,7 @@ pub struct ContextLimits {
     pub context_window: usize,
     pub compaction_threshold: f64,
     pub model_context_windows: HashMap<String, usize>,
+    pub idle_compaction: bool,
 }
 
 impl Default for ContextLimits {
@@ -181,6 +182,7 @@ impl Default for ContextLimits {
             context_window: 128_000,
             compaction_threshold: 0.7,
             model_context_windows: HashMap::new(),
+            idle_compaction: true,
         }
     }
 }

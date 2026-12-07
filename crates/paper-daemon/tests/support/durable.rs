@@ -501,6 +501,7 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
                 // fixture's compaction pressure from the two large exchanges.
                 context_window,
                 compaction_threshold: (registry_tokens + 1200) as f64 / context_window as f64,
+                idle_compaction: false,
                 ..Default::default()
             },
         )
@@ -574,6 +575,64 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
         assert!(restarted.contains("recent-tool"));
         assert!(restarted.contains("draft"));
         assert!(!restarted.contains(&first));
+    }
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
+    let env = Env::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(SummarizingProvider { seen: seen.clone() });
+    let registry_tokens = serde_json::to_vec(&paper_tools::definitions())
+        .unwrap()
+        .len()
+        / 4;
+    let context_window = registry_tokens + 2200;
+    let server = Server::bind_with_context(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        10,
+        vec![],
+        paper_core::config::ContextLimits {
+            context_window,
+            compaction_threshold: (registry_tokens + 1200) as f64 / context_window as f64,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let first = format!("first exchange {}", "x".repeat(3000));
+    let second = format!("recent exchange {}", "y".repeat(3000));
+    success(&run_cli(&env, &["-p", &first, "--name", "idle-compact"]).await);
+    success(&run_cli(&env, &["-p", &second, "--resume", "idle-compact"]).await);
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let id = client
+        .call("session.resolve", json!({"session_id":"idle-compact"}))
+        .await["result"]["id"]
+        .clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, events) = read_paged(&mut client, &id, 0).await;
+        if let Some(summary) = events
+            .iter()
+            .find(|event| event["type"] == "context.compacted")
+        {
+            let through = summary["data"]["through_seq"].as_u64().unwrap();
+            assert_eq!(events[through as usize - 1]["type"], "turn.completed");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle compaction did not run; journal tail {:?}",
+            events.last()
+        );
+        sleep(Duration::from_millis(50)).await;
     }
     shutdown.cancel();
     task.await.unwrap().unwrap();

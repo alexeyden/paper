@@ -314,6 +314,11 @@ This exists because DeepSeek's JSON-Schema validator is stricter than OpenAI's, 
 
 - Track tokens per model.
 - Compact at a configurable fraction of the context window (default 70%).
+- Compact once more while the session is idle after a completed turn when the
+  estimated context exceeds the same threshold. The daemon summarizes older
+  completed exchanges in the background, records its usage, and appends
+  `context.compacted`; a new prompt cancels the job. Disable it with
+  `[defaults] idle_compaction = false`.
 - Summarize older turns into a memory block; keep recent turns and tool results.
 - Persist memory per session and optionally per repository.
 - Long-horizon sessions can set a goal and token budget; the daemon wakes them on schedule or message until the goal is complete.

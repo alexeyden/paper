@@ -61,6 +61,8 @@ Set a name with `--name` at creation. `paper logs` emits sequenced JSONL records
 
 Set `context_window` and `compaction_threshold` under `[defaults]` to adjust when Paper summarizes older exchanges. The default window is 128K tokens, except `kimi/k3.1-pro`, which defaults to 1M. Use `[defaults.model_context_windows]` for per-model overrides. Summaries live in `memory.md` alongside the original journal.
 
+Compaction runs during a turn when the context approaches the threshold. Paper also compacts in the background when a turn ends and the session is idle, so the next turn starts from the summarized context. Disable that with `idle_compaction = false` under `[defaults]`.
+
 Run `cargo test --locked --workspace` for the credential-free suite. The credential-free suite drives both CLI modes against a loopback DeepSeek-compatible fixture. See the [M2 validation notes](docs/m2-validation.md) for crash, replay, and Veter coverage.
 
 ## Configuration and upgrades

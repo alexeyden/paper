@@ -1,4 +1,9 @@
-use crate::{redact::Redactor, storage::Stored, turn::Worker};
+use crate::{
+    redact::Redactor,
+    storage::Stored,
+    turn::{Worker, SUMMARY_INSTRUCTIONS},
+};
+use futures_util::StreamExt;
 use paper_core::route::{AuthMode, ProviderId, Route, Selection, TaskClass};
 use paper_core::{
     config::ContextLimits,
@@ -9,7 +14,7 @@ use paper_core::{
     schedule::{InputDelivery, InputSource, PendingInput},
     session::Provenance,
 };
-use paper_providers::Provider;
+use paper_providers::{CompletionRequest, Message, Provider, ProviderEvent, StopReason};
 use paper_session::{Catalog, Journal, JournalReader, LEGACY_RECORD_BYTES};
 use serde_json::{json, Value};
 use std::{
@@ -122,6 +127,13 @@ pub(crate) enum Command {
         id: TurnId,
         event: Event,
         ack: oneshot::Sender<Result<u64, ()>>,
+    },
+    Compacted {
+        token: SessionId,
+        model: String,
+        through: u64,
+        summary: String,
+        usage: Option<paper_core::event::Usage>,
     },
     Finished {
         id: TurnId,
@@ -279,6 +291,12 @@ struct Active {
     cancel: CancellationToken,
 }
 
+struct IdleCompaction {
+    previous: Option<String>,
+    compact: Vec<Message>,
+    through: u64,
+}
+
 pub(crate) struct Session {
     pub(super) stored: Stored,
     pub(super) owner: Weak<crate::server::State>,
@@ -286,6 +304,7 @@ pub(crate) struct Session {
     pub(super) catalog: Arc<Mutex<Catalog>>,
     subscribers: Vec<Subscriber>,
     active: Option<Active>,
+    idle_compaction: Option<CancellationToken>,
     close: Vec<Reply>,
     failed: bool,
 }
@@ -374,6 +393,7 @@ impl Session {
             catalog,
             subscribers: Vec::new(),
             active: None,
+            idle_compaction: None,
             close: Vec::new(),
             failed: false,
         }
@@ -625,6 +645,7 @@ impl Session {
                 submission,
                 reply,
             } => {
+                self.cancel_idle_compaction();
                 let result = sender
                     .upgrade()
                     .filter(|_| !shutting_down)
@@ -635,6 +656,7 @@ impl Session {
                 let _ = reply.send(result);
             }
             Command::Input(input, reply) => {
+                self.cancel_idle_compaction();
                 let result = sender
                     .upgrade()
                     .filter(|_| !shutting_down)
@@ -802,6 +824,33 @@ impl Session {
                 };
                 let _ = ack.send(result);
             }
+            Command::Compacted {
+                token,
+                model,
+                through,
+                summary,
+                usage,
+            } => {
+                self.idle_compaction = None;
+                if self.active.is_none()
+                    && !self.failed
+                    && &token == self.stored.cursor_token()
+                    && model == self.stored.meta.model
+                {
+                    if let Some(usage) = usage {
+                        let _ = self.append(None, Event::Usage(usage));
+                    }
+                    let _ = self.append(
+                        None,
+                        Event::ContextCompacted {
+                            version: 1,
+                            model,
+                            through_seq: through,
+                            summary,
+                        },
+                    );
+                }
+            }
             Command::Finished { id, terminal } if self.matches(&id) => {
                 let interrupted = self
                     .active
@@ -832,6 +881,7 @@ impl Session {
                     }
                 }
                 self.settings.dispatch.notify_one();
+                self.start_idle_compaction(sender, background);
                 if !self.close.is_empty() {
                     let result = self.archive(true);
                     for reply in self.close.drain(..) {
@@ -849,6 +899,167 @@ impl Session {
 
     fn matches(&self, id: &TurnId) -> bool {
         self.active.as_ref().is_some_and(|active| &active.id == id)
+    }
+
+    fn cancel_idle_compaction(&mut self) {
+        if let Some(cancel) = self.idle_compaction.take() {
+            cancel.cancel();
+        }
+    }
+
+    /// Summarize older completed exchanges while the session is idle, so the
+    /// next turn starts from the compacted context instead of compacting first.
+    fn start_idle_compaction(
+        &mut self,
+        sender: &mpsc::WeakSender<Command>,
+        background: &TaskTracker,
+    ) {
+        if self.failed
+            || self.stored.meta.archived
+            || self.active.is_some()
+            || self.idle_compaction.is_some()
+            || !self.settings.context.idle_compaction
+        {
+            return;
+        }
+        let Some(candidate) = self.idle_compaction_candidate() else {
+            return;
+        };
+        let Some(sender) = sender.upgrade() else {
+            return;
+        };
+        let route = self.stored.meta.route.clone();
+        let Ok(provider) = self.settings.provider(&route) else {
+            return;
+        };
+        let model = self.stored.meta.model.clone();
+        let effort = self.stored.meta.effort.explicit();
+        let token = self.stored.cursor_token().clone();
+        let selection = self.stored.meta.selection();
+        let price = (route.auth == AuthMode::ApiKey)
+            .then(|| self.settings.pricing.get(&model))
+            .flatten()
+            .cloned();
+        let redactor = self.settings.redactor.clone();
+        let threshold = (self.settings.context.window(&model) as f64
+            * self.settings.context.compaction_threshold) as usize;
+        let max_tokens = threshold.saturating_div(4).clamp(32, 4096);
+        let cancel = CancellationToken::new();
+        self.idle_compaction = Some(cancel.clone());
+        background.spawn(async move {
+            let mut history = Vec::new();
+            if let Some(previous) = candidate.previous {
+                history.push(Message::User(format!("Earlier summary:\n{previous}")));
+            }
+            let Ok(encoded) = serde_json::to_string(&candidate.compact) else {
+                return;
+            };
+            history.push(Message::User(encoded));
+            let request = CompletionRequest {
+                instructions: SUMMARY_INSTRUCTIONS.into(),
+                history,
+                tools: Vec::new(),
+                model: model.clone(),
+                effort,
+                cache_key: None,
+            };
+            let mut stream = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                stream = provider.stream(request, cancel.clone()) => stream,
+            } {
+                Ok(stream) => stream,
+                Err(_) => return,
+            };
+            let mut summary = String::new();
+            let mut usage = None;
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    event = stream.next() => event,
+                };
+                match event {
+                    Some(Ok(ProviderEvent::TextDelta(text))) => {
+                        if summary.len().saturating_add(text.len()) > max_tokens * 4 {
+                            return;
+                        }
+                        summary.push_str(&text);
+                    }
+                    Some(Ok(ProviderEvent::Done(StopReason::Stop)))
+                        if !summary.trim().is_empty() =>
+                    {
+                        break;
+                    }
+                    Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
+                    Some(Ok(_)) => {}
+                    _ => return,
+                }
+            }
+            let summary = redactor.text(&summary);
+            let mut usage = usage;
+            if let Some(usage) = &mut usage {
+                usage.selection = Some(selection);
+                usage.cost_estimate = price.as_ref().map(|price| price.estimate(usage));
+            }
+            let _ = sender
+                .send(Command::Compacted {
+                    token,
+                    model,
+                    through: candidate.through,
+                    summary,
+                    usage,
+                })
+                .await;
+        });
+    }
+
+    fn idle_compaction_candidate(&self) -> Option<IdleCompaction> {
+        let history = self.stored.history().ok()?;
+        let covered = history.memory.as_ref().map_or(0, |memory| memory.through);
+        let first = history
+            .exchanges
+            .partition_point(|(seq, _)| *seq <= covered);
+        // Retain the newest completed exchange; require an older one to compact.
+        if history.exchanges.len() <= first + 1 {
+            return None;
+        }
+        let end = history.exchanges.len() - 1;
+        let ratio = history.prompt_ratio.unwrap_or(0.25).clamp(0.05, 2.0);
+        let threshold = (self.settings.context.window(&self.stored.meta.model) as f64
+            * self.settings.context.compaction_threshold) as usize;
+        let estimate = |bytes: usize| (bytes as f64 * ratio).ceil() as usize;
+        let fixed = serde_json::to_vec(&paper_tools::definitions())
+            .map_or(0, |tools| tools.len())
+            .saturating_add(8 * 1024);
+        let mut bytes = history
+            .memory
+            .as_ref()
+            .map_or(0, |memory| memory.summary.len());
+        let whole: usize = history.exchanges[first..]
+            .iter()
+            .filter_map(|(_, messages)| serde_json::to_vec(messages).ok())
+            .map(|encoded| encoded.len())
+            .sum();
+        if estimate(bytes + whole + fixed) <= threshold {
+            return None;
+        }
+        let mut compact = Vec::new();
+        let mut through = None;
+        for (seq, messages) in &history.exchanges[first..end] {
+            let encoded = serde_json::to_vec(messages).ok()?;
+            if estimate(bytes + encoded.len()) > threshold {
+                break;
+            }
+            bytes += encoded.len();
+            compact.extend(messages.iter().cloned());
+            through = Some(*seq);
+        }
+        Some(IdleCompaction {
+            previous: history.memory.map(|memory| memory.summary),
+            compact,
+            through: through?,
+        })
     }
 
     fn attach(

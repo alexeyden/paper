@@ -102,6 +102,8 @@ let active work finish before deleting it.
 Use `/agents` to find a peer, or enter
 `@agent:SESSION Review the changes` to send a message. Paper can delegate
 work to child sessions with restricted tool access when you ask it to.
+Delegated agents may run for up to 50 rounds and are prompted to reserve
+the last one for their report.
 
 A waiting question appears in the sheet. Use the arrows and Enter to
 choose an answer, or type a response when a question asks for text.
@@ -193,6 +195,11 @@ Paper records every response's token usage per account, model and day.
 plus the latest provider quota snapshot. Use `/usage` or `/usage DAYS` in the
 sheet to read the same report and provider limits without leaving the session.
 `session.info` carries the same data for one session.
+
+A turn has no round limit by default. To cap the model's tool rounds per
+turn, set a positive `defaults.max_steps` in the config and restart the
+daemon; set it to `0` to remove the cap. A configured cap applies to new
+daemon turns after the restart.
 
 ChatGPT plan limits come from provider response headers and appear after a
 plan-billed request. Kimi subscription limits are fetched live from the Kimi

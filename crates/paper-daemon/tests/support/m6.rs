@@ -413,11 +413,18 @@ async fn plain_terminal_and_config_diagnostics() {
         assert!(saved.contains(text));
     }
     assert!(a
-        .call("config.set", json!({"key":"defaults.max_steps","value":0}))
+        .call("config.set", json!({"key":"defaults.max_steps","value":-1}))
         .await
         .get("error")
         .is_some());
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    let unlimited = a
+        .call("config.set", json!({"key":"defaults.max_steps","value":0}))
+        .await;
+    assert_eq!(unlimited["result"]["value"], 0);
+    assert_eq!(unlimited["result"]["takes_effect"], "daemon_restart");
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("max_steps = 0"));
     // Refuse to replace a non-regular configuration file and leave its target intact.
     let backup = dir.join("saved.toml");
     fs::rename(&path, &backup).unwrap();

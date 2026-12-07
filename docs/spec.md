@@ -294,7 +294,7 @@ This exists because DeepSeek's JSON-Schema validator is stricter than OpenAI's, 
 2. Build the model context: system/developer instructions, compacted history, tool definitions.
 3. Stream the provider response.
 4. If the model emits tool calls, execute them (parallel where safe), append results, and loop.
-5. Stop on `Done`, max steps (default 50), cancellation, or a terminal error.
+5. Stop on `Done`, the configured round limit (none by default), cancellation, or a terminal error.
 6. Persist every event; emit UI events; update usage.
 
 ### 9.2 Tool dispatch

@@ -63,6 +63,8 @@ Set `context_window` and `compaction_threshold` under `[defaults]` to adjust whe
 
 Compaction runs during a turn when the context approaches the threshold. Paper also compacts in the background when a turn ends and the session is idle, so the next turn starts from the summarized context. Disable that with `idle_compaction = false` under `[defaults]`.
 
+A turn has no round limit by default. Set `defaults.max_steps` to a positive number to cap the number of model rounds. Spawned agents keep a 50-round cap so they always reserve a round for their final report.
+
 Run `cargo test --locked --workspace` for the credential-free suite. The credential-free suite drives both CLI modes against a loopback DeepSeek-compatible fixture. See the [M2 validation notes](docs/m2-validation.md) for crash, replay, and Veter coverage.
 
 ## Configuration and upgrades
@@ -77,7 +79,8 @@ output are terminals. Use `paper config get KEY` and
 | `ui.theme` | `light` or `dark` | Next sheet |
 | `ui.content_width` | Positive integer up to 65535 | Next sheet |
 | `defaults.model` | Canonical `provider/model` ID, also sets the provider | Daemon restart |
-| `defaults.max_steps`, `defaults.context_window` | Positive integers | Daemon restart |
+| `defaults.max_steps` | Non-negative integer; `0` removes the round limit | Daemon restart |
+| `defaults.context_window` | Positive integer | Daemon restart |
 | `defaults.compaction_threshold` | Number between 0 and 1, exclusive | Daemon restart |
 | `providers.openai.auth` | `api_key` or `chatgpt_plan` | Daemon restart |
 

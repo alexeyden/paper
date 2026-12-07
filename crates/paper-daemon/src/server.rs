@@ -123,7 +123,6 @@ impl Server {
         secrets: Vec<String>,
         context: ContextLimits,
     ) -> Result<Self> {
-        ensure!(max_steps > 0, "max_steps must be positive");
         context.validate()?;
         DirBuilder::new()
             .recursive(true)

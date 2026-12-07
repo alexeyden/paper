@@ -159,7 +159,8 @@ impl Default for Defaults {
         Self {
             model: "deepseek/deepseek-flash".into(),
             provider: "deepseek".into(),
-            max_steps: 50,
+            // Zero means no round limit.
+            max_steps: 0,
             context: ContextLimits::default(),
         }
     }
@@ -426,7 +427,6 @@ impl Config {
         config.task_routes()?;
         config.agent_child_selection()?;
         config.defaults.context.validate()?;
-        ensure!(config.defaults.max_steps > 0, "max_steps must be positive");
         ensure!(
             config.agents.max_children > 0
                 && config.agents.max_concurrent_children > 0
@@ -522,6 +522,11 @@ impl ConfigKey {
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
         let integer = || raw.as_i64().context("Expected a positive integer");
+        let non_negative = || {
+            raw.as_i64()
+                .filter(|value| *value >= 0)
+                .context("Expected a non-negative integer")
+        };
         let string = || raw.as_str().context("Expected a string");
         match self {
             Self::Model => {
@@ -535,7 +540,7 @@ impl ConfigKey {
             }
             Self::MaxSteps => {
                 section(document.as_table_mut(), "defaults")?
-                    .insert("max_steps", toml_edit::value(integer()?));
+                    .insert("max_steps", toml_edit::value(non_negative()?));
             }
             Self::ContextWindow => {
                 section(document.as_table_mut(), "defaults")?

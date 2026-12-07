@@ -30,6 +30,9 @@ const INSTRUCTIONS: &str = "You are Paper, a local coding assistant. Use the reg
     For a large task, also give a short update in the conversation as you finish each meaningful milestone. Report the work and results for that milestone \
     and any input you need, then continue if you can. Distinguish verified results from work still pending.";
 const MAX_ROUND_TEXT_BYTES: usize = 32 * 1024 * 1024;
+// Spawned agents keep a finite round budget even when the root session is
+// unlimited, so they are prompted to reserve a round for their final report.
+const CHILD_ROUND_LIMIT: usize = 50;
 pub(crate) const SUMMARY_INSTRUCTIONS: &str = "Summarize the conversation for a later agent. Preserve user goals, constraints, decisions, tool outcomes and unfinished work. Produce only a concise factual memory.";
 
 pub(crate) struct Worker {
@@ -64,7 +67,7 @@ pub(crate) struct Worker {
 
 enum End {
     Cancelled,
-    Limit,
+    Limit(usize),
     Budget,
     Provider(String),
     ProviderFailure(anyhow::Error),
@@ -89,6 +92,14 @@ impl End {
 }
 
 impl Worker {
+    fn step_limit(&self) -> Option<usize> {
+        match self.max_steps {
+            0 if self.allowed.is_some() => Some(CHILD_ROUND_LIMIT),
+            0 => None,
+            steps => Some(steps),
+        }
+    }
+
     pub(crate) async fn run(
         self,
         exchanges: Vec<(u64, Vec<Message>)>,
@@ -115,9 +126,9 @@ impl Worker {
         {
             Ok(()) => Some(terminal(Outcome::Success, None)),
             Err(End::Cancelled) => Some(Terminal::cancelled()),
-            Err(End::Limit) => Some(terminal(
+            Err(End::Limit(limit)) => Some(terminal(
                 Outcome::StepLimit,
-                Some(format!("Turn exceeded the {} round limit", self.max_steps)),
+                Some(format!("Turn exceeded the {limit} round limit")),
             )),
             Err(End::Budget) => Some(terminal(
                 Outcome::BudgetExhausted,
@@ -422,7 +433,8 @@ impl Worker {
             }
         }
         let mut spent = self.prior_tokens;
-        for step in first_step..self.max_steps {
+        let limit = self.step_limit().unwrap_or(usize::MAX);
+        for step in first_step..limit {
             self.check_cancel()?;
             if let Some(budget) = self.token_budget {
                 if spent >= budget {
@@ -442,7 +454,7 @@ impl Worker {
                     memory,
                     current,
                     *ratio,
-                    self.max_steps - step,
+                    limit.saturating_sub(step),
                     (&instructions, skill_tools, has_repo),
                 )
                 .await?;
@@ -627,7 +639,7 @@ impl Worker {
             self.check_cancel()?;
         }
         self.check_cancel()?;
-        Err(End::Limit)
+        Err(End::Limit(limit))
     }
 
     async fn dispatch_round(

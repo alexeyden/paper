@@ -316,6 +316,14 @@ pub struct RateLimitSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoundTool {
     pub start_seq: u64,
     pub call: ToolCall,

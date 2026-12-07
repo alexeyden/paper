@@ -457,6 +457,21 @@ pub(crate) fn usage_lines(value: &Value, current: Option<&str>) -> Vec<String> {
             }
             None => {}
         }
+        if let Some(windows) = account["quota_windows"].as_array() {
+            for window in windows {
+                let label = window["label"].as_str().unwrap_or("limit");
+                let mut parts = Vec::new();
+                if let Some(used) = window["used_percent"].as_f64() {
+                    parts.push(format!("{used:.1}% used"));
+                }
+                if let Some(reset) = window["resets_at"].as_i64() {
+                    parts.push(format!("resets {}", stamp(reset)));
+                }
+                if !parts.is_empty() {
+                    lines.push(format!("  limit {label}: {}", parts.join(" · ")));
+                }
+            }
+        }
         lines.push(format!(
             "  fresh {} · cached {} · output {} · turns {}",
             compact(account["fresh_input"].as_i64().unwrap_or(0)),
@@ -511,6 +526,10 @@ mod tests {
              "usage":[{"day":"2026-12-04","model":"openai/gpt-6.1","fresh_input":12_000,
                 "cached_input":3_000,"output":4_500,"turns":3}]},
             {"account":"api-key:kimi","auth":"api_key","quota":null,
+             "quota_windows":[
+                {"label":"5h","used_percent":12.5,"resets_at":1_800_000_000},
+                {"label":"7d","used_percent":57.8}
+             ],
              "fresh_input":0,"cached_input":0,"output":0,"turns":0,"usage":[]}
         ]});
         let lines = usage_lines(&value, Some("acct"));
@@ -519,6 +538,10 @@ mod tests {
         assert!(lines[1].contains("resets "));
         assert!(lines.iter().any(|line| line.starts_with("  fresh 12.0k")));
         assert!(lines.iter().any(|line| line == "api-key:kimi (api_key)"));
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("  limit 5h: 12.5% used · resets ")));
+        assert!(lines.iter().any(|line| line == "  limit 7d: 57.8% used"));
     }
 
     #[test]

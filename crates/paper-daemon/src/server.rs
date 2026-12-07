@@ -925,53 +925,77 @@ impl Connection {
                 let since = (chrono::Utc::now() - chrono::Duration::days(days as i64))
                     .format("%Y-%m-%d")
                     .to_string();
-                let catalog = state.catalog.lock().expect("catalog");
-                let rows = catalog.quota_report(&since).map_err(storage_error)?;
-                let mut report: std::collections::BTreeMap<
-                    (String, String),
-                    Vec<paper_session::QuotaUsageRow>,
-                > = std::collections::BTreeMap::new();
-                for row in rows {
+                let mut accounts: Vec<Value> = {
+                    let catalog = state.catalog.lock().expect("catalog");
+                    let rows = catalog.quota_report(&since).map_err(storage_error)?;
+                    let mut report: std::collections::BTreeMap<
+                        (String, String),
+                        Vec<paper_session::QuotaUsageRow>,
+                    > = std::collections::BTreeMap::new();
+                    for row in rows {
+                        report
+                            .entry((row.account.clone(), row.auth.clone()))
+                            .or_default()
+                            .push(row);
+                    }
                     report
-                        .entry((row.account.clone(), row.auth.clone()))
-                        .or_default()
-                        .push(row);
-                }
-                let accounts: Vec<Value> = report
-                    .iter()
-                    .map(|((account, auth), rows)| {
-                        let quota = catalog.quota_state(account).ok().flatten().map(|state| {
+                        .iter()
+                        .map(|((account, auth), rows)| {
+                            let quota = catalog.quota_state(account).ok().flatten().map(|state| {
+                                json!({
+                                    "used_percent": state.used_percent,
+                                    "window_minutes": state.window_minutes,
+                                    "resets_at": state.resets_at,
+                                    "observed_at": state.observed_at,
+                                    "exhausted_until": state.exhausted_until,
+                                })
+                            });
+                            let fresh: i64 = rows.iter().map(|row| row.fresh_input).sum();
+                            let cached: i64 = rows.iter().map(|row| row.cached_input).sum();
+                            let output: i64 = rows.iter().map(|row| row.output).sum();
+                            let turns: i64 = rows.iter().map(|row| row.turns).sum();
                             json!({
-                                "used_percent": state.used_percent,
-                                "window_minutes": state.window_minutes,
-                                "resets_at": state.resets_at,
-                                "observed_at": state.observed_at,
-                                "exhausted_until": state.exhausted_until,
+                                "account": account,
+                                "auth": auth,
+                                "quota": quota,
+                                "fresh_input": fresh,
+                                "cached_input": cached,
+                                "output": output,
+                                "turns": turns,
+                                "usage": rows.iter().map(|row| json!({
+                                    "day": row.day,
+                                    "model": row.model,
+                                    "fresh_input": row.fresh_input,
+                                    "cached_input": row.cached_input,
+                                    "output": row.output,
+                                    "turns": row.turns,
+                                })).collect::<Vec<_>>(),
                             })
-                        });
-                        let fresh: i64 = rows.iter().map(|row| row.fresh_input).sum();
-                        let cached: i64 = rows.iter().map(|row| row.cached_input).sum();
-                        let output: i64 = rows.iter().map(|row| row.output).sum();
-                        let turns: i64 = rows.iter().map(|row| row.turns).sum();
-                        json!({
-                            "account": account,
-                            "auth": auth,
-                            "quota": quota,
-                            "fresh_input": fresh,
-                            "cached_input": cached,
-                            "output": output,
-                            "turns": turns,
-                            "usage": rows.iter().map(|row| json!({
-                                "day": row.day,
-                                "model": row.model,
-                                "fresh_input": row.fresh_input,
-                                "cached_input": row.cached_input,
-                                "output": row.output,
-                                "turns": row.turns,
-                            })).collect::<Vec<_>>(),
                         })
-                    })
-                    .collect();
+                        .collect()
+                };
+                if accounts
+                    .iter()
+                    .any(|account| account["account"] == "api-key:kimi")
+                {
+                    let route = Route {
+                        provider: ProviderId::Kimi,
+                        ..Route::default()
+                    };
+                    if let Ok(provider) = state.settings.provider(&route) {
+                        if let Ok(windows) = provider.quota().await {
+                            if !windows.is_empty() {
+                                if let Ok(windows) = serde_json::to_value(windows) {
+                                    for account in &mut accounts {
+                                        if account["account"] == "api-key:kimi" {
+                                            account["quota_windows"] = windows.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(json!({"days": days, "since": since, "accounts": accounts}))
             }
             "session.list" => Ok(json!({

@@ -9,6 +9,7 @@ paper-core.workspace = true
 anyhow.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 rand.workspace = true
 reqwest.workspace = true

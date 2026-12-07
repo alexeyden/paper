@@ -910,9 +910,12 @@ fail or overspend:
   fails fast until the provider reset (or `exhaustion_cooldown_secs`), and an
   optional `[limits] plan_weekly_fresh_tokens` caps Paper's own share.
 - `paper usage [--days N]` prints the ledger; the sheet's `/usage [DAYS]`
-  shows the same report and marks the current account. Paper cannot see
-  traffic from other clients on the same subscription, so the local ledger is
-  a guardrail, not a mirror of the provider's meter.
+  shows the same report and marks the current account. ChatGPT plan limits are
+  taken from Codex response headers after a plan request. Kimi subscription
+  limits are fetched live from `GET /coding/v1/usages` and shown as 5-hour,
+  7-day and monthly windows. Paper cannot see traffic from other clients on the
+  same subscription, so the local ledger is a guardrail, not a mirror of the
+  provider's meter.
 
 ---
 

@@ -82,6 +82,11 @@ pub trait Provider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Current provider-reported usage windows, when the provider exposes them.
+    async fn quota(&self) -> anyhow::Result<Vec<paper_core::event::QuotaWindow>> {
+        Ok(Vec::new())
+    }
+
     async fn stream(
         &self,
         request: CompletionRequest,

@@ -194,6 +194,10 @@ plus the latest provider quota snapshot. Use `/usage` or `/usage DAYS` in the
 sheet to read the same report and provider limits without leaving the session.
 `session.info` carries the same data for one session.
 
+ChatGPT plan limits come from provider response headers and appear after a
+plan-billed request. Kimi subscription limits are fetched live from the Kimi
+Code endpoint and list its 5-hour, 7-day and monthly windows.
+
 ChatGPT plan quota is shared with Codex, Work and other agentic surfaces. By
 default, children spawned from a plan-billed session go to an API-key route
 (DeepSeek in the stock configuration) instead of the plan. Configure

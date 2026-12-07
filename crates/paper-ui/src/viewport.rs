@@ -197,6 +197,10 @@ impl Viewport {
         (self.heights.prefix(index) - self.scroll) as f32
     }
 
+    pub fn height(&self, index: usize) -> f32 {
+        self.heights.values.get(index).copied().unwrap_or(ESTIMATE) as f32
+    }
+
     fn max_scroll(&self) -> f64 {
         (self.total() - self.page).max(0.0)
     }

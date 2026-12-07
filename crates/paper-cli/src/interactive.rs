@@ -2104,9 +2104,21 @@ impl App {
     }
 
     fn reveal_selection(&mut self, index: usize) {
-        let y = self.viewport.y(index);
-        if !(0.0..self.viewport.page() as f32).contains(&y) {
-            self.scroll(self.viewport.scroll() + f64::from(y));
+        let top = self.viewport.y(index);
+        let bottom = top + self.viewport.height(index);
+        let adjustment = if bottom <= 0.0 {
+            if self.viewport.height(index) <= self.viewport.page() as f32 {
+                top
+            } else {
+                bottom - 1.0
+            }
+        } else if top >= self.viewport.page() as f32 {
+            bottom - self.viewport.page() as f32
+        } else {
+            0.0
+        };
+        if adjustment != 0.0 {
+            self.scroll(self.viewport.scroll() + f64::from(adjustment));
         }
         self.selected = Some(index);
     }
@@ -2304,12 +2316,13 @@ impl App {
                     .blocks()
                     .len()
                     .saturating_sub(1);
-                if key == Key::Up && index == 0 && self.viewport.scroll() <= 0.0 {
-                    self.scroll(-1.0);
+                if key == Key::Up && index == 0 {
+                    self.scroll(scroll - 1.0);
                     return Ok(());
                 }
-                if key == Key::Down && index >= limit && self.history.window.is_some() {
-                    self.scroll(self.viewport.total() + 1.0);
+                if key == Key::Down && index >= limit {
+                    let later_window = self.history.window.is_some();
+                    self.scroll(self.viewport.total() + f64::from(later_window));
                     return Ok(());
                 }
                 let index = if key == Key::Up {

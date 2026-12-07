@@ -747,6 +747,93 @@ async fn interactive_tool_group_updates_live_and_restores_selection() {
 }
 
 #[tokio::test]
+async fn interactive_selection_reveals_tall_blocks_without_jumping_from_the_tail() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(&mut peer, 2, "user.prompt", json!({"text":"Long history"})).await;
+    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
+    let long = (0..60)
+        .map(|line| format!("Long response line {line:03}\n"))
+        .collect::<String>();
+    notify_fixture(&mut peer, 4, "text.delta", json!({"text":long})).await;
+    notify_fixture(
+        &mut peer,
+        5,
+        "agent.received",
+        json!({
+            "id":"msg_fixture","from":"ses_peer","to":"ses_fixture","summary":"Agent update",
+            "body":"Small update","origin":"model","replyTo":null,"at":"2026-11-28T12:00:00Z"
+        }),
+    )
+    .await;
+    notify_fixture(
+        &mut peer,
+        6,
+        "text.delta",
+        json!({"text":"Final response at tail"}),
+    )
+    .await;
+    terminal
+        .until("final response is visible", |pty| {
+            pty.screen.text("sheet", "Final response at tail")
+        })
+        .await;
+    let first_line = terminal
+        .screen
+        .element("sheet")
+        .unwrap()
+        .commands
+        .iter()
+        .find_map(|draw| match draw {
+            pty::Draw::Text { text, .. } if text.starts_with("Long response line ") => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let line_y = |terminal: &pty::Pty| {
+        terminal
+            .screen
+            .element("sheet")
+            .unwrap()
+            .commands
+            .iter()
+            .find_map(|draw| match draw {
+                pty::Draw::Text { at, text, .. } if text == &first_line => Some(at[1]),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let before = line_y(&terminal);
+    terminal.send(b"\t\x1b[A").await;
+    terminal
+        .until("up from the bottom scrolls one line", |pty| {
+            line_y(pty) > before
+        })
+        .await;
+    terminal.send(b"\x1b[B\x1b[B").await;
+    terminal
+        .until("moved away from the long block", |pty| {
+            pty.screen.text("sheet", "Agent update")
+        })
+        .await;
+    terminal.send(b"\x1b[A\x1b[A").await;
+    terminal
+        .until("tall block keeps its nearby tail in view", |pty| {
+            pty.screen.text("sheet", "Long response line 059")
+        })
+        .await;
+    terminal.send(b"\x1b[B\x1b[B\x1b[B").await;
+    terminal
+        .until("down restores the tail", |pty| {
+            pty.screen.text("sheet", "Final response at tail")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_reasoning_folds_into_the_tool_inspector() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

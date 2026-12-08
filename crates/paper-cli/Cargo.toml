@@ -23,5 +23,3 @@ base64.workspace = true
 image.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
-shlex = "2"
-url = "2"

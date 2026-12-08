@@ -30,39 +30,26 @@ For example, ask Paper to summarize the files in the current directory.
   deletes backward by word. Ctrl+D deletes the next character. Ctrl+U/K
   delete to the start or end of the line.
 - Tab completes an `@file` path or switches to the transcript.
-- The wheel and Page Up or Page Down scroll. In the transcript, use the
-  arrows to select an entry and Enter to collapse or reopen it. Double-click
-  an expanded entry to collapse it, or click the arrow to reopen it. Use `c`
-  or `C` to copy the entry or its first code block.
+- The wheel and Page Up or Page Down scroll. With the transcript focused,
+  Up/Down or `j`/`k` scroll one line, Ctrl+U/D scroll half a page, and `g`/`G`
+  jump to the first or latest entries. Sheet blocks have no selection,
+  collapse, inspector, copy, or link actions.
 - Long sessions open at the latest entries. Scroll up to load earlier history.
-  With the transcript focused, Home jumps to the first entries and End returns
-  to the latest. Search can find matches across pages.
+  Paper prepares two screens beyond each viewport edge and fetches the next
+  history window before the boundary. With the transcript focused, Home jumps
+  to the first entries and End returns to the latest. Search can find matches
+  across pages.
 - The sheet fills the pane by default. With the transcript focused, press
   `w` to toggle a narrow reading column.
 - Agent updates, agent results, schedule events, and monitor events start collapsed.
-  Press Enter to read their details.
-  Select an agent message and press `i` to inspect its session and message IDs, or `r` to reply.
 - Running tool calls show their names and argument previews in the sheet.
   Consecutive reasoning and tool rounds between visible replies share one
   collapsed activity summary such as “Thought for 12s, read 3 files, ran 1
   shell command.” Thinking time and calls accumulate across the group.
   Reasoning without tools is a thought-only activity rather than a separate
-  disclosure. Select the group and press Enter to inspect its reasoning
-  transcription, calls and outputs. Inputs and results use labeled, readable
-  sections rather than raw JSON. On wide sheets, the inspector has an outline
-  on the right: Tab focuses it, Up/Down jumps to reasoning or a call, and Enter
-  returns to the text. Esc returns to the selected entry.
+  disclosure.
 - With the transcript focused, Ctrl+F opens search. Use Down or Enter for the next
   match, Up for the previous match, and Esc to close search and keep your draft.
-- Click a Markdown link to open its chooser, or press `l` on a selected entry
-  and use the arrows to focus a link. Enter opens the chooser, `o` opens in
-  the terminal, `O` uses `xdg-open`, and `c` copies the destination. Esc
-  returns to the selected entry. Over SSH, terminal opening and copying are
-  available.
-- Relative file links resolve from the session directory. The terminal uses
-  `vmd` for Markdown, `vplay` for common images and videos, `$VISUAL` or
-  `$EDITOR` for other files, and `$BROWSER` for web links. The default editor
-  is `vi` and the default browser is `w3m`.
 - Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use
   `/quit` to close the sheet. The daemon continues running.
 

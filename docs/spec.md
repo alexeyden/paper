@@ -634,22 +634,19 @@ struct Block {
 
 - The sheet is a virtualized vertical list of blocks.
 - Total height = sum of laid-out block heights + gaps.
-- Only the visible range is laid out and rendered.
+- Only the visible range is painted. Markdown layout and VGE draw data are
+  prepared for the visible range plus two viewport heights beyond each edge.
 - Block ids are stable across re-renders and reattach.
 
 ### 14.3 Collapsible blocks
 
 - A collapsible block has a one-line header: chevron, title, summary, status.
-- Click/Enter toggles.
+- Blocks have no selection, mouse toggle, keyboard toggle, or inspector actions.
 - Collapsed height is one row; expanded height is computed lazily.
 - Collapse state is keyed by block id and persisted in session UI state.
 - Tool results start collapsed (`Bash: cargo test — 42 lines, 1.2 s`).
 - Consecutive reasoning and tool rounds between visible replies share one
-  collapsed activity group. The summary accumulates thinking time and calls;
-  the tool inspector shows the full reasoning transcription and call details.
-  Inputs and results use labeled, human-readable sections instead of raw JSON.
-  A right-hand outline lists reasoning and calls; Tab focuses it, Up/Down
-  selects and jumps, and Enter returns focus to the content.
+  collapsed activity group. The summary accumulates thinking time and calls.
   Reasoning without tools is a thought-only activity, and late reasoning
   fragments reattach to their earlier group instead of forming disclosures.
 - Errors auto-expand.
@@ -657,7 +654,9 @@ struct Block {
 - Explicit history navigation does not fill ahead. It finds the current
   reasoning/tool streak's start, loads that streak with batched read pages, and
   prepends it in one update. Current block IDs and streamed revisions are
-  retained; split Markdown and same-turn activity groups are joined.
+  retained; split Markdown and same-turn activity groups are joined. When such
+  a merge affects the anchored block, its existing passage keeps its exact
+  screen position while the prepended layout is measured.
 - Collapsing affects only the view; the model always receives the full content.
 
 ### 14.4 Paper style
@@ -696,7 +695,9 @@ Shadows:
 - Sticky-bottom when the user is at the bottom and new content arrives.
 - When a block above the viewport expands/collapses, preserve the reader’s anchor (top visible block id + offset).
 - Thin VGE scrollbar.
-- Keyboard: `j/k`, `PgUp/PgDn`, `Ctrl-U/D`, `g/G`; mouse wheel.
+- Keyboard: Up/Down and `j/k` scroll one row; `PgUp/PgDn`, `Ctrl-U/D`, `g/G`;
+  mouse wheel. There is no selected block or selection-driven reveal.
+- Approaching a loaded history boundary prefetches the adjacent window.
 - Resize triggers re-layout at the new wrap width.
 
 ### 14.6 Streaming
@@ -725,7 +726,8 @@ Shadows:
 
 ### 14.9 Selection and copy
 
-- v1: block-level copy, code copy, and OSC 52 clipboard.
+- Sheet block selection, block/code copy, and block link actions are disabled.
+- OSC 52 clipboard support remains for browser sign-in URLs.
 - Arbitrary text-range selection is a later milestone.
 
 ### 14.10 VGE integration

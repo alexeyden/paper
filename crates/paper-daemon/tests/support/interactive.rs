@@ -2,7 +2,6 @@
 pub(super) mod pty;
 
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 async fn interactive_peer(env: &Env) -> (pty::Pty, BufReader<UnixStream>) {
     interactive_peer_with_command_limit(env, 4096).await
@@ -96,172 +95,6 @@ pub(super) fn replay_veter(mode: &str, raw: &[u8]) {
         .unwrap();
     child.stdin.take().unwrap().write_all(raw).unwrap();
     assert!(child.wait().unwrap().success());
-}
-
-#[tokio::test]
-async fn interactive_links_open_and_copy_destinations_locally_and_over_ssh() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let cli = cli_binary();
-    let env = Env::new();
-    let reply =
-        "[Web reference](https://example.test/guide) and [Workspace file](./note%20with%20space.txt)";
-    let (url, fixture) = mock(vec![Response::Stream(
-        choice(json!({"content":reply}), None) + &done("stop"),
-    )])
-    .await;
-    let daemon = env.daemon(&url).await;
-    let stored = output(
-        env.command(cli)
-            .args(["--name", "links", "-p", "Fixture"])
-            .spawn()
-            .unwrap(),
-    )
-    .await;
-    assert!(stored.status.success(), "{stored:?}");
-
-    let programs = env.cwd.join("bin");
-    fs::create_dir(&programs).unwrap();
-    let opened = env.cwd.join("opened");
-    let path = env.cwd.join("note with space.txt");
-    fs::write(&path, "fixture").unwrap();
-    for name in ["xdg-open", "editor", "browser"] {
-        let program = programs.join(name);
-        fs::write(
-            &program,
-            format!("#!/bin/sh\nprintf '%s\\n' '{name}' \"$@\" >> \"$OPENED\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    for remote in [false, true] {
-        fs::write(&opened, "").unwrap();
-        let mut command = env.command(cli);
-        command
-            .args(["attach", "links"])
-            .env("PATH", &programs)
-            .env("OPENED", &opened)
-            .env("EDITOR", "editor --fixture")
-            .env("BROWSER", "browser");
-        if remote {
-            command.env("SSH_CONNECTION", "192.0.2.1 1234 192.0.2.2 22");
-        }
-        let mut terminal = pty::Pty::spawn(command, 100, 24);
-        terminal.probe(b"").await;
-        terminal
-            .until("rendered Markdown links", |pty| {
-                pty.screen.text("sheet", "Web reference")
-                    && pty.screen.text("sheet", "Workspace file")
-            })
-            .await;
-        let at = terminal
-            .screen
-            .element("sheet")
-            .unwrap()
-            .commands
-            .iter()
-            .find_map(|draw| match draw {
-                pty::Draw::Text { at, text, .. } if text == "Web reference" => Some(*at),
-                _ => None,
-            })
-            .unwrap();
-        let (col, row) = (at[0] as u16 + 1, (at[1] - 0.5).ceil() as u16 + 1);
-        terminal
-            .send(format!("\x1b[<0;{col};{row}M").as_bytes())
-            .await;
-        terminal
-            .until("clicked web link chooser", |pty| {
-                pty.screen.text("chrome", "Open link · 1 of 2")
-                    && pty.screen.text("chrome", "https://example.test/guide")
-            })
-            .await;
-        assert!(terminal.screen.text("chrome", "Open in terminal"));
-        let web = "https://example.test/guide";
-        if remote {
-            assert!(terminal
-                .screen
-                .text("chrome", "xdg-open unavailable over SSH"));
-            terminal.send(b"O\tc").await;
-            let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(web));
-            terminal
-                .until("copied web URL over SSH", |pty| {
-                    pty.contains_raw(clipboard.as_bytes())
-                })
-                .await;
-            assert_eq!(fs::read_to_string(&opened).unwrap(), "");
-            terminal.send(b"o").await;
-            wait_for_link_opener(&opened, &format!("browser\n{web}\n")).await;
-        } else {
-            assert!(terminal.screen.text("chrome", "Open with xdg-open"));
-            terminal.send(b"\x1b[B\r").await;
-            wait_for_link_opener(&opened, &format!("xdg-open\n{web}\n")).await;
-        }
-
-        terminal.send(b"\x1b").await;
-        terminal
-            .until("returned to the transcript", |pty| {
-                pty.screen.text("sheet", "Workspace file") && pty.screen.text("chrome", "Ready")
-            })
-            .await;
-        terminal.send(b"l\x1b[B").await;
-        terminal
-            .until("selected the workspace link with the keyboard", |pty| {
-                pty.screen.text("chrome", "Links in entry · 2 of 2")
-                    && pty.screen.text("chrome", "./note%20with%20space.txt")
-            })
-            .await;
-        terminal.send(b"c").await;
-        let clipboard = format!(
-            "\x1b]52;c;{}\x1b\\",
-            STANDARD.encode(path.as_os_str().as_encoded_bytes())
-        );
-        terminal
-            .until("copied resolved workspace path", |pty| {
-                pty.contains_raw(clipboard.as_bytes())
-            })
-            .await;
-        if !remote {
-            terminal.send(b"O").await;
-            wait_for_link_opener(&opened, &format!("xdg-open\n{}\n", path.display())).await;
-        }
-        terminal.send(b"\r").await;
-        terminal
-            .until("keyboard chooser", |pty| {
-                pty.screen.text("chrome", "Open link · 2 of 2")
-            })
-            .await;
-        terminal.send(b"o").await;
-        wait_for_link_opener(&opened, &format!("editor\n--fixture\n{}\n", path.display())).await;
-
-        terminal.send(b"\x1b").await;
-        terminal
-            .until("returned to selected block after opening a file", |pty| {
-                pty.screen.text("sheet", "Workspace file") && pty.screen.text("chrome", "Ready")
-            })
-            .await;
-        terminal.send(b"c").await;
-        let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(reply));
-        terminal
-            .until("block copying still works", |pty| {
-                pty.contains_raw(clipboard.as_bytes())
-            })
-            .await;
-        terminal.send(b"\x03\x03").await;
-        verify_pty_exit(terminal).await;
-    }
-    fixture.await.unwrap();
-    stop(daemon).await;
-}
-
-async fn wait_for_link_opener(log: &Path, invocation: &str) {
-    timeout(DEADLINE, async {
-        while !fs::read_to_string(log).unwrap().contains(invocation) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect(invocation);
 }
 
 #[tokio::test]
@@ -369,41 +202,6 @@ async fn missing_ack_preserves_draft_and_late_ack_preserves_edits() {
     terminal
         .until("late acknowledgement", |pty| {
             pty.screen.text("sheet", "Thinking…") && pty.screen.text("chrome", "A draft edited")
-        })
-        .await;
-    terminal.send(b"\x03\x03").await;
-    verify_pty_exit(terminal).await;
-}
-
-#[tokio::test]
-async fn click_then_copy_uses_the_block_under_the_pointer() {
-    let env = Env::new();
-    let (mut terminal, mut peer) = interactive_peer(&env).await;
-    notify_fixture(&mut peer, 2, "user.prompt", json!({"text":"first"})).await;
-    notify_fixture(&mut peer, 3, "text.delta", json!({"text":"second"})).await;
-    terminal
-        .until("two visible blocks", |pty| {
-            pty.screen.text("sheet", "second")
-        })
-        .await;
-    let at = terminal
-        .screen
-        .element("sheet")
-        .unwrap()
-        .commands
-        .iter()
-        .find_map(|draw| match draw {
-            pty::Draw::Text { at, text, .. } if text == "second" => Some(*at),
-            _ => None,
-        })
-        .unwrap();
-    let (col, row) = (at[0] as u16 + 1, at[1].ceil() as u16 + 1);
-    terminal
-        .send(format!("\x1b[<0;{col};{row}Mc").as_bytes())
-        .await;
-    terminal
-        .until("copied second block", |pty| {
-            pty.contains_raw(b"\x1b]52;c;c2Vjb25k\x1b\\")
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -628,126 +426,7 @@ async fn scrolling_dense_transcript_keeps_lower_rows_and_partial_lines_visible()
 }
 
 #[tokio::test]
-async fn interactive_tool_group_updates_live_and_restores_selection() {
-    let env = Env::new();
-    let (mut terminal, mut peer) = interactive_peer(&env).await;
-    notify_fixture(
-        &mut peer,
-        2,
-        "user.prompt",
-        json!({"text":"Inspect the changes"}),
-    )
-    .await;
-    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
-    terminal
-        .until("thinking appears in the transcript", |pty| {
-            pty.screen.text("sheet", "Thinking…") && !pty.screen.text("chrome", "Working")
-        })
-        .await;
-    notify_fixture(
-        &mut peer,
-        4,
-        "tool.started",
-        json!({"call_id":"file","name":"fs.read","arguments":{"path":"note.txt"}}),
-    )
-    .await;
-    terminal
-        .until("file preview before completion", |pty| {
-            pty.screen.text("sheet", "Running · fs.read note.txt")
-                && !pty.screen.text("sheet", "Thinking…")
-        })
-        .await;
-    notify_fixture(
-        &mut peer,
-        5,
-        "tool.started",
-        json!({"call_id":"check","name":"shell.run","arguments":{"command":"git diff --stat"}}),
-    )
-    .await;
-    terminal
-        .until("both running calls are visible", |pty| {
-            pty.screen.text("sheet", "Running · fs.read note.txt")
-                && pty
-                    .screen
-                    .text("sheet", "Running · shell.run git diff --stat")
-        })
-        .await;
-    notify_fixture(&mut peer, 6, "tool.completed", json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["file result"]}}})).await;
-    terminal
-        .until("group running its next call", |pty| {
-            pty.screen.text("sheet", "Read 1 file")
-                && pty
-                    .screen
-                    .text("sheet", "Running · shell.run git diff --stat")
-                && !pty.screen.text("sheet", "Running · fs.read note.txt")
-        })
-        .await;
-    let sheet = terminal.screen.element("sheet").unwrap();
-    assert!(sheet.commands.iter().any(
-        |draw| matches!(draw, pty::Draw::Text { text, scale, .. } if text == "🔧" && *scale < 1.0)
-    ));
-    assert!(!terminal.screen.text("sheet", "▸"));
-    terminal.send(b"\t\x1b[B\r").await;
-    terminal
-        .until("tool details ordered in the inspector", |pty| {
-            pty.screen.text("chrome", "1. Read · Completed")
-                && pty.screen.text("chrome", "2. Shell · Running")
-        })
-        .await;
-    notify_fixture(&mut peer, 7, "tool.completed", json!({"call_id":"check","name":"shell.run","result":{"ok":false,"error":{"code":"exit","message":"shell failed"}}})).await;
-    let text = "Reply after tools\n\n".repeat(45);
-    notify_fixture(&mut peer, 8, "text.delta", json!({"text":text})).await;
-    terminal
-        .until("tool inspector updates live", |pty| {
-            pty.screen.text("chrome", "2. Shell · Failed")
-                && pty.screen.text("sheet", "Reply after tools")
-                && pty.screen.text("sheet", "Responding…")
-        })
-        .await;
-    terminal.send(b"\x1b[F").await;
-    terminal
-        .until("scroll to the second call's output", |pty| {
-            pty.screen.text("chrome", "shell failed")
-        })
-        .await;
-    notify_fixture(
-        &mut peer,
-        9,
-        "turn.completed",
-        json!({"outcome":"success","interrupted":false}),
-    )
-    .await;
-    terminal
-        .until("activity clears when the turn completes", |pty| {
-            !pty.screen.text("sheet", "Responding…")
-        })
-        .await;
-    terminal.send(b"\x1b").await;
-    terminal
-        .until("tool group visible after closing the inspector", |pty| {
-            pty.screen.text("sheet", "Read 1 file, 1 call failed")
-                && !pty.screen.text("sheet", "Running · shell.run")
-                && !pty.screen.text("chrome", "Tool call inspector")
-        })
-        .await;
-    terminal.send(b"\r").await;
-    terminal
-        .until("same group remains selected", |pty| {
-            pty.screen.text("chrome", "Tool call inspector")
-        })
-        .await;
-    terminal.send(b"\x1b").await;
-    terminal
-        .until("inspector closed", |pty| {
-            !pty.screen.text("chrome", "Tool call inspector")
-        })
-        .await;
-    terminal.send(b"\x03\x03").await;
-    verify_pty_exit(terminal).await;
-}
-
-#[tokio::test]
-async fn interactive_selection_reveals_tall_blocks_without_jumping_from_the_tail() {
+async fn interactive_arrow_scrolling_handles_tall_blocks_and_returns_to_the_tail() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
     notify_fixture(&mut peer, 2, "user.prompt", json!({"text":"Long history"})).await;
@@ -808,109 +487,27 @@ async fn interactive_selection_reveals_tall_blocks_without_jumping_from_the_tail
     terminal.send(b"\t\x1b[A").await;
     terminal
         .until("up from the bottom scrolls one line", |pty| {
-            line_y(pty) > before
+            (line_y(pty) - before - 1.0).abs() < 0.01
         })
         .await;
-    terminal.send(b"\x1b[B\x1b[B").await;
+    terminal.send(b"\x1b[B").await;
     terminal
-        .until("moved away from the long block", |pty| {
-            pty.screen.text("sheet", "Agent update")
+        .until("down restores the exact tail position", |pty| {
+            (line_y(pty) - before).abs() < 0.01
+                && pty.screen.text("sheet", "Final response at tail")
         })
         .await;
     terminal.send(b"\x1b[A\x1b[A").await;
     terminal
-        .until("tall block keeps its nearby tail in view", |pty| {
-            pty.screen.text("sheet", "Long response line 059")
+        .until("repeated arrows scroll two lines", |pty| {
+            (line_y(pty) - before - 2.0).abs() < 0.01
         })
         .await;
-    terminal.send(b"\x1b[B\x1b[B\x1b[B").await;
+    terminal.send(b"\x1b[B\x1b[B").await;
     terminal
-        .until("down restores the tail", |pty| {
-            pty.screen.text("sheet", "Final response at tail")
-        })
-        .await;
-    terminal.send(b"\x03\x03").await;
-    verify_pty_exit(terminal).await;
-}
-
-#[tokio::test]
-async fn interactive_reasoning_folds_into_the_tool_inspector() {
-    let env = Env::new();
-    let (mut terminal, mut peer) = interactive_peer(&env).await;
-    notify_fixture(
-        &mut peer,
-        2,
-        "user.prompt",
-        json!({"text":"Inspect note.txt"}),
-    )
-    .await;
-    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
-    notify_fixture(
-        &mut peer,
-        4,
-        "reasoning.delta",
-        json!({"text":"I should read note.txt first"}),
-    )
-    .await;
-    terminal
-        .until("reasoning streams as a thought-only activity", |pty| {
-            pty.screen.text("sheet", "Thought for 1s") && !pty.screen.text("sheet", "Reasoning")
-        })
-        .await;
-    notify_fixture(
-        &mut peer,
-        5,
-        "tool.started",
-        json!({"call_id":"file","name":"fs.read","arguments":{"path":"note.txt"}}),
-    )
-    .await;
-    terminal
-        .until("reasoning folds into the tool group", |pty| {
-            pty.screen.text("sheet", "Thought for 1s")
-                && pty.screen.text("sheet", "Running · fs.read note.txt")
-                && !pty.screen.text("sheet", "Reasoning")
-        })
-        .await;
-    notify_fixture(
-        &mut peer,
-        6,
-        "tool.completed",
-        json!({"call_id":"file","name":"fs.read","result":{"ok":true,"data":{"lines":["note"]}}}),
-    )
-    .await;
-    terminal
-        .until("finished group summarizes the thinking", |pty| {
-            pty.screen.text("sheet", "Thought for 1s, read 1 file")
-        })
-        .await;
-    terminal.send(b"\t\x1b[B\r").await;
-    terminal
-        .until("inspector shows the reasoning transcription", |pty| {
-            pty.screen.text("chrome", "Tool call inspector")
-                && pty.screen.text("chrome", "Thought for 1s")
-                && pty.screen.text("chrome", "I should read note.txt first")
-                && pty.screen.text("chrome", "1. Read · Completed")
-                && pty.screen.text("chrome", "Outline")
-                && pty.screen.text("chrome", "Tab Outline")
-        })
-        .await;
-    terminal.send(b"\t\x1b[B").await;
-    terminal
-        .until("outline jumps to the selected tool", |pty| {
-            pty.screen.text("chrome", "› 1. Read · Completed")
-                && pty.screen.text("chrome", "Enter Read")
-        })
-        .await;
-    terminal.send(b"\r").await;
-    terminal
-        .until("outline returns focus to the content", |pty| {
-            pty.screen.text("chrome", "Tab Outline")
-        })
-        .await;
-    terminal.send(b"\x1b").await;
-    terminal
-        .until("inspector closes", |pty| {
-            !pty.screen.text("chrome", "Tool call inspector")
+        .until("down returns to the tail after repeated arrows", |pty| {
+            (line_y(pty) - before).abs() < 0.01
+                && pty.screen.text("sheet", "Final response at tail")
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -1080,7 +677,7 @@ async fn interactive_sheet_search_reveals_matches_and_preserves_the_draft() {
 }
 
 #[tokio::test]
-async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
+async fn interactive_sheet_uses_pure_scrolling_and_reflows_between_widths() {
     let env = Env::new();
     fs::create_dir_all(env.config.join("paper")).unwrap();
     fs::write(
@@ -1097,12 +694,11 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
         json!({"text":format!("Entry preview\nHidden paragraph\n{line}")}),
     )
     .await;
-    let code = "let answer = 42;\n";
     notify_fixture(
         &mut peer,
         3,
         "text.delta",
-        json!({"text":format!("## Reply heading\n\nFull reply content.\n\n```rs\n{code}```\n")}),
+        json!({"text":"## Reply heading\n\nFull reply content.\n\n```rs\nlet answer = 42;\n```\n"}),
     )
     .await;
     terminal
@@ -1117,21 +713,7 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
             pty.screen.text("chrome", "Aw")
         })
         .await;
-    terminal.send(b"\t\r").await;
-    terminal
-        .until("prompt entry collapsed by Enter", |pty| {
-            pty.screen.text("sheet", "Entry preview")
-                && pty.screen.text("sheet", "▸")
-                && !pty.screen.text("sheet", "Hidden paragraph")
-        })
-        .await;
-    terminal.send(b"\x1b[<0;6;1M").await;
-    terminal
-        .until("prompt entry reopened by click", |pty| {
-            pty.screen.text("sheet", "Hidden paragraph") && !pty.screen.text("sheet", "▸")
-        })
-        .await;
-
+    terminal.send(b"	").await;
     let sheet = terminal.screen.element("sheet").unwrap();
     let [x, y] = sheet
         .commands
@@ -1143,62 +725,35 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
         .unwrap();
     let click = format!("\x1b[<0;{};{}M", x as u16 + 1, y.round() as u16 + 1);
     terminal.send(click.as_bytes()).await;
+    terminal.send(b"\rcCilr").await;
     terminal
-        .until("single click selects the expanded reply", |pty| {
-            pty.screen.text("sheet", "Full reply content.")
-                && pty
-                    .screen
-                    .element("sheet")
-                    .unwrap()
-                    .commands
-                    .iter()
-                    .any(|draw| matches!(draw, pty::Draw::Rect([_, top, 0.16, _]) if *top == y))
-        })
+        .until(
+            "block actions stay disabled without changing content",
+            |pty| {
+                pty.screen.text("sheet", "Full reply content.")
+                    && pty.screen.text("sheet", "Hidden paragraph")
+                    && !pty.screen.text("chrome", "Open link")
+                    && !pty.screen.element("sheet").unwrap().commands.iter().any(
+                        |draw| matches!(draw, pty::Draw::Rect([_, _, width, _]) if *width == 0.16),
+                    )
+            },
+        )
         .await;
-    terminal.send(format!("x{click}{click}").as_bytes()).await;
+
+    terminal.send(b"Full reply content.").await;
     terminal
-        .until("reply collapsed by double-click", |pty| {
-            pty.screen.text("sheet", "Assistant")
-                && !pty.screen.text("sheet", "Full reply content.")
-                && pty.screen.element("sheet").unwrap().commands.iter().any(
-                    |draw| matches!(draw, pty::Draw::Text { text, scale: 2.0, .. } if text == "▸"),
-                )
-        })
-        .await;
-    terminal.send(b"C").await;
-    let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(code));
-    terminal
-        .until("code copied from collapsed entry", |pty| {
-            pty.contains_raw(clipboard.as_bytes())
-        })
-        .await;
-    terminal.send(b"\x06Full reply content.").await;
-    terminal
-        .until("search reveals a collapsed reply", |pty| {
+        .until("search still finds sheet content", |pty| {
             pty.screen.text("chrome", "Match 1 of 1")
                 && pty.screen.text("sheet", "Full reply content.")
         })
         .await;
-    terminal.send(b"\x1b").await;
-    terminal
-        .until("search restores the collapsed reply", |pty| {
-            pty.screen.text("sheet", "Assistant")
-                && !pty.screen.text("sheet", "Full reply content.")
-        })
-        .await;
-    terminal.send(b"\r").await;
-    terminal
-        .until("reply reopened by Enter", |pty| {
-            pty.screen.text("sheet", "Full reply content.")
-        })
-        .await;
-
+    terminal.send(b"").await;
     terminal.send(b"w").await;
     terminal
         .until("configured narrow reading column", |pty| {
             pty.screen.element("sheet").unwrap().commands.iter().any(|draw| {
-                    matches!(draw, pty::Draw::Text { at: [25.0, _], text, .. } if text == "alpha beta gamma delta epsilon")
-        })
+                matches!(draw, pty::Draw::Text { at: [25.0, _], text, .. } if text == "alpha beta gamma delta epsilon")
+            })
         })
         .await;
     terminal.send(b"w").await;
@@ -1209,12 +764,12 @@ async fn interactive_sheet_collapses_entries_and_reflows_between_widths() {
     terminal
         .until("wide layout reflows when pane resizes", |pty| {
             pty.screen.element("sheet").unwrap().commands.iter().any(|draw| {
-                    matches!(draw, pty::Draw::Text { at: [6.0, _], text, .. } if text == "alpha beta gamma delta epsilon zeta eta theta")
-        }) && pty.screen.text("chrome", "Aw")
+                matches!(draw, pty::Draw::Text { at: [6.0, _], text, .. } if text == "alpha beta gamma delta epsilon zeta eta theta")
+            }) && pty.screen.text("chrome", "Aw")
         })
         .await;
 
-    terminal.send(b"\x03\x03").await;
+    terminal.send(b"").await;
     verify_pty_exit(terminal).await;
 }
 
@@ -1324,15 +879,6 @@ async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
     terminal.send(b"\r").await;
     let retry = expect_cli_request(&mut peer, "session.prompt").await;
     assert_eq!(retry["params"]["text"], "Retry me");
-
-    // Go to the Markdown block and invoke the explicit code-copy action.
-    terminal.send(b"\tgg\x1b[BC").await;
-    let clipboard = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(code));
-    terminal
-        .until("OSC 52 code copy", |pty| {
-            pty.contains_raw(clipboard.as_bytes())
-        })
-        .await;
 
     notify_fixture(
         &mut peer,
@@ -1696,18 +1242,17 @@ async fn fragmented_history_keeps_the_sheet_filled_on_attach_scroll_and_live_upd
             p.screen.text("sheet", "FINISHED") && p.screen.text("sheet", "Prompt 44")
         })
         .await;
-    terminal.send(b"\t").await;
-    for _ in 0..12 {
-        terminal.send(b"\x1b[5~").await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
+    terminal.send(b"\t\x1b[5~").await;
     terminal
-        .until("older history includes multiple consecutive replies", |p| {
-            (0..40).any(|i| {
-                p.screen.text("sheet", &format!("Prompt {i:02}"))
-                    && p.screen.text("sheet", &format!("Prompt {:02}", i + 2))
-            })
-        })
+        .until(
+            "approaching the window edge prefetches older history",
+            |p| {
+                (0..40).any(|i| {
+                    p.screen.text("sheet", &format!("Prompt {i:02}"))
+                        && p.screen.text("sheet", &format!("Prompt {:02}", i + 2))
+                })
+            },
+        )
         .await;
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
@@ -2129,46 +1674,15 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
             pty.screen.text("sheet", "@note.txt")
         })
         .await;
-    let [col, row] = terminal
-        .screen
-        .element("sheet")
-        .unwrap()
-        .commands
-        .iter()
-        .find_map(|draw| match draw {
-            pty::Draw::Text { at, text, .. }
-                if text.starts_with("Read 1 file, edited 1 file, ran 1 shell command") =>
-            {
-                Some([(at[0] - 2.0) as u16 + 1, at[1] as u16 + 1])
-            }
-            _ => None,
-        })
-        .expect("tool group");
+    terminal.send(b"\r").await;
     terminal
-        .send(format!("\x1b[<0;{col};{row}M").as_bytes())
-        .await;
-    terminal
-        .until("full-screen tool inspector", |pty| {
-            pty.screen.text("chrome", "Tool call inspector") && pty.screen.text("chrome", "Input")
-        })
-        .await;
-    terminal.send(b"\x1b[F").await;
-    terminal
-        .until("scroll to shell call", |pty| {
-            pty.screen.text("chrome", "3. Shell · Completed")
-                && pty.screen.text("chrome", "[REDACTED]")
+        .until("tool summary remains without an inspector", |pty| {
+            pty.screen
+                .text("sheet", "Read 1 file, edited 1 file, ran 1 shell command")
+                && !pty.screen.text("chrome", "Tool call inspector")
         })
         .await;
     assert!(!terminal.contains_raw(TEST_KEY.as_bytes()));
-    terminal.send(b"\x1b").await;
-    terminal
-        .until("return to the transcript", |pty| {
-            !pty.screen.text("chrome", "Input")
-                && pty
-                    .screen
-                    .text("sheet", "Read 1 file, edited 1 file, ran 1 shell command")
-        })
-        .await;
     let reanchors = terminal.screen.element("sheet").unwrap().reanchors;
     terminal.resize(112, 40);
     terminal
@@ -2691,27 +2205,12 @@ async fn interactive_help_preserves_session_and_receives_peer_messages() {
         })
         .await;
     assert!(!terminal.screen.text("sheet", "Peer delivered behind help"));
-    terminal.send(b"\t\r").await;
+    terminal.send(b"\t\ri").await;
     terminal
-        .until("expanded agent update", |pty| {
-            pty.screen.text("sheet", "Peer delivered behind help")
-        })
-        .await;
-    assert!(!terminal.screen.text("sheet", "msg_fixture"));
-    assert!(!terminal.screen.text("sheet", "ses_peer"));
-    terminal.send(b"i").await;
-    terminal
-        .until("peer identifiers in inspector", |pty| {
-            pty.screen.text("chrome", "Message details")
-                && pty.screen.text("chrome", "msg_fixture")
-                && pty.screen.text("chrome", "ses_peer")
-                && pty.screen.text("chrome", "msg_parent")
-        })
-        .await;
-    terminal.send(b"\x1b").await;
-    terminal
-        .until("back to peer card", |pty| {
-            !pty.screen.text("chrome", "Message details")
+        .until("peer actions remain disabled", |pty| {
+            pty.screen.text("sheet", "Subagent update · Help test")
+                && !pty.screen.text("sheet", "Peer delivered behind help")
+                && !pty.screen.text("chrome", "Message details")
         })
         .await;
     assert!(timeout(Duration::from_millis(100), peer.fill_buf())

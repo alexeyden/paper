@@ -5,7 +5,6 @@ use crate::{
     history::{History, Position},
     images::{Images, VIEW_LIMIT},
     input::{Input, Key},
-    links,
     live::{self, Command, Live, Message, PromptReceipt, Startup},
     login::{self, Login},
     search::Search,
@@ -22,23 +21,22 @@ use paper_core::{
     session::SessionMeta,
 };
 use paper_ui::{
-    layout::{self, Action, Geometry},
-    paint::{self, Controls, Page, Target},
-    sheet::{Block, BlockId, Content, Tone, ToolGroup},
+    layout::{self, Geometry},
+    paint::{self, Controls, Page},
+    sheet::{Block, BlockId, Content},
     theme::Theme,
     viewport::Viewport,
     wire::{command_batches, Caps, Draw, Packet},
 };
 use serde_json::{json, Value};
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
     time::Duration,
 };
 use tokio::{
     signal::unix::{signal, SignalKind},
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
     time::{interval, sleep_until, Instant, MissedTickBehavior},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -47,7 +45,6 @@ const FRAME_TIME: Duration = Duration::from_millis(25);
 const ESCAPE_TIME: Duration = Duration::from_millis(30);
 const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const DOUBLE_INTERRUPT: Duration = Duration::from_secs(1);
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const RECENT_SESSION_LIMIT: usize = 10;
 
 pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) -> Result<u8> {
@@ -126,7 +123,6 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
     let mut frame_due = Some(Instant::now());
     let mut dimensions = Terminal::dimensions()?;
     let mut reanchor = false;
-    let mut graphical_openers = JoinSet::new();
     // A multiplexer can update the PTY without a SIGWINCH reaching this client.
     let mut size_check = interval(Duration::from_millis(250));
     size_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -142,44 +138,6 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 return Ok(0);
             }
             bytes.clear();
-        }
-        if let Some(mut opener) = app.link_open.take() {
-            if opener.graphical {
-                match opener.spawn() {
-                    Ok(child) => {
-                        graphical_openers.spawn(async move { opener.wait(child).await });
-                    }
-                    Err(error) => app.link_message(format!("{error:#}")),
-                }
-            } else {
-                terminal.suspend()?;
-                let result = match opener.spawn() {
-                    Ok(child) => {
-                        let wait = opener.wait(child);
-                        tokio::pin!(wait);
-                        loop {
-                            tokio::select! {
-                                result = &mut wait => break result,
-                                _ = terminate.recv() => return Ok(143),
-                                _ = hangup.recv() => return Ok(129),
-                                _ = quit.recv() => return Ok(131),
-                                _ = interrupt.recv() => {}
-                            }
-                        }
-                    }
-                    Err(error) => Err(error),
-                };
-                terminal.enter()?;
-                keys = Input::default();
-                app.sheet = Layers::default();
-                app.chrome = Layers::default();
-                app.images.forget_uploads();
-                dimensions = Terminal::dimensions()?;
-                reanchor = true;
-                if let Err(error) = result {
-                    app.link_message(format!("{error:#}"));
-                }
-            }
         }
         if terminal.pending_escape() || keys.waiting_escape() {
             escape.get_or_insert_with(|| Instant::now() + ESCAPE_TIME);
@@ -309,8 +267,8 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
             changed = app.images.complete() => app.dirty |= changed,
             (position, result) = app.history.complete() => {
                 match result {
-                    Ok(Some((transcript, preferences))) => {
-                        app.replace_history(Some(transcript), position);
+                    Ok(Some((transcript, preferences, merged))) => {
+                        app.replace_history(Some(transcript), position, merged);
                         app.apply_preferences(&preferences);
                     }
                     Ok(None) => {}
@@ -330,11 +288,6 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 app.picker_deletion = None;
                 let (id, result) = result?;
                 app.finish_picker_deletion(id, result);
-            }
-            Some(result) = graphical_openers.join_next(), if !graphical_openers.is_empty() => {
-                if let Err(error) = result? {
-                    app.link_message(format!("{error:#}"));
-                }
             }
         }
     }
@@ -399,198 +352,27 @@ fn setup_notice(startup: &Startup, error: &anyhow::Error) -> String {
 struct Reader {
     blocks: Vec<Block>,
     viewport: Viewport,
-    group: Option<InspectedGroup>,
-    outline: Vec<OutlineEntry>,
-    selected: usize,
-    focus: ReaderFocus,
-    outline_visible: bool,
-}
-
-struct OutlineEntry {
-    block: usize,
-    label: String,
-}
-
-#[derive(Default, PartialEq)]
-enum ReaderFocus {
-    #[default]
-    Content,
-    Outline,
-}
-
-struct InspectedGroup {
-    index: usize,
-    id: BlockId,
-    revision: u64,
 }
 
 impl Reader {
     fn manual() -> Self {
-        Self::new(include_str!("../../../docs/help.md"))
-    }
-
-    fn peer(peer: &paper_blocks::PeerReference) -> Self {
-        let mut reader = Self::new("# Message details");
-        let mut text = format!("Session  {}\nMessage  {}", peer.sender.0, peer.message.0);
-        if let Some(parent) = &peer.reply_to {
-            text.push_str(&format!("\nIn reply to  {}", parent.0));
-        }
-        reader.blocks.push(Block {
-            id: BlockId {
-                session: String::new(),
-                sequence: 1,
-            },
-            revision: 0,
-            content: Content::Plain {
-                label: None,
-                text,
-                tone: Tone::Normal,
-            },
-            image_artifacts: Vec::new(),
-        });
-        reader
-    }
-
-    fn tools(index: usize, block: &Block, group: &ToolGroup) -> Self {
-        let mut reader = Self::new("# Tool call inspector");
-        reader.group = Some(InspectedGroup {
-            index,
-            id: block.id.clone(),
-            revision: block.revision,
-        });
-        reader.tool_blocks(group, block.revision);
-        reader
-    }
-
-    fn new(markdown: &str) -> Self {
         let blocks = vec![Block {
             id: BlockId {
                 session: String::new(),
                 sequence: 0,
             },
             revision: 0,
-            content: Content::Markdown(markdown.into()),
+            content: Content::Markdown(include_str!("../../../docs/help.md").into()),
             image_artifacts: Vec::new(),
         }];
         let mut viewport = Viewport::default();
         viewport.scroll_to(0.0, &blocks);
-        Self {
-            blocks,
-            viewport,
-            group: None,
-            outline: Vec::new(),
-            selected: 0,
-            focus: ReaderFocus::Content,
-            outline_visible: false,
-        }
-    }
-
-    fn refresh(&mut self, transcript: &Transcript) -> bool {
-        let Some(inspected) = &mut self.group else {
-            return true;
-        };
-        let Some(block) = transcript
-            .blocks()
-            .get(inspected.index)
-            .filter(|block| block.id == inspected.id)
-        else {
-            return false;
-        };
-        if block.revision != inspected.revision {
-            let Content::ToolGroup(group) = &block.content else {
-                return false;
-            };
-            inspected.revision = block.revision;
-            self.tool_blocks(group, block.revision);
-        }
-        true
-    }
-
-    fn tool_blocks(&mut self, group: &ToolGroup, revision: u64) {
-        self.blocks.truncate(1);
-        self.outline.clear();
-        let mut sequence = 1;
-        if let Some(reasoning) = &group.reasoning {
-            let block = self.blocks.len();
-            self.blocks.push(Block {
-                id: BlockId {
-                    session: String::new(),
-                    sequence,
-                },
-                revision,
-                image_artifacts: Vec::new(),
-                content: Content::Plain {
-                    label: Some(reasoning.title()),
-                    text: reasoning.text.clone(),
-                    tone: Tone::Muted,
-                },
-            });
-            self.outline.push(OutlineEntry {
-                block,
-                label: reasoning.title(),
-            });
-            sequence += 1;
-        }
-        for (index, call) in group.calls.iter().enumerate() {
-            let block = self.blocks.len();
-            self.blocks.push(Block {
-                id: BlockId {
-                    session: String::new(),
-                    sequence: sequence + index as u64,
-                },
-                revision,
-                image_artifacts: Vec::new(),
-                content: Content::Plain {
-                    label: Some(call.heading(index)),
-                    text: call.details(),
-                    tone: call.status.tone(),
-                },
-            });
-            self.outline.push(OutlineEntry {
-                block,
-                label: call.heading(index),
-            });
-        }
-        self.selected = self.selected.min(self.outline.len().saturating_sub(1));
-    }
-
-    fn jump_to_outline(&mut self) {
-        let Some(entry) = self.outline.get(self.selected) else {
-            return;
-        };
-        let top = f64::from(self.viewport.y(entry.block)) + self.viewport.scroll();
-        self.viewport.scroll_to(top, &self.blocks);
+        Self { blocks, viewport }
     }
 
     fn key(&mut self, key: Key) -> bool {
         if matches!(key, Key::Escape | Key::Ctrl('c')) {
             return true;
-        }
-        if self.outline_visible && matches!(key, Key::Tab | Key::BackTab) {
-            self.focus = if self.focus == ReaderFocus::Outline {
-                ReaderFocus::Content
-            } else {
-                self.jump_to_outline();
-                ReaderFocus::Outline
-            };
-            return false;
-        }
-        if self.focus == ReaderFocus::Outline {
-            match key {
-                Key::Up | Key::Down | Key::Home | Key::End => {
-                    self.selected = match key {
-                        Key::Up => self.selected.saturating_sub(1),
-                        Key::Down => (self.selected + 1).min(self.outline.len() - 1),
-                        Key::Home => 0,
-                        Key::End => self.outline.len() - 1,
-                        _ => unreachable!(),
-                    };
-                    self.jump_to_outline();
-                }
-                Key::Enter | Key::Left | Key::Right => self.focus = ReaderFocus::Content,
-                _ => {}
-            }
-            return false;
         }
         let amount = match key {
             Key::Up => -1.0,
@@ -607,88 +389,22 @@ impl Reader {
         false
     }
 
-    fn paint_outline(&self, page: Page, width: usize, theme: Theme) -> Vec<Draw> {
-        if width == 0 {
-            return Vec::new();
-        }
-        let x = page.x + (page.width - width) as f32;
-        let mut draws = vec![Draw::Rect {
-            bounds: [x, 0.0, width as f32, page.height],
-            color: theme.code_paper,
-        }];
-        draws.push(paint::text(
-            [x + 1.0, 0.4],
-            "Outline".into(),
-            theme.muted,
-            false,
-        ));
-        let row_height = 1.4;
-        let top = 2.0;
-        let room = (((page.height - top).max(0.0) as usize) / 2).max(1);
-        let first = self
-            .selected
-            .saturating_sub(room / 2)
-            .min(self.outline.len().saturating_sub(room));
-        for (row, (index, entry)) in self
-            .outline
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(room)
-            .enumerate()
-        {
-            let y = top + row as f32 * row_height;
-            let selected = index == self.selected;
-            if selected {
-                draws.push(Draw::Rect {
-                    bounds: [x + 0.25, y - 0.2, width as f32 - 0.5, 1.2],
-                    color: theme.user_paper,
-                });
-            }
-            let marker = if selected { "› " } else { "  " };
-            let label = layout::elide(&entry.label, width.saturating_sub(4));
-            draws.push(paint::text(
-                [x + 0.7, y],
-                format!("{marker}{label}"),
-                if selected && self.focus == ReaderFocus::Outline {
-                    theme.accent
-                } else {
-                    theme.ink
-                },
-                false,
-            ));
-        }
-        draws
-    }
-
     fn draw(&mut self, mut page: Page, rows: u16, theme: Theme, limit: usize) -> Vec<Draw> {
         page.height = f32::from(rows.saturating_sub(1));
-        let outline_width = if !self.outline.is_empty() && page.width >= 64 {
-            28.min(page.width / 3)
-        } else {
-            0
-        };
-        self.outline_visible = outline_width > 0;
-        if !self.outline_visible {
-            self.focus = ReaderFocus::Content;
-        }
-        let mut content = page;
-        content.width -= outline_width;
-        content.columns = (content.columns - outline_width as f32).max(1.0);
         let geometry = Geometry {
-            width: content.width,
-            cell: content.cell,
+            width: page.width,
+            cell: page.cell,
         };
         let visible = self.viewport.measure(
             &self.blocks,
-            f64::from(content.height),
+            f64::from(page.height),
             geometry,
             theme,
             [],
             |_| None,
         );
         let mut draws = paint::sheet(
-            content,
+            page,
             theme,
             &self.viewport,
             visible,
@@ -697,22 +413,14 @@ impl Reader {
             |_| None,
         )
         .commands;
-        draws.extend(self.paint_outline(page, outline_width, theme));
         let bottom = f32::from(rows.saturating_sub(1));
         draws.push(Draw::Rect {
             bounds: [0.0, bottom, page.columns, 1.0],
             color: theme.paper,
         });
-        let help = if self.focus == ReaderFocus::Outline {
-            "↑/↓ Jump · Enter Read · Tab Back · Esc Close"
-        } else if self.outline_visible {
-            "Tab Outline · ↑/↓ Scroll · PgUp/PgDn · Esc Close"
-        } else {
-            "↑/↓ Scroll · PgUp/PgDn · Esc Close"
-        };
         draws.push(paint::text(
             [page.x, bottom],
-            layout::elide(help, page.width),
+            layout::elide("↑/↓ Scroll · PgUp/PgDn · Esc Close", page.width),
             theme.muted,
             false,
         ));
@@ -839,8 +547,6 @@ struct App {
     info: Option<(String, Vec<String>, usize)>,
     reader: Option<Reader>,
     search: Option<Search>,
-    links: Option<links::Navigation>,
-    link_open: Option<links::Open>,
     login: Option<Login>,
     setup: Option<Startup>,
     viewport: Viewport,
@@ -852,9 +558,7 @@ struct App {
     chrome: Layers,
     images: Images,
     reset_images: bool,
-    targets: Vec<Target>,
     scrollbar_left: Option<f32>,
-    last_sheet_click: Option<(BlockId, Instant)>,
     turn: Turn,
     connecting: bool,
     connected: bool,
@@ -868,7 +572,6 @@ struct App {
     picker_notice: Option<String>,
     retry: Option<(SessionId, String)>,
     sheet_focus: bool,
-    selected: Option<usize>,
     dirty: bool,
     interrupt: Option<Instant>,
     notice: Option<String>,
@@ -888,8 +591,6 @@ impl App {
             info: None,
             reader: None,
             search: None,
-            links: None,
-            link_open: None,
             login: None,
             setup: None,
             viewport: Viewport::default(),
@@ -904,9 +605,7 @@ impl App {
             chrome: Layers::default(),
             images: Images::default(),
             reset_images: false,
-            targets: Vec::new(),
             scrollbar_left: None,
-            last_sheet_click: None,
             turn: Turn::Idle,
             connecting: false,
             connected: true,
@@ -920,7 +619,6 @@ impl App {
             picker_notice: None,
             retry: None,
             sheet_focus: false,
-            selected: None,
             dirty: true,
             interrupt: None,
             notice: None,
@@ -1035,7 +733,6 @@ impl App {
                     }
                 }
             }
-            Message::PreferenceError(error) => self.notice = Some(error.to_string()),
             Message::Open { result, created } => {
                 self.connecting = false;
                 match result {
@@ -1056,13 +753,10 @@ impl App {
                         self.reader = None;
                         self.search = None;
                         self.preferences(&opened.preferences);
-                        self.targets.clear();
                         self.scrollbar_left = None;
-                        self.last_sheet_click = None;
                         self.turn = Turn::Idle;
                         self.retry = None;
                         self.reset_images = true;
-                        self.selected = None;
                         self.sheet_focus = false;
                         self.notice = created.then(|| "New session opened".into());
                     }
@@ -1083,16 +777,13 @@ impl App {
                 self.transcript = transcript;
                 self.history.reset(None, self.transcript.before);
                 self.viewport = Viewport::default();
-                self.selected = None;
                 if let Some(search) = &mut self.search {
                     search.invalidate();
                 }
                 for index in 0..self.transcript.blocks().len() {
                     self.viewport.invalidate(index);
                 }
-                self.targets.clear();
                 self.scrollbar_left = None;
-                self.last_sheet_click = None;
             }
             Message::Reconnected(baseline) => {
                 self.connected = true;
@@ -1719,33 +1410,12 @@ impl App {
     ) -> Result<bool> {
         for key in keys {
             self.dirty = true;
-            if !matches!(key, Key::Click(..)) {
-                self.last_sheet_click = None;
-            }
             if self.picker.is_some() && self.picker_delete_key(&key) {
-                continue;
-            }
-            if self.links.is_some() {
-                self.link_key(key, terminal)?;
-                if self.link_open.is_some() {
-                    break;
-                }
                 continue;
             }
             if let Some(reader) = &mut self.reader {
                 if reader.key(key) {
-                    let group = reader.group.take();
                     self.reader = None;
-                    if let Some(group) = group {
-                        if self
-                            .transcript
-                            .blocks()
-                            .get(group.index)
-                            .is_some_and(|block| block.id == group.id)
-                        {
-                            self.reveal_selection(group.index);
-                        }
-                    }
                 }
                 continue;
             }
@@ -1942,11 +1612,10 @@ impl App {
                         && self.composer.complete(Path::new(&self.transcript.cwd)) => {}
                 Key::Tab | Key::BackTab | Key::Ctrl('t') => {
                     self.sheet_focus = !self.sheet_focus;
-                    self.selected = self.sheet_focus.then(|| self.viewport.top());
                 }
                 Key::Wheel(lines) => self.scroll(self.viewport.scroll() + f64::from(lines)),
-                Key::Click(col, row) => self.click(col, row, terminal, live)?,
-                key if self.sheet_focus => self.sheet_key(key, terminal, live)?,
+                Key::Click(col, row) => self.click(col, row),
+                key if self.sheet_focus => self.sheet_key(key),
                 Key::Enter if self.submit(live) => return Ok(true),
                 Key::Enter => {}
                 key if !self.connecting && self.turn.ack_deadline().is_none() => {
@@ -1974,21 +1643,27 @@ impl App {
     }
 
     fn scroll(&mut self, offset: f64) {
-        let bottom = (self.viewport.total() - self.viewport.page()).max(0.0);
-        if offset < 0.0 && self.history.displaying(&self.transcript).before != 0 {
+        let current = self.viewport.scroll();
+        let page = self.viewport.page();
+        let bottom = (self.viewport.total() - page).max(0.0);
+        if offset < current
+            && offset <= page * 2.0
+            && self.history.displaying(&self.transcript).before != 0
+        {
             self.history.earlier(&self.transcript);
-        } else if offset > bottom && self.history.window.is_some() && !self.history.loading() {
-            if self
-                .history
-                .later(&self.transcript, self.viewport.page().ceil() as usize)
-            {
-                self.replace_history(None, Position::Anchor);
+        } else if offset > current
+            && offset >= bottom - page * 2.0
+            && self.history.window.is_some()
+            && !self.history.loading()
+        {
+            let latest = self.history.later(&self.transcript, page.ceil() as usize);
+            if offset > bottom && latest {
+                self.replace_history(None, Position::Anchor, None);
                 return;
             }
         }
         self.viewport
             .scroll_to(offset, self.history.displaying(&self.transcript).blocks());
-        self.selected = self.sheet_focus.then(|| self.viewport.top());
     }
 
     fn first_history(&mut self) {
@@ -2003,50 +1678,35 @@ impl App {
     fn last_history(&mut self) {
         self.history.cancel();
         if self.history.window.is_some() {
-            self.replace_history(None, Position::Last);
+            self.replace_history(None, Position::Last, None);
         } else {
             self.scroll(self.viewport.total());
         }
     }
 
-    fn replace_history(&mut self, window: Option<Transcript>, position: Position) {
-        let selected = self
-            .selected
-            .and_then(|index| {
-                self.history
-                    .displaying(&self.transcript)
-                    .blocks()
-                    .get(index)
-            })
-            .map(|block| block.id.clone());
+    fn replace_history(
+        &mut self,
+        window: Option<Transcript>,
+        position: Position,
+        merged: Option<BlockId>,
+    ) {
         self.history.window = window;
-        self.rebase_window(selected, position);
+        self.rebase_window(position, merged.as_ref());
         if self.history.window.is_none() {
             let preferences = self.history.preferences.clone();
             self.apply_preferences(&preferences);
         }
     }
 
-    fn rebase_window(&mut self, selected: Option<BlockId>, position: Position) {
+    fn rebase_window(&mut self, position: Position, merged: Option<&BlockId>) {
         let blocks = self.history.displaying(&self.transcript).blocks();
         self.viewport.replace_window(
             blocks,
             position == Position::Anchor,
             position == Position::Last,
+            merged,
         );
-        self.selected = self.sheet_focus.then(|| {
-            selected
-                .and_then(|id| {
-                    blocks
-                        .binary_search_by_key(&id.sequence, |block| block.id.sequence)
-                        .ok()
-                })
-                .filter(|_| position == Position::Anchor)
-                .unwrap_or_else(|| self.viewport.top())
-        });
-        self.targets.clear();
         self.scrollbar_left = None;
-        self.last_sheet_click = None;
         if let Some(search) = &mut self.search {
             search.invalidate();
         }
@@ -2072,10 +1732,6 @@ impl App {
         }
         let at_tail = self.history.window.is_none();
         let follow = self.viewport.follows_tail();
-        let selected = self
-            .selected
-            .and_then(|index| self.transcript.blocks().get(index))
-            .map(|block| block.id.clone());
         if at_tail
             && !follow
             && self
@@ -2093,81 +1749,29 @@ impl App {
         });
         if self.history.window.is_none() {
             self.rebase_window(
-                selected,
                 if follow {
                     Position::Last
                 } else {
                     Position::Anchor
                 },
+                None,
             );
         }
     }
 
-    fn reveal_selection(&mut self, index: usize) {
-        let top = self.viewport.y(index);
-        let bottom = top + self.viewport.height(index);
-        let adjustment = if bottom <= 0.0 {
-            if self.viewport.height(index) <= self.viewport.page() as f32 {
-                top
-            } else {
-                bottom - 1.0
-            }
-        } else if top >= self.viewport.page() as f32 {
-            bottom - self.viewport.page() as f32
-        } else {
-            0.0
-        };
-        if adjustment != 0.0 {
-            self.scroll(self.viewport.scroll() + f64::from(adjustment));
-        }
-        self.selected = Some(index);
-    }
-
-    fn click(&mut self, col: u16, row: u16, terminal: &mut Terminal, live: &Live) -> Result<()> {
-        let previous = self.last_sheet_click.take();
+    fn click(&mut self, col: u16, row: u16) {
         let (x, y) = (f32::from(col) + 0.5, f32::from(row) + 0.5);
         if y >= self.viewport.page() as f32 {
             self.sheet_focus = false;
-            self.selected = None;
-        } else {
-            self.sheet_focus = true;
-            if let Some(target) = self
-                .targets
-                .iter()
-                .rev()
-                .find(|target| target.contains(x, y))
-            {
-                let (index, action) = (target.index, target.action);
-                self.selected = Some(index);
-                self.action(index, action, terminal, live)?;
-            } else if self.scrollbar_left.is_some_and(|left| x >= left) {
-                self.scroll(
-                    f64::from(y) / self.viewport.page()
-                        * (self.viewport.total() - self.viewport.page()),
-                );
-            } else {
-                self.selected = self.viewport.block_at_row(f64::from(y));
-                if let Some((index, block)) = self.selected.and_then(|index| {
-                    self.history
-                        .displaying(&self.transcript)
-                        .blocks()
-                        .get(index)
-                        .map(|block| (index, block))
-                }) {
-                    if self.viewport.open(block) {
-                        let now = Instant::now();
-                        if previous.is_some_and(|(id, at)| {
-                            id == block.id && now.duration_since(at) <= DOUBLE_CLICK
-                        }) {
-                            self.action(index, Action::Toggle, terminal, live)?;
-                        } else {
-                            self.last_sheet_click = Some((block.id.clone(), now));
-                        }
-                    }
-                }
-            }
+            return;
         }
-        Ok(())
+        self.sheet_focus = true;
+        if self.scrollbar_left.is_some_and(|left| x >= left) {
+            self.scroll(
+                f64::from(y) / self.viewport.page()
+                    * (self.viewport.total() - self.viewport.page()),
+            );
+        }
     }
 
     fn picker_delete_key(&mut self, key: &Key) -> bool {
@@ -2223,227 +1827,33 @@ impl App {
         self.dirty = true;
     }
 
-    fn link_key(&mut self, key: Key, terminal: &mut Terminal) -> Result<()> {
-        let navigation = self.links.as_mut().expect("link navigation");
-        let cwd = Path::new(&self.transcript.cwd);
-        match navigation.key(key) {
-            links::Action::None => {}
-            links::Action::Close => self.links = None,
-            links::Action::Copy => {
-                terminal.copy(&links::copy_destination(navigation.destination(), cwd))?;
-                navigation.message = Some("Copied link destination".into());
-            }
-            links::Action::Open { graphical } => {
-                match links::Open::new(navigation.destination(), cwd, graphical) {
-                    Ok(opener) => {
-                        navigation.message = None;
-                        self.link_open = Some(opener);
-                    }
-                    Err(error) => navigation.message = Some(format!("{error:#}")),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn link_message(&mut self, message: String) {
-        if let Some(navigation) = &mut self.links {
-            navigation.message = Some(message);
-        } else {
-            self.notice = Some(message);
-        }
-        self.dirty = true;
-    }
-
-    fn navigate_links(&mut self, index: usize) -> Result<()> {
-        let Some(block) = self
-            .history
-            .displaying(&self.transcript)
-            .blocks()
-            .get(index)
-        else {
-            return Ok(());
-        };
-        if !matches!(block.content, Content::Markdown(_)) {
-            return Ok(());
-        }
-        let destinations = if let Some(laid) = self
-            .viewport
-            .layout(index)
-            .filter(|_| self.viewport.open(block))
-        {
-            laid.links.clone()
-        } else {
-            let [cols, _] = Terminal::dimensions()?;
-            let width = if self.narrow {
-                Page::new(cols, 0.0, self.narrow_width, self.caps.cell).width
-            } else {
-                Page::wide(cols, 0.0, self.caps.cell).width
-            };
-            layout::Layout::build(
-                block,
-                true,
-                Geometry {
-                    width,
-                    cell: self.caps.cell,
-                },
-                self.theme,
-                &|_| None,
-            )
-            .links
-        };
-        if !destinations.is_empty() {
-            self.links = Some(links::Navigation::new(destinations, 0, false));
-        }
-        Ok(())
-    }
-
-    fn sheet_key(&mut self, key: Key, terminal: &mut Terminal, live: &Live) -> Result<()> {
+    fn sheet_key(&mut self, key: Key) {
         let scroll = self.viewport.scroll();
         let page = self.viewport.page().max(1.0);
         match key {
+            Key::Up => self.scroll(scroll - 1.0),
+            Key::Down => self.scroll(scroll + 1.0),
             Key::PageUp => self.scroll(scroll - page),
             Key::PageDown => self.scroll(scroll + page),
             Key::Ctrl('u') => self.scroll(scroll - page / 2.0),
             Key::Ctrl('d') => self.scroll(scroll + page / 2.0),
             Key::Home => self.first_history(),
             Key::End => self.last_history(),
-            Key::Up | Key::Down => {
-                let index = self.selected.unwrap_or_else(|| self.viewport.top());
-                let limit = self
-                    .history
-                    .displaying(&self.transcript)
-                    .blocks()
-                    .len()
-                    .saturating_sub(1);
-                if key == Key::Up && index == 0 {
-                    self.scroll(scroll - 1.0);
-                    return Ok(());
-                }
-                if key == Key::Down && index >= limit {
-                    let later_window = self.history.window.is_some();
-                    self.scroll(self.viewport.total() + f64::from(later_window));
-                    return Ok(());
-                }
-                let index = if key == Key::Up {
-                    index.saturating_sub(1)
-                } else {
-                    (index + 1).min(limit)
-                };
-                self.reveal_selection(index);
-            }
             Key::Text(text) => {
                 for ch in text.chars() {
                     let scroll = self.viewport.scroll();
                     match ch {
-                        'r' | 'i' => {
-                            if let Some(peer) = self.selected.and_then(|i| {
-                                self.history
-                                    .displaying(&self.transcript)
-                                    .peer_blocks
-                                    .get(&i)
-                            }) {
-                                if ch == 'r' {
-                                    self.composer.address(&peer.sender.0, Some(&peer.message.0));
-                                    self.sheet_focus = false;
-                                } else {
-                                    self.reader = Some(Reader::peer(peer));
-                                }
-                            }
-                        }
                         'j' => self.scroll(scroll + 1.0),
                         'k' => self.scroll(scroll - 1.0),
                         'g' => self.first_history(),
                         'G' => self.last_history(),
                         'w' => self.narrow = !self.narrow,
-                        'l' => {
-                            if let Some(index) = self.selected {
-                                self.navigate_links(index)?;
-                                if self.links.is_some() {
-                                    break;
-                                }
-                            }
-                        }
-                        'c' => {
-                            if let Some(index) = self.selected {
-                                self.action(index, Action::Copy, terminal, live)?;
-                            }
-                        }
-                        'C' => {
-                            if let Some(index) = self.selected {
-                                self.action(index, Action::CopyCode, terminal, live)?;
-                            }
-                        }
                         _ => {}
                     }
                 }
             }
-            Key::Enter => {
-                if let Some(index) = self.selected {
-                    self.action(index, Action::Toggle, terminal, live)?;
-                }
-            }
             _ => {}
         }
-        Ok(())
-    }
-
-    fn action(
-        &mut self,
-        index: usize,
-        action: Action,
-        terminal: &mut Terminal,
-        live: &Live,
-    ) -> Result<()> {
-        let blocks = self.history.displaying(&self.transcript).blocks();
-        let value = match action {
-            Action::Link(link) => {
-                if let Some(laid) = self
-                    .viewport
-                    .layout(index)
-                    .filter(|laid| link < laid.links.len())
-                {
-                    self.links = Some(links::Navigation::new(laid.links.clone(), link, true));
-                }
-                return Ok(());
-            }
-            Action::Toggle => {
-                if let Some(block) = blocks.get(index) {
-                    if let Content::ToolGroup(group) = &block.content {
-                        self.reader = Some(Reader::tools(index, block, group));
-                        return Ok(());
-                    }
-                }
-                if self.viewport.toggle(index, blocks) && self.connected {
-                    let block = &blocks[index];
-                    let collapsed = !self.viewport.open(block);
-                    let id = block.id.sequence.to_string();
-                    if self.history.window.is_none() {
-                        self.history.preferences.insert(id.clone(), collapsed);
-                    }
-                    let command = Command::Preference {
-                        block: id,
-                        collapsed,
-                    };
-                    self.dispatch(live, command);
-                }
-                return Ok(());
-            }
-            Action::Copy => blocks.get(index).map(|block| block.content.text()),
-            Action::CopyCode => self
-                .viewport
-                .layout(index)
-                .and_then(|layout| layout.code.first())
-                .map(|code| Cow::Borrowed(code.as_str()))
-                .or_else(|| blocks.get(index)?.content.first_code().map(Cow::Owned)),
-        };
-        if let Some(value) = value {
-            terminal.copy(&value)?;
-            if self.connected {
-                self.notice = Some("Copied to clipboard".into());
-            }
-        }
-        Ok(())
     }
 
     fn frame(
@@ -2535,7 +1945,7 @@ impl App {
             self.theme,
             &self.viewport,
             visible,
-            Controls::Interactive(self.selected),
+            Controls::ReadOnly,
             self.caps.commands.saturating_mul(sheet_limit),
             |path| {
                 let id = self.images.id(path, &prefix)?;
@@ -2548,7 +1958,6 @@ impl App {
                 Some(id)
             },
         );
-        self.targets = painted.targets;
         self.scrollbar_left = painted.scrollbar_left;
         let mut seen = HashSet::new();
         let session_id = Path::new(&self.transcript.session.0);
@@ -2711,46 +2120,8 @@ impl App {
                 },
             );
         }
-        if let Some(navigation) = &self.links {
-            let graphical = links::graphical_available();
-            let mut options = Vec::new();
-            if let Some(choice) = navigation.choice() {
-                options.push(format!(
-                    "{} Open in terminal",
-                    if choice { " " } else { "›" }
-                ));
-                options.push(if graphical {
-                    format!("{} Open with xdg-open", if choice { "›" } else { " " })
-                } else {
-                    "  xdg-open unavailable over SSH".into()
-                });
-            }
-            let mut lines = layout::hard_wrap(navigation.destination(), page.width);
-            if let Some(message) = &navigation.message {
-                options.extend(layout::hard_wrap(message, page.width));
-            }
-            let room = usize::from(rows.saturating_sub(3));
-            lines.truncate(room.saturating_sub(options.len()).max(1));
-            lines.extend(options);
-            let footer = if graphical {
-                "↑/↓ Move · Enter · o Terminal · O Desktop · c Copy · Esc Close"
-            } else {
-                "↑/↓ Move · Enter · o Terminal · c Copy · Esc Close"
-            };
-            return paint_dialog(
-                page,
-                rows,
-                self.theme,
-                &navigation.heading(),
-                lines.iter(),
-                footer,
-            );
-        }
         if let Some(reader) = &mut self.reader {
-            if reader.refresh(self.history.displaying(&self.transcript)) {
-                return reader.draw(page, rows, self.theme, self.caps.commands);
-            }
-            self.reader = None;
+            return reader.draw(page, rows, self.theme, self.caps.commands);
         }
         if let Some(login) = &self.login {
             let (title, lines, footer) = login.dialog(page.width, rows);

@@ -91,7 +91,7 @@ fn prepended_history_joins_split_markdown_without_changing_its_id() {
     let mut current = Transcript::starting_at(session.clone(), 1);
     current.apply(&event(2, "Current text.")).unwrap();
     let current_id = current.blocks()[0].id.clone();
-    current.prepend_history(older);
+    assert_eq!(current.prepend_history(older), Some(current_id.clone()));
     assert_eq!(current.blocks().len(), 1);
     assert_eq!(current.blocks()[0].id, current_id);
     assert_eq!(
@@ -130,7 +130,7 @@ fn prepended_history_combines_activity_from_the_same_turn() {
         }
     }
     let current_id = current.blocks()[0].id.clone();
-    current.prepend_history(older);
+    assert_eq!(current.prepend_history(older), Some(current_id.clone()));
     assert_eq!(current.blocks().len(), 1);
     assert_eq!(current.blocks()[0].id, current_id);
     let Content::ToolGroup(group) = &current.blocks()[0].content else {

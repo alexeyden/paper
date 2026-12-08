@@ -22,7 +22,6 @@ pub enum Command {
     Prompt { text: String, submission: SessionId },
     Cancel(TurnId),
     Operation { method: &'static str, args: Value },
-    Preference { block: String, collapsed: bool },
     New(Selection),
     List,
     Agents(String),
@@ -55,7 +54,6 @@ impl PromptReceipt {
 pub enum Message {
     Prompt(Result<PromptReceipt>),
     Cancel(Result<bool>),
-    PreferenceError(anyhow::Error),
     Operation(&'static str, Result<Value>),
     Open {
         result: Result<Opened>,
@@ -81,7 +79,6 @@ pub struct Opened {
 enum Pending {
     Prompt(SessionId, tokio::time::Instant),
     Cancel,
-    Preference,
     Operation(&'static str),
 }
 
@@ -492,16 +489,14 @@ async fn run(
                         }
                     }
                 }
-                Some(command @ (Command::Operation { .. } | Command::Cancel(_) | Command::Preference { .. })) => {
+                Some(command @ (Command::Operation { .. } | Command::Cancel(_))) => {
                     let (method, args, request) = match command {
                         Command::Operation { method, mut args } => {
                             args["session_id"] = json!(session);
                             (method, args, Pending::Operation(method))
                         }
                         Command::Cancel(turn) => ("session.cancel", json!({"session_id":session,"turn_id":turn}), Pending::Cancel),
-                        Command::Preference { block, collapsed } if client.paged => ("session.preference",
-                            json!({"session_id":session, "block_id":block, "collapsed":collapsed}), Pending::Preference),
-                        _ => continue,
+                        _ => unreachable!(),
                     };
                     match client.start_call(method, args).await {
                         Ok(id) => { pending.insert(id, request); }
@@ -579,10 +574,6 @@ async fn run(
                             value["cancelled"].as_bool().context("Missing cancellation result")
                         })),
                         Pending::Operation(method) => Message::Operation(method, result.cloned()),
-                        Pending::Preference => match result {
-                            Ok(_) => continue,
-                            Err(error) => Message::PreferenceError(error),
-                        },
                     }
                 }
             }

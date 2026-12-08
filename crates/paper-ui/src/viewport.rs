@@ -10,7 +10,7 @@ use std::{
 };
 
 const ESTIMATE: f64 = 2.5;
-const OVERSCAN: f64 = 5.0;
+const OVERSCAN_PAGES: f64 = 2.0;
 
 /// The appendable Fenwick tree stores corrections to an equal-height
 /// baseline. Prefix sums and visible block lookup remain logarithmic.
@@ -74,6 +74,7 @@ struct Anchor {
     id: BlockId,
     index: usize,
     inside: f64,
+    from_bottom: Option<f64>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -150,8 +151,25 @@ impl Viewport {
         self.follow
     }
 
-    pub fn replace_window(&mut self, blocks: &[Block], preserve_anchor: bool, follow: bool) {
-        let anchor = self.anchor.take();
+    pub fn replace_window(
+        &mut self,
+        blocks: &[Block],
+        preserve_anchor: bool,
+        follow: bool,
+        merged: Option<&BlockId>,
+    ) {
+        let anchor = self.anchor.take().map(|mut anchor| {
+            if preserve_anchor && merged == Some(&anchor.id) {
+                anchor.from_bottom = self
+                    .heights
+                    .values
+                    .get(anchor.index)
+                    .map(|height| (height - anchor.inside).max(0.0));
+            } else {
+                anchor.from_bottom = None;
+            }
+            anchor
+        });
         let choices = std::mem::take(&mut self.choices);
         let page = self.page;
         *self = Self {
@@ -178,6 +196,11 @@ impl Viewport {
                         anchor.inside
                     } else {
                         0.0
+                    },
+                    from_bottom: if block.id == anchor.id {
+                        anchor.from_bottom
+                    } else {
+                        None
                     },
                 })
             });
@@ -206,6 +229,24 @@ impl Viewport {
     }
 
     pub fn scroll_to(&mut self, target: f64, blocks: &[Block]) {
+        let pending = self
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| !self.layouts.contains_key(&anchor.index));
+        if pending {
+            // A replacement can be followed by key repeat before the next frame.
+            // Its estimated maximum can even be zero, so accumulate the requested
+            // delta before clamping instead of losing or re-anchoring that input.
+            let delta = target - self.scroll;
+            self.scroll = target.clamp(0.0, self.max_scroll());
+            self.follow = target > 0.0 && target >= self.max_scroll() - 0.01;
+            let anchor = self.anchor.as_mut().expect("pending anchor");
+            anchor.inside += delta;
+            if let Some(from_bottom) = &mut anchor.from_bottom {
+                *from_bottom -= delta;
+            }
+            return;
+        }
         self.scroll = target.clamp(0.0, self.max_scroll());
         self.follow = target > 0.0 && target >= self.max_scroll() - 0.01;
         self.remember(blocks);
@@ -217,6 +258,7 @@ impl Viewport {
             id: block.id.clone(),
             index,
             inside: self.scroll - self.heights.prefix(index),
+            from_bottom: None,
         });
     }
 
@@ -228,11 +270,25 @@ impl Viewport {
                 .get(anchor.index)
                 .is_some_and(|block| block.id == anchor.id)
             {
-                let inside = anchor
-                    .inside
-                    .min((self.heights.values[anchor.index] - 0.01).max(0.0));
+                let height = self.heights.values[anchor.index];
+                let mut resolved = None;
+                let mut inside = anchor.inside.min((height - 0.01).max(0.0));
+                if anchor.from_bottom.is_some() && self.layouts.contains_key(&anchor.index) {
+                    // Older content was merged before the reading position. Keep
+                    // the existing passage stationary relative to the block's end
+                    // until the corrected height is available, then use the normal
+                    // top-relative anchor again.
+                    inside =
+                        (height - anchor.from_bottom.unwrap()).clamp(0.0, (height - 0.01).max(0.0));
+                    resolved = Some(inside);
+                }
                 self.scroll =
                     (self.heights.prefix(anchor.index) + inside).clamp(0.0, self.max_scroll());
+                if resolved.is_some() {
+                    let anchor = self.anchor.as_mut().expect("existing anchor");
+                    anchor.inside = inside;
+                    anchor.from_bottom = None;
+                }
             }
         }
     }
@@ -353,12 +409,14 @@ impl Viewport {
                         id: block.id.clone(),
                         index,
                         inside,
+                        from_bottom: None,
                     });
                     self.restore(blocks);
                 }
             }
         }
-        let mut start = self.heights.at((self.scroll - OVERSCAN).max(0.0));
+        let overscan = self.page * OVERSCAN_PAGES;
+        let mut start = self.heights.at((self.scroll - overscan).max(0.0));
         let mut end;
         // Start at the reading edge. Measuring the tail first prevents
         // a tall new reply from causing work above a following reader.
@@ -376,8 +434,8 @@ impl Viewport {
         }
         loop {
             self.restore(blocks);
-            let needed_start = self.heights.at((self.scroll - OVERSCAN).max(0.0));
-            let needed_end = self.heights.at(self.scroll + self.page + OVERSCAN) + 1;
+            let needed_start = self.heights.at((self.scroll - overscan).max(0.0));
+            let needed_end = self.heights.at(self.scroll + self.page + overscan) + 1;
             if needed_start >= start && needed_end <= end {
                 break;
             }

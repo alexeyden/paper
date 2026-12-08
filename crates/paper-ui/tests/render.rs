@@ -78,7 +78,7 @@ fn overlapping_history_windows_preserve_the_visible_anchor() {
     let top = viewport.top();
     let y = viewport.y(top);
     let anchor = &blocks[32 + top].id;
-    viewport.replace_window(&blocks[..64], true, false);
+    viewport.replace_window(&blocks[..64], true, false, None);
     viewport.measure(&blocks[..64], 8.0, geometry, Theme::LIGHT, [], |_| None);
     assert_eq!(&blocks[viewport.top()].id, anchor);
     assert!((viewport.y(viewport.top()) - y).abs() < 0.01);
@@ -107,10 +107,67 @@ fn prepending_history_preserves_a_tall_blocks_exact_offset() {
         .map(|id| markdown(id, format!("Earlier entry {id}")))
         .collect::<Vec<_>>();
     older.push(long);
-    viewport.replace_window(&older, true, false);
+    viewport.replace_window(&older, true, false, None);
     viewport.measure(&older, 24.0, geometry, Theme::LIGHT, [], |_| None);
     assert_eq!(older[viewport.top()].id, current[anchor].id);
     assert!((viewport.y(viewport.top()) - y).abs() < 0.01);
+}
+
+#[test]
+fn merging_history_into_the_anchor_preserves_the_existing_text_position() {
+    let text = (0..100)
+        .map(|line| format!("Long response line {line}\n\n"))
+        .collect::<String>();
+    let current = vec![markdown(100, text.clone())];
+    let geometry = Geometry {
+        width: 80,
+        cell: [10, 20],
+    };
+    let page = Page::new(80, 24.0, 80, geometry.cell);
+    let line_y = |viewport: &mut Viewport, blocks: &[Block]| {
+        let visible = viewport.measure(blocks, 24.0, geometry, Theme::LIGHT, [], |_| None);
+        sheet(
+            page,
+            Theme::LIGHT,
+            viewport,
+            visible,
+            Controls::ReadOnly,
+            1024,
+            |_| None,
+        )
+        .commands
+        .iter()
+        .find_map(|draw| match draw {
+            Draw::Text { at, text, .. } if text == "Long response line 12" => Some(at[1]),
+            _ => None,
+        })
+        .expect("existing text remains visible")
+    };
+    let mut viewport = Viewport::default();
+    viewport.measure(&current, 24.0, geometry, Theme::LIGHT, [], |_| None);
+    viewport.scroll_to(12.0, &current);
+    let before = line_y(&mut viewport, &current);
+    let old_scroll = viewport.scroll();
+    let old_height = f64::from(viewport.height(0));
+
+    let mut merged_text = (0..40)
+        .map(|line| format!("Older response line {line}\n\n"))
+        .collect::<String>();
+    merged_text.push_str(&text);
+    let merged = markdown(100, merged_text);
+    let merged_id = merged.id.clone();
+    viewport.replace_window(std::slice::from_ref(&merged), true, false, Some(&merged_id));
+    // Key repeat can deliver more scrolling before the replacement is measured.
+    viewport.scroll_to(viewport.scroll() - 1.0, std::slice::from_ref(&merged));
+    viewport.scroll_to(viewport.scroll() - 1.0, std::slice::from_ref(&merged));
+    let after = line_y(&mut viewport, std::slice::from_ref(&merged));
+    let growth = f64::from(viewport.height(0)) - old_height;
+    assert!(growth >= 40.0, "growth was {growth}");
+    assert!(
+        (after - before - 2.0).abs() < 0.01,
+        "before {before}, after {after}"
+    );
+    assert!((viewport.scroll() - old_scroll - growth + 2.0).abs() < 0.01);
 }
 
 #[test]
@@ -538,6 +595,72 @@ fn code_highlighting_survives_wrapping_and_search_crosses_color_boundaries() {
 }
 
 #[test]
+fn two_screen_overscan_warms_without_painting_or_rebuilding() {
+    let blocks = (0..400)
+        .map(|i| markdown(i, format!("Entry {i}")))
+        .collect::<Vec<_>>();
+    let geometry = Geometry {
+        width: 45,
+        cell: [9, 20],
+    };
+    let page = 12.0;
+    let mut view = Viewport::default();
+    view.measure(&blocks, page, geometry, Theme::LIGHT, [], |_| None);
+    view.scroll_to(120.0, &blocks);
+    let visible = view.measure(&blocks, page, geometry, Theme::LIGHT, [], |_| None);
+    for (index, _) in blocks.iter().enumerate() {
+        let top = f64::from(view.y(index));
+        let bottom = top + f64::from(view.height(index));
+        if bottom >= -2.0 * page && top <= 3.0 * page {
+            assert!(view.layout(index).is_some(), "block {index} was not warmed");
+        }
+    }
+    assert!(view.layout(0).is_none());
+    assert!(view.layout(blocks.len() - 1).is_none());
+    let frame = sheet(
+        Page::new(80, page as f32, 45, geometry.cell),
+        Theme::LIGHT,
+        &view,
+        visible.clone(),
+        Controls::ReadOnly,
+        1024,
+        |_| None,
+    );
+    assert!(!frame.commands.iter().any(|draw| {
+        matches!(draw, Draw::Text { text, .. } if text == "Entry 0" || text == "Entry 399")
+    }));
+    assert!(frame.targets.is_empty());
+    assert!(visible.start > 0 && visible.end < blocks.len());
+
+    for _ in 0..4 {
+        view.scroll_to(view.scroll() + 1.0, &blocks);
+        for index in 0..blocks.len() {
+            let top = f64::from(view.y(index));
+            let bottom = top + f64::from(view.height(index));
+            if bottom > 0.0 && top < page {
+                assert!(
+                    view.layout(index).is_some(),
+                    "visible block {index} was cold"
+                );
+            }
+        }
+        view.measure(&blocks, page, geometry, Theme::LIGHT, [], |_| None);
+    }
+    let measured = view.counts.measured;
+    view.measure(&blocks, page, geometry, Theme::LIGHT, [], |_| None);
+    assert_eq!(view.counts.measured, measured);
+
+    let index = view.top();
+    let markdown_before = view.counts.markdown;
+    let mut changed = blocks[index].clone();
+    changed.revision += 1;
+    let mut blocks = blocks;
+    blocks[index] = changed;
+    view.measure(&blocks, page, geometry, Theme::LIGHT, [index], |_| None);
+    assert_eq!(view.counts.markdown - markdown_before, 1);
+}
+
+#[test]
 fn visible_layout_stays_bounded_and_batch_parses_once() {
     let mut view = Viewport::default();
     let mut blocks = (1..=10_000)
@@ -556,13 +679,17 @@ fn visible_layout_stays_bounded_and_batch_parses_once() {
         0..blocks.len(),
         |_| None,
     );
-    assert!(view.counts.measured < 32, "{:?}", view.counts);
+    assert!(view.counts.measured < 64, "{:?}", view.counts);
     let mut frames = 0;
     for tick in 0..200 {
         view.scroll_to(f64::from(tick * 4), &blocks);
         let old = view.counts.measured;
         let visible = view.measure(&blocks, 27.0, geometry, Theme::LIGHT, [], |_| None);
-        assert!(view.counts.measured - old < 32, "{:?}", view.counts);
+        assert!(
+            view.counts.measured - old < 64,
+            "tick {tick}: {:?}",
+            view.counts
+        );
         let frame = sheet(
             Page::new(80, 27.0, 45, geometry.cell),
             Theme::LIGHT,

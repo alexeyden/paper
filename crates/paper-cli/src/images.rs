@@ -188,10 +188,6 @@ impl Images {
         });
     }
 
-    pub fn forget_uploads(&mut self) {
-        self.uploaded.clear();
-    }
-
     pub fn prune(&mut self) {
         self.frame += 1;
         for (loaded, limit) in [(true, CACHE_SIZE), (false, MISSING_CACHE_SIZE)] {

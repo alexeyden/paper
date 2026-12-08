@@ -1228,10 +1228,8 @@ dependencies = [
  "paper-ui",
  "serde",
  "serde_json",
- "shlex",
  "tokio",
  "unicode-width",
- "url",
  "uuid",
 ]
 

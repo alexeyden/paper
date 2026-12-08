@@ -46,11 +46,11 @@ The running daemon returned JSON-RPC error `-32601` (unknown method) for an empt
 
 Show only the current status and prompt text in the lower panel. Remove the persistent slash-command list (including `/model` and `/quit`) and keyboard hints such as `Ctrl+J Newline` and `Tab Sheet / @file`.
 
-## 7. Remove clickable copy icons from sheet blocks
+## 7. Disable sheet block selection and copy actions
 
-**Feature request · Closed**
+**Superseded**
 
-Remove each block’s copy icon and its mouse click target. Keep the existing `c` and `C` keybindings for copying the selected block.
+Sheet blocks have no selection, copy icon, mouse action, or `c`/`C` keyboard action.
 
 ## 8. Search the current sheet
 
@@ -62,13 +62,13 @@ Find text anywhere in the current sheet’s transcript, including earlier blocks
 
 **Feature request · Closed**
 
-Use the language tag on a fenced code block to highlight its syntax in the sheet. Keep unrecognized or untagged code readable as plain text and preserve the original text when copying.
+Use the language tag on a fenced code block to highlight its syntax in the sheet. Keep unrecognized or untagged code readable as plain text.
 
-## 10. Make sheet entries collapsible
+## 10. Keep sheet entries non-interactive
 
-**Feature request · Closed**
+**Superseded**
 
-Let the user collapse and reopen individual sheet entries with the same interaction used for thinking blocks. A collapsed entry should remain identifiable and selectable in the transcript. Reopening it should reveal its full contents.
+Sheet entries do not have selection or collapse/reopen actions. Existing collapsed presentation remains, but Enter, double-click, and disclosure clicks do not change it.
 
 ## 11. Make the sheet scrollbar slightly wider
 
@@ -142,13 +142,11 @@ The typing caret appears as a block with a line through its middle. Match the ca
 
 Show a short argument preview alongside the tool name as soon as the call starts. For a shell call, show the beginning of the command. For other tools, show the relevant argument, such as the path being read. Truncate long previews with an ellipsis and apply the existing secret redaction before display.
 
-## 22. Group consecutive tool calls and inspect them in a full-screen view
+## 22. Group consecutive tool calls
 
 **Feature request · Closed**
 
-Group consecutive finished tool calls and their results in one compact, selectable sheet block. An intervening conversation entry ends the group so transcript order stays clear. See #34 for how running calls are displayed.
-
-Select the group and press Enter to open a full-screen inspector like `/help`. Show each call in order with its arguments, status, and output, preserving secret redaction. Let the user scroll through the calls and press Esc to return to the same block in the sheet.
+Group consecutive finished tool calls and their results in one compact sheet block. An intervening conversation entry ends the group so transcript order stays clear. See #34 for how running calls are displayed. The full-screen inspector and its keyboard/mouse entry points are disabled with block selection.
 
 ## 23. Place the status line below the prompt and align their edges
 
@@ -158,9 +156,9 @@ Place the status line at the bottom of the sheet, directly below the prompt box.
 
 ## 24. Show the expand arrow only on collapsed sheet blocks
 
-**Feature request · Closed**
+**Superseded**
 
-Hide the margin arrow on expanded blocks. Double-click an expanded block to collapse it. Once collapsed, show an expand arrow roughly twice the original size so it is easy to spot. A single click on the arrow reopens the block. Enter still toggles the selected block in either state.
+Hide the margin arrow on expanded blocks. Collapsed blocks retain their expand arrow as a presentation cue, but click and Enter toggling are disabled with block selection.
 
 ## 25. Increase horizontal sheet padding in wide mode
 
@@ -188,15 +186,11 @@ Launching `paper` with no arguments opens a session picker. **New session** appe
 
 Paper creates a session only when the user chooses **New session**. Press Esc to close the picker and leave the recent list intact. With no history, the picker shows **New session** on its own.
 
-## 29. Handle links in local and SSH sessions
+## 29. Disable sheet link navigation
 
-**Feature request · Closed**
+**Superseded**
 
-Click a Markdown link to see its destination and choose a terminal tool or `xdg-open`. With a sheet block selected, press `l` and use the arrow keys to focus a link. Enter opens the chooser, `o` opens directly in the terminal, `O` opens directly with `xdg-open`, and `c` copies the link’s path or URL. Esc returns focus to the same block. Outside link navigation, `c` copies the block.
-
-Relative file links resolve against the session’s working directory. Terminal tools run on the Paper host. Local sessions can invoke `xdg-open` directly. In SSH sessions, the chooser disables graphical opening and the `O` shortcut. Terminal opening and copying remain available.
-
-PTY coverage exercises the chooser, shortcuts, and opener arguments with a web URL and a workspace file whose labels differ from their destinations. The SSH case sets `SSH_CONNECTION` and checks that graphical opening is disabled.
+Markdown links remain rendered as text, but sheet clicks and the `l` shortcut do not open a link chooser. Block copy and terminal/desktop opening from the sheet are disabled with block selection.
 
 ## 30. Page long sessions and bound memory use for image-heavy sheets
 

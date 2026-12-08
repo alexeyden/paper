@@ -148,7 +148,8 @@ impl Transcript {
 
     /// Prepend an older history projection while retaining the current block
     /// identities used by viewport anchors and saved disclosure preferences.
-    pub fn prepend_history(&mut self, older: Transcript) {
+    /// Returns the current block's identity when older content is merged into it.
+    pub fn prepend_history(&mut self, older: Transcript) -> Option<BlockId> {
         let mut older = older;
         let mut prefix = std::mem::take(&mut older.blocks);
         let same_turn = match (older.block_turns.last(), self.block_turns.first()) {
@@ -173,6 +174,8 @@ impl Transcript {
                 self.blocks.first().map(|block| &block.content),
                 Some(Content::ToolGroup(_))
             );
+        let merged = (merge_markdown || merge_activities)
+            .then(|| self.blocks.first().expect("merged block").id.clone());
         if merge_activities {
             let mut earlier = prefix.pop().expect("activity prefix");
             let first = self.blocks.first_mut().expect("current activity");
@@ -264,6 +267,7 @@ impl Transcript {
                 .saturating_sub(1);
             self.trim_before(cutoff);
         }
+        merged
     }
 
     pub fn starting_at(session: SessionId, after: u64) -> Self {

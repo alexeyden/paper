@@ -170,14 +170,16 @@ pub fn sheet(
             };
             result.commands.push(draw);
         }
-        for hit in &layout.hits {
-            let [x, top, w, height] = shift(hit.bounds, page.x, y);
-            if top < page.height && top + height > 0.0 {
-                result.targets.push(Target {
-                    bounds: [x, top, w, height],
-                    action: hit.action,
-                    index,
-                });
+        if matches!(controls, Controls::Interactive(_)) {
+            for hit in &layout.hits {
+                let [x, top, w, height] = shift(hit.bounds, page.x, y);
+                if top < page.height && top + height > 0.0 {
+                    result.targets.push(Target {
+                        bounds: [x, top, w, height],
+                        action: hit.action,
+                        index,
+                    });
+                }
             }
         }
     }

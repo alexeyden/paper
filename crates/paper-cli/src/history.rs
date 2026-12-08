@@ -5,6 +5,7 @@ use paper_core::{ids::SessionId, rpc::HISTORY_WINDOW};
 use paper_ui::{
     layout::{Geometry, Layout},
     search::Text,
+    sheet::BlockId,
 };
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
@@ -19,7 +20,7 @@ pub(crate) enum Position {
     Match(Direction),
 }
 
-type Loaded = (Transcript, HashMap<String, bool>);
+type Loaded = (Transcript, HashMap<String, bool>, Option<BlockId>);
 type Job = JoinHandle<Result<Option<Loaded>>>;
 
 #[derive(Default)]
@@ -84,7 +85,7 @@ impl History {
                 tokio::spawn(async move {
                     live::history(session, token, after, through, None)
                         .await
-                        .map(Some)
+                        .map(|(transcript, preferences)| Some((transcript, preferences, None)))
                 }),
             ));
         }
@@ -106,8 +107,8 @@ impl History {
                         live::activity_start(session.clone(), token.clone(), before).await?;
                     let (older, preferences) =
                         live::history(session, token, start, before, None).await?;
-                    current.prepend_history(older);
-                    Ok(Some((current, preferences)))
+                    let merged = current.prepend_history(older);
+                    Ok(Some((current, preferences, merged)))
                 }),
             ));
         }
@@ -180,7 +181,7 @@ impl History {
                                 .next()
                                 .is_some()
                         }) {
-                            return Ok(Some((window, preferences)));
+                            return Ok(Some((window, preferences, None)));
                         }
                         match direction {
                             Direction::Earlier => end = after,

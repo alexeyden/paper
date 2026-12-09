@@ -319,6 +319,11 @@ This exists because DeepSeek's JSON-Schema validator is stricter than OpenAI's, 
   completed exchanges in the background, records its usage, and appends
   `context.compacted`; a new prompt cancels the job. Disable it with
   `[defaults] idle_compaction = false`.
+- Summaries are validated. Model output containing tool-call or DSML markup is
+  rejected; a bounded fallback memory built from user requests, assistant text
+  and tool outcomes is stored instead. Recovery ignores summaries that contain
+  such markup, so an earlier poisoned summary cannot replace the session's
+  context.
 - Summarize older turns and older committed rounds of the current turn into a
   memory block; keep recent rounds and their tool results together.
 - A failed oversized turn is reconstructed from the journal as committed-round

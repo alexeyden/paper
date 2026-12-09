@@ -762,6 +762,7 @@ impl Recovery {
                 summary,
                 ..
             } if (1..record.seq).contains(through_seq)
+                && crate::history::usable_summary(summary)
                 && self
                     .memory
                     .as_ref()

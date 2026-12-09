@@ -12,6 +12,107 @@ pub(crate) struct Memory {
     pub summary: String,
 }
 
+const UNUSABLE_SUMMARY_MARKERS: &[&str] = &[
+    "<｜｜DSML｜｜",
+    "</｜｜DSML｜｜",
+    "<|tool_calls|>",
+    "</|tool_calls|>",
+    "<tool_calls>",
+    "<function_call>",
+    "<|python_tag|>",
+];
+
+pub(crate) fn usable_summary(summary: &str) -> bool {
+    let summary = summary.trim();
+    !summary.is_empty()
+        && !UNUSABLE_SUMMARY_MARKERS
+            .iter()
+            .any(|marker| summary.contains(marker))
+}
+
+/// Build a bounded memory from conversation text when the model returns
+/// tool-call markup instead of a summary.
+pub(crate) fn fallback_summary(messages: &[Message]) -> String {
+    fn excerpt(text: &str, limit: usize) -> String {
+        if text.chars().count() <= limit {
+            text.to_owned()
+        } else {
+            let mut excerpt: String = text.chars().take(limit).collect();
+            excerpt.push('…');
+            excerpt
+        }
+    }
+    fn append_bounded(target: &mut Vec<String>, used: &mut usize, limit: usize, line: String) {
+        if *used >= limit {
+            return;
+        }
+        let line = excerpt(&line, 1_000);
+        *used += line.chars().count();
+        target.push(line);
+    }
+
+    let mut requests = Vec::new();
+    let mut recent = Vec::new();
+    let mut request_bytes = 0;
+    let mut recent_bytes = 0;
+    for message in messages {
+        match message {
+            Message::User(text) => {
+                append_bounded(
+                    &mut requests,
+                    &mut request_bytes,
+                    4_096,
+                    format!("User: {}", excerpt(text, 600)),
+                );
+            }
+            Message::Assistant { text, calls, .. } => {
+                if !text.trim().is_empty() {
+                    append_bounded(
+                        &mut recent,
+                        &mut recent_bytes,
+                        6_000,
+                        format!("Assistant: {}", excerpt(text, 400)),
+                    );
+                }
+                if !calls.is_empty() {
+                    let names = calls
+                        .iter()
+                        .map(|call| call.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    append_bounded(
+                        &mut recent,
+                        &mut recent_bytes,
+                        6_000,
+                        format!("Tool calls: {names}"),
+                    );
+                }
+            }
+            Message::Tool { call, result } => {
+                let outcome = match &result.error {
+                    Some(error) => format!("Tool {} failed: {}", call.name, error.message),
+                    None => format!("Tool {} completed", call.name),
+                };
+                append_bounded(&mut recent, &mut recent_bytes, 6_000, outcome);
+            }
+        }
+    }
+    let mut summary =
+        String::from("Automatic fallback memory. The model did not produce a usable summary.\n");
+    if !requests.is_empty() {
+        summary.push_str("\nUser requests:\n");
+        summary.push_str(&requests.join("\n"));
+    }
+    if !recent.is_empty() {
+        summary.push_str("\n\nRecent work:\n");
+        summary.push_str(&recent.join("\n"));
+    }
+    if requests.is_empty() && recent.is_empty() {
+        summary.push_str("\nNo usable conversation details were available.");
+    }
+    summary
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     pub exchanges: Vec<(u64, Vec<Message>)>,
@@ -249,4 +350,52 @@ pub(crate) struct Continuation {
     pub results: Vec<(ToolCall, ToolResult)>,
     pub replay: Option<OpenAiReplay>,
     pub rounds: Vec<(u64, usize)>,
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use paper_core::{ids::ToolCallId, tool::ToolResult};
+
+    #[test]
+    fn rejects_tool_call_markup_from_summary_models() {
+        assert!(usable_summary("User wants systemd unit generation."));
+        assert!(!usable_summary(""));
+        assert!(!usable_summary(
+            "I'll inspect the model.\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"shell.run\">"
+        ));
+        assert!(!usable_summary("<|tool_calls|>fs.read</|tool_calls|>"));
+    }
+
+    #[test]
+    fn fallback_memory_keeps_requests_and_recent_work() {
+        let messages = vec![
+            Message::User("Generate the systemd units and keep the deb layout".into()),
+            Message::Assistant {
+                text: "I added the unit builder.".into(),
+                reasoning: String::new(),
+                calls: vec![ToolCall {
+                    id: ToolCallId("call".into()),
+                    name: "fs.edit".into(),
+                    arguments: "{}".into(),
+                }],
+                replay: None,
+            },
+            Message::Tool {
+                call: ToolCall {
+                    id: ToolCallId("call".into()),
+                    name: "shell.run".into(),
+                    arguments: "{}".into(),
+                },
+                result: ToolResult::failure("exit", "pytest failed", None),
+            },
+        ];
+        let summary = fallback_summary(&messages);
+        assert!(summary.starts_with("Automatic fallback memory."));
+        assert!(summary.contains("Generate the systemd units"));
+        assert!(summary.contains("I added the unit builder."));
+        assert!(summary.contains("Tool calls: fs.edit"));
+        assert!(summary.contains("Tool shell.run failed: pytest failed"));
+        assert!(!summary.contains("<｜｜DSML｜｜"));
+    }
 }

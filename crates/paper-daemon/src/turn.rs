@@ -1,5 +1,5 @@
 use crate::{
-    history::{round, Continuation, Memory},
+    history::{fallback_summary, round, usable_summary, Continuation, Memory},
     redact::Redactor,
     session::Command,
     storage::Waiting,
@@ -33,7 +33,7 @@ const MAX_ROUND_TEXT_BYTES: usize = 32 * 1024 * 1024;
 // Spawned agents keep a finite round budget even when the root session is
 // unlimited, so they are prompted to reserve a round for their final report.
 const CHILD_ROUND_LIMIT: usize = 50;
-pub(crate) const SUMMARY_INSTRUCTIONS: &str = "Summarize the conversation for a later agent. Preserve user goals, constraints, decisions, tool outcomes and unfinished work. Produce only a concise factual memory.";
+pub(crate) const SUMMARY_INSTRUCTIONS: &str = "Write memory for a later coding agent. The user message is a JSON dump of earlier conversation. Preserve user goals, constraints, decisions, completed work, tool outcomes, and unfinished work. Do not continue the conversation, do not call tools, and never emit tool-call syntax or XML/DSML markup. Reply with concise factual prose only.";
 
 pub(crate) struct Worker {
     pub allowed: Option<Vec<String>>,
@@ -1209,7 +1209,11 @@ impl Worker {
                         .map_err(|error| End::Provider(error.to_string()))?,
                 ));
                 match self
-                    .summarize(summary_request, threshold.saturating_div(4).clamp(32, 4096))
+                    .summarize(
+                        summary_request,
+                        threshold.saturating_div(4).clamp(32, 4096),
+                        fallback_summary(&compact),
+                    )
                     .await
                 {
                     Ok(summary) => {
@@ -1273,6 +1277,7 @@ impl Worker {
         &self,
         mut request: CompletionRequest,
         max_tokens: usize,
+        fallback: String,
     ) -> Result<String, End> {
         let charge = self.begin_request(&mut request).await?;
         let mut stream = match self.stream(request).await {
@@ -1298,8 +1303,11 @@ impl Worker {
                     }
                     summary.push_str(&text);
                 }
-                Some(Ok(ProviderEvent::Done(StopReason::Stop))) if !summary.trim().is_empty() => {
-                    break Ok(self.redactor.text(&summary));
+                Some(Ok(ProviderEvent::Done(StopReason::Stop))) => {
+                    if usable_summary(&summary) {
+                        break Ok(self.redactor.text(&summary));
+                    }
+                    break Ok(self.redactor.text(&fallback));
                 }
                 Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
                 Some(Ok(ProviderEvent::RateLimit(snapshot))) => {

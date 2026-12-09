@@ -947,6 +947,7 @@ impl Session {
         let cancel = CancellationToken::new();
         self.idle_compaction = Some(cancel.clone());
         background.spawn(async move {
+            let fallback = crate::history::fallback_summary(&candidate.compact);
             let mut history = Vec::new();
             if let Some(previous) = candidate.previous {
                 history.push(Message::User(format!("Earlier summary:\n{previous}")));
@@ -996,7 +997,11 @@ impl Session {
                     _ => return,
                 }
             }
-            let summary = redactor.text(&summary);
+            let summary = if crate::history::usable_summary(&summary) {
+                redactor.text(&summary)
+            } else {
+                redactor.text(&fallback)
+            };
             let mut usage = usage;
             if let Some(usage) = &mut usage {
                 usage.selection = Some(selection);

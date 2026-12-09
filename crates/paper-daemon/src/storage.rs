@@ -769,7 +769,12 @@ impl Recovery {
             {
                 let boundary = journal.page(through_seq - 1, *through_seq, LEGACY_RECORD_BYTES)?;
                 if boundary.first().is_some_and(|record| {
-                    matches!(record.event, Event::TurnCompleted(_) | Event::TurnFailed(_))
+                    matches!(
+                        record.event,
+                        Event::TurnCompleted(_)
+                            | Event::TurnFailed(_)
+                            | Event::RoundCommitted { version: 1, .. }
+                    )
                 }) {
                     self.memory = Some(Memory {
                         through: *through_seq,

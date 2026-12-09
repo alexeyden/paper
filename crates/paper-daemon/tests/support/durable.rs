@@ -527,7 +527,11 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
         .unwrap();
     let through = summary["data"]["through_seq"].as_u64().unwrap();
     let summary_seq = summary["seq"].as_u64().unwrap();
-    assert_eq!(events[through as usize - 1]["type"], "turn.completed");
+    let through_kind = events[through as usize - 1]["type"].as_str().unwrap();
+    assert!(
+        matches!(through_kind, "turn.completed" | "round.committed"),
+        "{through_kind}"
+    );
     let fork = |response: Value| {
         response["result"]["session_id"]
             .as_str()
@@ -580,6 +584,280 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
     task.await.unwrap().unwrap();
 }
 
+struct RoundProvider {
+    rounds: usize,
+    fail: bool,
+    calls: std::sync::atomic::AtomicUsize,
+    seen: Arc<std::sync::Mutex<Vec<(bool, Value)>>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for RoundProvider {
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        _: CancellationToken,
+    ) -> anyhow::Result<EventStream> {
+        let summarize = request.tools.is_empty();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((summarize, serde_json::to_value(&request.history)?));
+        if summarize {
+            return Ok(Box::pin(futures_util::stream::iter([
+                Ok(ProviderEvent::TextDelta("summary marker".into())),
+                Ok(ProviderEvent::Done(StopReason::Stop)),
+            ])));
+        }
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call <= self.rounds {
+            return Ok(Box::pin(futures_util::stream::iter([
+                Ok(ProviderEvent::ToolCall(ToolCall {
+                    id: ToolCallId(format!("round-{call}")),
+                    name: "fs.read".into(),
+                    arguments: json!({"path":format!("note{call}.txt")}).to_string(),
+                })),
+                Ok(ProviderEvent::Done(StopReason::ToolCalls)),
+            ])));
+        }
+        if self.fail {
+            return Ok(Box::pin(futures_util::stream::iter([Err(
+                anyhow::anyhow!("provider unavailable after the round limit"),
+            )])));
+        }
+        Ok(Box::pin(futures_util::stream::iter([
+            Ok(ProviderEvent::TextDelta("finished".into())),
+            Ok(ProviderEvent::Done(StopReason::Stop)),
+        ])))
+    }
+}
+
+fn round_limits(registry_tokens: usize) -> paper_core::config::ContextLimits {
+    let context_window = registry_tokens + 9000;
+    paper_core::config::ContextLimits {
+        context_window,
+        compaction_threshold: (registry_tokens + 6300) as f64 / context_window as f64,
+        idle_compaction: false,
+        ..Default::default()
+    }
+}
+
+fn round_notes(env: &Env) {
+    for round in 1..=4 {
+        let marker = format!("round-{round}-marker");
+        let body = format!("{marker} {}", "r".repeat(20_000));
+        fs::write(env.cwd.join(format!("note{round}.txt")), body).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_turn_compacts_committed_rounds_and_replays_its_memory() {
+    let env = Env::new();
+    round_notes(&env);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(RoundProvider {
+        rounds: 2,
+        fail: false,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        seen: seen.clone(),
+    });
+    let registry_tokens = serde_json::to_vec(&paper_tools::definitions())
+        .unwrap()
+        .len()
+        / 4;
+    let limits = round_limits(registry_tokens);
+    let server = Server::bind_with_context(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        10,
+        vec![],
+        limits.clone(),
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let id = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"name":"round compaction"}),
+        )
+        .await["result"]["session_id"]
+        .clone();
+    let turn = client
+        .call(
+            "session.prompt",
+            json!({"session_id":id,"text":"run the rounds"}),
+        )
+        .await["result"]["turn_id"]
+        .clone();
+    let turn_id = TurnId(turn.as_str().unwrap().into());
+    m3::wait_for(&env, &id, |record| {
+        record.turn_id.as_ref() == Some(&turn_id) && matches!(record.event, Event::TurnCompleted(_))
+    })
+    .await;
+    let (_, events) = read_paged(&mut client, &id, 0).await;
+    let compacted = events
+        .iter()
+        .find(|event| event["type"] == "context.compacted")
+        .expect("live turn compaction");
+    let through = compacted["data"]["through_seq"].as_u64().unwrap();
+    assert_eq!(events[through as usize - 1]["type"], "round.committed");
+    assert_eq!(events[through as usize - 1]["turn_id"], turn);
+    let requests = seen.lock().unwrap().clone();
+    let final_request = requests
+        .iter()
+        .rev()
+        .find(|(summary, _)| !summary)
+        .expect("final regular request");
+    let history = final_request.1.to_string();
+    assert!(history.contains("summary marker"), "{history}");
+    assert!(history.contains("round-2-marker"), "{history}");
+    assert!(!history.contains("round-1-marker"), "{history}");
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(RoundProvider {
+        rounds: 0,
+        fail: false,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        seen: seen.clone(),
+    });
+    let server = Server::bind_with_context(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        10,
+        vec![],
+        limits,
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let turn = client
+        .call(
+            "session.prompt",
+            json!({"session_id":id,"text":"after restart"}),
+        )
+        .await["result"]["turn_id"]
+        .clone();
+    let turn_id = TurnId(turn.as_str().unwrap().into());
+    m3::wait_for(&env, &id, |record| {
+        record.turn_id.as_ref() == Some(&turn_id) && matches!(record.event, Event::TurnCompleted(_))
+    })
+    .await;
+    let requests = seen.lock().unwrap().clone();
+    let history = requests.last().unwrap().1.to_string();
+    assert!(history.contains("summary marker"), "{history}");
+    assert!(history.contains("round-2-marker"), "{history}");
+    assert!(!history.contains("round-1-marker"), "{history}");
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_oversized_turn_compacts_before_the_next_prompt() {
+    let env = Env::new();
+    round_notes(&env);
+    let provider = Arc::new(RoundProvider {
+        rounds: 3,
+        fail: true,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let server = Server::bind_with_context(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        10,
+        vec![],
+        paper_core::config::ContextLimits {
+            context_window: 10_000_000,
+            compaction_threshold: 0.7,
+            idle_compaction: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let id = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"name":"failed rounds"}),
+        )
+        .await["result"]["session_id"]
+        .clone();
+    let turn = client
+        .call(
+            "session.prompt",
+            json!({"session_id":id,"text":"long task"}),
+        )
+        .await["result"]["turn_id"]
+        .clone();
+    let turn_id = TurnId(turn.as_str().unwrap().into());
+    m3::wait_for(&env, &id, |record| {
+        record.turn_id.as_ref() == Some(&turn_id) && matches!(record.event, Event::TurnFailed(_))
+    })
+    .await;
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(RoundProvider {
+        rounds: 0,
+        fail: false,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        seen: seen.clone(),
+    });
+    let registry_tokens = serde_json::to_vec(&paper_tools::definitions())
+        .unwrap()
+        .len()
+        / 4;
+    let server = Server::bind_with_context(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        10,
+        vec![],
+        round_limits(registry_tokens),
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let turn = client
+        .call("session.prompt", json!({"session_id":id,"text":"continue"}))
+        .await["result"]["turn_id"]
+        .clone();
+    let turn_id = TurnId(turn.as_str().unwrap().into());
+    m3::wait_for(&env, &id, |record| {
+        record.turn_id.as_ref() == Some(&turn_id) && matches!(record.event, Event::TurnCompleted(_))
+    })
+    .await;
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|(summary, _)| *summary),
+        "the failed turn was not summarized: {requests:?}"
+    );
+    let history = requests.last().unwrap().1.to_string();
+    assert!(history.contains("summary marker"), "{history}");
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
     let env = Env::new();
@@ -624,7 +902,11 @@ async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
             .find(|event| event["type"] == "context.compacted")
         {
             let through = summary["data"]["through_seq"].as_u64().unwrap();
-            assert_eq!(events[through as usize - 1]["type"], "turn.completed");
+            let through_kind = events[through as usize - 1]["type"].as_str().unwrap();
+            assert!(
+                matches!(through_kind, "turn.completed" | "round.committed"),
+                "{through_kind}"
+            );
             break;
         }
         assert!(

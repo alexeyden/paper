@@ -31,6 +31,7 @@ struct Exchange {
     replay: Option<OpenAiReplay>,
     results: HashMap<u64, (ToolCallId, String, ToolResult)>,
     committed: bool,
+    rounds: Vec<(u64, usize)>,
 }
 
 pub(crate) fn round(
@@ -76,6 +77,7 @@ impl History {
             reasoning: exchange.reasoning,
             results,
             replay: exchange.replay,
+            rounds: exchange.rounds,
         })
     }
 
@@ -101,6 +103,27 @@ impl History {
             _ => {}
         }
 
+        if self.current.is_none()
+            && matches!(
+                &record.event,
+                Event::PeerIncorporated { .. }
+                    | Event::TextDelta { .. }
+                    | Event::ReasoningDelta { .. }
+                    | Event::ToolStarted { .. }
+                    | Event::ToolCompleted { .. }
+                    | Event::OpenAiReplay { .. }
+                    | Event::RoundCommitted { .. }
+                    | Event::TurnCompleted(_)
+                    | Event::TurnFailed(_)
+            )
+        {
+            // A saved summary can cover the beginning of this turn. Rebuild its
+            // remaining rounds even though the original prompt precedes `through`.
+            self.current = Some(Exchange {
+                id: record.turn_id.clone(),
+                ..Exchange::default()
+            });
+        }
         let Some(exchange) = self
             .current
             .as_mut()
@@ -151,6 +174,7 @@ impl History {
                         &resolved,
                         exchange.replay.take(),
                     ));
+                    exchange.rounds.push((record.seq, exchange.messages.len()));
                     exchange.committed = true;
                     exchange.tools_seen =
                         !exchange.results.is_empty() || !exchange.unknown.is_empty();
@@ -196,7 +220,22 @@ impl History {
                     }
                     exchange.messages.push(Message::User(note));
                 }
-                self.exchanges.push((record.seq, exchange.messages));
+                let mut chunks = Vec::new();
+                let mut start = 0;
+                for (seq, end) in exchange.rounds {
+                    if end <= start || end > exchange.messages.len() {
+                        continue;
+                    }
+                    chunks.push((seq, exchange.messages[start..end].to_vec()));
+                    start = end;
+                }
+                if start < exchange.messages.len() {
+                    chunks.push((record.seq, exchange.messages[start..].to_vec()));
+                }
+                if chunks.is_empty() && !exchange.messages.is_empty() {
+                    chunks.push((record.seq, exchange.messages));
+                }
+                self.exchanges.extend(chunks);
             }
             _ => {}
         }
@@ -209,4 +248,5 @@ pub(crate) struct Continuation {
     pub reasoning: String,
     pub results: Vec<(ToolCall, ToolResult)>,
     pub replay: Option<OpenAiReplay>,
+    pub rounds: Vec<(u64, usize)>,
 }

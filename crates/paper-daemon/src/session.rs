@@ -1020,7 +1020,7 @@ impl Session {
         let first = history
             .exchanges
             .partition_point(|(seq, _)| *seq <= covered);
-        // Retain the newest completed exchange; require an older one to compact.
+        // Retain the newest committed chunk; require an older one to compact.
         if history.exchanges.len() <= first + 1 {
             return None;
         }

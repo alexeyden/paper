@@ -188,6 +188,11 @@ turn, set a positive `defaults.max_steps` in the config and restart the
 daemon; set it to `0` to remove the cap. A configured cap applies to new
 daemon turns after the restart.
 
+Long turns are compacted as they run: older completed tool rounds are replaced
+by a summary while the latest round and its tool results are kept. A turn that
+fails after becoming too large is split into its committed rounds, so the next
+prompt can summarize it rather than failing again.
+
 ChatGPT plan limits come from provider response headers and appear after a
 plan-billed request. Kimi subscription limits are fetched live from the Kimi
 Code endpoint and list its 5-hour, 7-day and monthly windows.

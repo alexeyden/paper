@@ -386,9 +386,11 @@ impl Worker {
             }
         }
         let mut first_step = 0;
+        let mut rounds = Vec::new();
         if let Some((waiting, mut resumed)) = continuation {
             let question = waiting.question;
             first_step = question.step + 1;
+            rounds = resumed.rounds;
             if waiting.round_committed {
                 *current = resumed.messages;
             } else {
@@ -408,7 +410,7 @@ impl Worker {
                     .skip(resumed_count)
                     .map(|call| (call.clone(), call))
                     .collect();
-                let results = self
+                let (results, committed) = self
                     .dispatch_round(
                         question.step,
                         calls,
@@ -425,6 +427,9 @@ impl Worker {
                     &results,
                     resumed.replay,
                 ));
+                if let Some(seq) = committed {
+                    rounds.push((seq, current.len()));
+                }
             }
         }
         for message in &*current {
@@ -453,6 +458,7 @@ impl Worker {
                     exchanges,
                     memory,
                     current,
+                    &mut rounds,
                     *ratio,
                     limit.saturating_sub(step),
                     (&instructions, skill_tools, has_repo),
@@ -629,13 +635,16 @@ impl Worker {
                 })
                 .await?;
             }
-            let results = self
+            let (results, committed) = self
                 .dispatch_round(step, prepared, Vec::new(), Vec::new(), &skills, explicit)
                 .await?;
             for (call, result) in &results {
                 project.observe(call, result);
             }
             current.extend(round(text.safe, reasoning.safe, &results, replay));
+            if let Some(seq) = committed {
+                rounds.push((seq, current.len()));
+            }
             self.check_cancel()?;
         }
         self.check_cancel()?;
@@ -650,7 +659,7 @@ impl Worker {
         mut results: Vec<(ToolCall, ToolResult)>,
         skills: &Skills,
         explicit: Option<&str>,
-    ) -> Result<Vec<(ToolCall, ToolResult)>, End> {
+    ) -> Result<(Vec<(ToolCall, ToolResult)>, Option<u64>), End> {
         let mut calls = calls.into_iter().peekable();
         while let Some((call, normalized)) = calls.next() {
             if self.cancel.is_cancelled() {
@@ -749,14 +758,18 @@ impl Worker {
             results.push((normalized, result));
             self.drain(false).await?;
         }
-        if !committed.is_empty() {
-            self.store(Event::RoundCommitted {
-                version: 1,
-                tools: committed,
-            })
-            .await?;
-        }
-        Ok(results)
+        let round = if committed.is_empty() {
+            None
+        } else {
+            Some(
+                self.store(Event::RoundCommitted {
+                    version: 1,
+                    tools: committed,
+                })
+                .await?,
+            )
+        };
+        Ok((results, round))
     }
 
     fn permits(&self, name: &str) -> bool {
@@ -1074,7 +1087,8 @@ impl Worker {
         &self,
         exchanges: &[(u64, Vec<Message>)],
         memory: &mut Option<Memory>,
-        current: &[Message],
+        current: &mut Vec<Message>,
+        rounds: &mut Vec<(u64, usize)>,
         ratio: Option<f64>,
         remaining: usize,
         (instructions, skill_tools, has_repo): (&str, bool, bool),
@@ -1082,7 +1096,7 @@ impl Worker {
         let ratio = ratio.unwrap_or(0.25);
         let estimate =
             |request: &CompletionRequest| (request_bytes(request) as f64 * ratio).ceil() as usize;
-        let make = |memory: Option<&Memory>| {
+        let make = |memory: Option<&Memory>, current: &[Message]| {
             let mut history = memory.map_or_else(Vec::new, |memory| {
                 vec![Message::User(format!(
                     "Paper summary of earlier conversation:\n{}",
@@ -1133,10 +1147,24 @@ impl Worker {
             }
         };
         let threshold = (self.context_window as f64 * self.compaction_threshold) as usize;
-        let mut request = make(memory.as_ref());
+        let mut request = make(memory.as_ref(), current);
         while estimate(&request) > threshold {
             let covered = memory.as_ref().map_or(0, |memory| memory.through);
-            let first = exchanges.partition_point(|(seq, _)| *seq <= covered);
+            let mut chunks: Vec<(u64, Vec<Message>, Option<usize>)> = exchanges
+                .iter()
+                .filter(|(seq, _)| *seq > covered)
+                .map(|(seq, messages)| (*seq, messages.clone(), None))
+                .collect();
+            let mut start = 0;
+            for &(seq, end) in rounds.iter() {
+                if end <= start || end > current.len() {
+                    continue;
+                }
+                if seq > covered {
+                    chunks.push((seq, current[start..end].to_vec(), Some(end)));
+                }
+                start = end;
+            }
             let mut summary_request = CompletionRequest {
                 instructions: SUMMARY_INSTRUCTIONS.into(),
                 history: Vec::new(),
@@ -1152,13 +1180,14 @@ impl Worker {
                 )));
             }
             let mut through = None;
+            let mut selected = None;
             let mut compact = Vec::new();
-            // Retain the newest completed exchange while an older one can be
+            // Retain the newest committed round while an older one can be
             // summarized or while the request still fits the hard window. Once
             // it would exceed the window, the newest must be summarized too.
             let force_newest = estimate(&request) > self.context_window;
-            for index in compactable(exchanges.len(), first, force_newest) {
-                let (seq, messages) = &exchanges[index];
+            for index in compactable(chunks.len(), 0, force_newest) {
+                let (seq, messages, _) = &chunks[index];
                 let mut next = compact.clone();
                 next.extend_from_slice(messages);
                 let encoded = serde_json::to_string(&next)
@@ -1171,8 +1200,10 @@ impl Worker {
                 summary_request.history.pop();
                 compact = next;
                 through = Some(*seq);
+                selected = Some(index);
             }
             if let Some(through) = through {
+                let live_end = selected.and_then(|index| chunks[index].2);
                 summary_request.history.push(Message::User(
                     serde_json::to_string(&compact)
                         .map_err(|error| End::Provider(error.to_string()))?,
@@ -1189,8 +1220,15 @@ impl Worker {
                             summary: summary.clone(),
                         })
                         .await?;
+                        if let Some(end) = live_end {
+                            current.drain(..end);
+                            for (_, boundary) in rounds.iter_mut() {
+                                *boundary = boundary.saturating_sub(end);
+                            }
+                            rounds.retain(|(_, boundary)| *boundary > 0);
+                        }
                         *memory = Some(Memory { through, summary });
-                        request = make(memory.as_ref());
+                        request = make(memory.as_ref(), current);
                     }
                     Err(End::Provider(message)) if estimate(&request) > self.context_window => {
                         return Err(End::Provider(format!(
@@ -1351,9 +1389,9 @@ fn request_bytes(request: &CompletionRequest) -> usize {
         + serde_json::to_vec(&request.tools).map_or(0, |bytes| bytes.len())
 }
 
-/// The uncompacted exchanges eligible for summarization. The newest completed
-/// exchange is retained while an older one is available or while it still fits
-/// the hard context window; otherwise it becomes eligible too.
+/// The uncompacted committed-round chunks eligible for summarization. The
+/// newest chunk is retained while an older one is available or while it still
+/// fits the hard context window; otherwise it becomes eligible too.
 fn compactable(len: usize, first: usize, force_newest: bool) -> std::ops::Range<usize> {
     if first >= len {
         return len..len;

@@ -319,7 +319,12 @@ This exists because DeepSeek's JSON-Schema validator is stricter than OpenAI's, 
   completed exchanges in the background, records its usage, and appends
   `context.compacted`; a new prompt cancels the job. Disable it with
   `[defaults] idle_compaction = false`.
-- Summarize older turns into a memory block; keep recent turns and tool results.
+- Summarize older turns and older committed rounds of the current turn into a
+  memory block; keep recent rounds and their tool results together.
+- A failed oversized turn is reconstructed from the journal as committed-round
+  chunks, so later turns can summarize it instead of inheriting an
+  unsplittable exchange. Replay can resume within a turn after a mid-turn
+  memory boundary.
 - Persist memory per session and optionally per repository.
 - Long-horizon sessions can set a goal and token budget; the daemon wakes them on schedule or message until the goal is complete.
 

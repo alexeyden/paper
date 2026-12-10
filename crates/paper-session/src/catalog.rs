@@ -24,7 +24,7 @@ impl Catalog {
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 8 {
+        if version > 9 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let tx = db.transaction()?;
@@ -108,6 +108,16 @@ impl Catalog {
                     exhausted_until INTEGER
                 );
                 PRAGMA user_version = 8;",
+            )?;
+        }
+        if version < 9 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS quota_short_window (
+                    account TEXT PRIMARY KEY,
+                    used_percent REAL NOT NULL,
+                    resets_at INTEGER
+                );
+                PRAGMA user_version = 9;",
             )?;
         }
         tx.commit()?;
@@ -445,8 +455,8 @@ impl Catalog {
         snapshot: &paper_core::event::RateLimitSnapshot,
         now: i64,
     ) -> rusqlite::Result<bool> {
-        let current: Option<(Option<f64>, Option<i64>, Option<i64>)> = self
-            .0
+        let tx = self.0.unchecked_transaction()?;
+        let current: Option<(Option<f64>, Option<i64>, Option<i64>)> = tx
             .query_row(
                 "SELECT used_percent, window_minutes, resets_at FROM quota_state WHERE account=?1",
                 [account],
@@ -469,7 +479,7 @@ impl Catalog {
             }
             None => true,
         };
-        self.0.execute(
+        tx.execute(
             "INSERT INTO quota_state(account,used_percent,window_minutes,resets_at,observed_at)
              VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(account) DO UPDATE SET
@@ -485,7 +495,36 @@ impl Catalog {
                 now
             ],
         )?;
+        if let Some(window) = &snapshot.short_window {
+            tx.execute(
+                "INSERT INTO quota_short_window(account,used_percent,resets_at)
+                 VALUES (?1,?2,?3)
+                 ON CONFLICT(account) DO UPDATE SET
+                   used_percent=excluded.used_percent, resets_at=excluded.resets_at",
+                params![account, window.used_percent, window.resets_at],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed)
+    }
+
+    pub fn quota_short_window(
+        &self,
+        account: &str,
+    ) -> rusqlite::Result<Option<paper_core::event::QuotaWindow>> {
+        self.0
+            .query_row(
+                "SELECT used_percent,resets_at FROM quota_short_window WHERE account=?1",
+                [account],
+                |row| {
+                    Ok(paper_core::event::QuotaWindow {
+                        label: "5h".into(),
+                        used_percent: row.get(0)?,
+                        resets_at: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     pub fn quota_state(&self, account: &str) -> rusqlite::Result<Option<QuotaState>> {
@@ -778,7 +817,7 @@ mod tests {
                 .0
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(schema, 8);
+            assert_eq!(schema, 9);
             assert_eq!(
                 catalog.preferences(&session).unwrap().get("4").copied(),
                 (version >= 2).then_some(true)
@@ -818,6 +857,11 @@ mod tests {
         let snapshot = paper_core::event::RateLimitSnapshot {
             used_percent: 40.0,
             window_minutes: 10_080,
+            short_window: Some(paper_core::event::QuotaWindow {
+                label: "5h".into(),
+                used_percent: 12.0,
+                resets_at: Some(1_799_999_000),
+            }),
             resets_at: Some(1_800_000_000),
         };
         assert!(catalog.record_rate_limit("acct", &snapshot, 100).unwrap());
@@ -830,6 +874,10 @@ mod tests {
         catalog.set_exhausted_until("acct", 9_999).unwrap();
         let state = catalog.quota_state("acct").unwrap().unwrap();
         assert_eq!(state.used_percent, Some(41.0));
+        assert_eq!(
+            catalog.quota_short_window("acct").unwrap(),
+            changed.short_window
+        );
         assert_eq!(state.window_minutes, Some(10_080));
         assert_eq!(state.exhausted_until, Some(9_999));
 

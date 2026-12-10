@@ -297,6 +297,7 @@ fn rate_limit_snapshot(
         Some(paper_core::event::RateLimitSnapshot {
             used_percent,
             window_minutes,
+            short_window: None,
             resets_at,
         })
     };
@@ -304,11 +305,19 @@ fn rate_limit_snapshot(
     let secondary = snapshot("x-codex-secondary");
     match (primary, secondary) {
         (Some(primary), Some(secondary)) => {
-            Some(if secondary.window_minutes > primary.window_minutes {
-                secondary
+            let (mut long, short) = if secondary.window_minutes > primary.window_minutes {
+                (secondary, primary)
             } else {
-                primary
-            })
+                (primary, secondary)
+            };
+            if short.window_minutes == 300 && long.window_minutes != 300 {
+                long.short_window = Some(paper_core::event::QuotaWindow {
+                    label: "5h".into(),
+                    used_percent: short.used_percent,
+                    resets_at: short.resets_at,
+                });
+            }
+            Some(long)
         }
         (primary, None) => primary,
         (None, secondary) => secondary,
@@ -509,6 +518,7 @@ mod tests {
         );
         let snapshot = rate_limit_snapshot(&headers).expect("snapshot");
         assert_eq!(snapshot.used_percent, 17.0);
+        assert_eq!(snapshot.short_window.as_ref().unwrap().used_percent, 42.5);
         assert_eq!(snapshot.window_minutes, 10080);
         assert_eq!(snapshot.resets_at, Some(1_800_000_000));
         assert!(rate_limit_snapshot(&HeaderMap::new()).is_none());

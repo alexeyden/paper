@@ -83,6 +83,37 @@ pub enum Controls {
     Interactive(Option<usize>),
 }
 
+const SHADOW_OFFSETS: [f32; 2] = [0.34, 0.18];
+
+pub fn sheet_bottom_shadow(page: Page, theme: Theme, space: f32) -> impl Iterator<Item = Draw> {
+    let [x, _, width, _] = page.sheet_bounds(page.height);
+    let pixel = 1.0 / f32::from(page.cell[1]);
+    let depth = SHADOW_OFFSETS[0].min(space);
+    let band = (depth / (4.0 * pixel)).ceil().max(1.0) * pixel;
+    let steps = if page.height > 0.0 {
+        (depth / band).ceil() as usize
+    } else {
+        0
+    };
+    (0..steps).map(move |step| {
+        let offset = step as f32 * band;
+        let height = band.min(depth - offset);
+        let fade = 1.0 - (offset + height / 2.0) / depth;
+        let spread = SHADOW_OFFSETS[0] * fade;
+        let mut color = theme.shadow;
+        color[3] = (f32::from(color[3]) * (2.0 - fade) * fade).round() as u8;
+        Draw::Rect {
+            bounds: [
+                x - spread,
+                page.height + offset,
+                width + 2.0 * spread,
+                height,
+            ],
+            color,
+        }
+    })
+}
+
 pub fn sheet(
     page: Page,
     theme: Theme,
@@ -106,7 +137,7 @@ pub fn sheet(
     }
     let card = page.sheet_bounds(page.height);
     let radius = [5.0 / f32::from(page.cell[0]), 5.0 / f32::from(page.cell[1])];
-    for offset in [0.34, 0.18] {
+    for offset in SHADOW_OFFSETS {
         let mut bounds = card;
         bounds[0] -= offset;
         bounds[2] += 2.0 * offset;
@@ -228,7 +259,7 @@ fn shift([x, y, w, h]: Rect, dx: f32, dy: f32) -> Rect {
     [x + dx, y + dy, w, h]
 }
 
-fn translated(mut draw: Draw, x: f32, y: f32) -> Draw {
+pub fn translated(mut draw: Draw, x: f32, y: f32) -> Draw {
     match &mut draw {
         Draw::Rect { bounds, .. } | Draw::Rounded { bounds, .. } | Draw::Image { bounds, .. } => {
             *bounds = shift(*bounds, x, y);

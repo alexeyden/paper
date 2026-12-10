@@ -408,14 +408,14 @@ async fn daemon_status() -> Result<Value> {
 }
 
 fn print_usage(value: &Value) {
-    for line in usage_lines(value, None) {
+    for line in usage_lines(value, None, false) {
         println!("{line}");
     }
 }
 
 /// Formats an `account.usage` reply for the CLI and the sheet's `/usage`
 /// dialog. `current` marks the account selected by the calling session.
-pub(crate) fn usage_lines(value: &Value, current: Option<&str>) -> Vec<String> {
+pub(crate) fn usage_lines(value: &Value, current: Option<&str>, markdown: bool) -> Vec<String> {
     let accounts = value["accounts"].as_array().cloned().unwrap_or_default();
     if accounts.is_empty() {
         return vec![format!(
@@ -425,6 +425,7 @@ pub(crate) fn usage_lines(value: &Value, current: Option<&str>) -> Vec<String> {
     }
     let mut lines = Vec::new();
     for account in accounts {
+        let account_start = lines.len();
         let name = account["account"].as_str().unwrap_or("unknown");
         let auth = account["auth"].as_str().unwrap_or("unknown");
         let marker = if current == Some(name) {
@@ -432,7 +433,15 @@ pub(crate) fn usage_lines(value: &Value, current: Option<&str>) -> Vec<String> {
         } else {
             ""
         };
-        lines.push(format!("{name} ({auth}){marker}"));
+        lines.push(if markdown {
+            format!(
+                "**{}** ({}){marker}",
+                markdown_text(name),
+                markdown_text(auth)
+            )
+        } else {
+            format!("{name} ({auth}){marker}")
+        });
         match account.get("quota").filter(|quota| !quota.is_null()) {
             Some(quota) => {
                 let mut parts = Vec::new();
@@ -468,42 +477,86 @@ pub(crate) fn usage_lines(value: &Value, current: Option<&str>) -> Vec<String> {
                     parts.push(format!("resets {}", stamp(reset)));
                 }
                 if !parts.is_empty() {
+                    let label = if markdown {
+                        markdown_text(label)
+                    } else {
+                        label.into()
+                    };
                     lines.push(format!("  limit {label}: {}", parts.join(" · ")));
                 }
             }
         }
         lines.push(format!(
             "  fresh {} · cached {} · output {} · turns {}",
-            compact(account["fresh_input"].as_i64().unwrap_or(0)),
-            compact(account["cached_input"].as_i64().unwrap_or(0)),
-            compact(account["output"].as_i64().unwrap_or(0)),
+            compact(account["fresh_input"].as_u64().unwrap_or(0)),
+            compact(account["cached_input"].as_u64().unwrap_or(0)),
+            compact(account["output"].as_u64().unwrap_or(0)),
             account["turns"].as_i64().unwrap_or(0),
         ));
-        lines.push(format!(
-            "  {:<12} {:<24} {:>8} {:>8} {:>7} {:>5}",
-            "day", "model", "fresh", "cached", "output", "turns"
-        ));
-        for row in account["usage"].as_array().cloned().unwrap_or_default() {
-            lines.push(format!(
-                "  {:<12} {:<24} {:>8} {:>8} {:>7} {:>5}",
-                row["day"].as_str().unwrap_or("?"),
-                row["model"].as_str().unwrap_or("?"),
-                compact(row["fresh_input"].as_i64().unwrap_or(0)),
-                compact(row["cached_input"].as_i64().unwrap_or(0)),
-                compact(row["output"].as_i64().unwrap_or(0)),
-                row["turns"].as_i64().unwrap_or(0),
-            ));
+        if markdown {
+            let last = lines.len() - 1;
+            for line in &mut lines[account_start..last] {
+                line.push_str("  ");
+            }
+            lines.push(String::new());
+        }
+        let mut table_row = |cells: [&str; 6]| {
+            let [day, model, fresh, cached, output, turns] = cells;
+            if markdown {
+                lines.push(format!(
+                    "| {day} | {model} | {fresh} | {cached} | {output} | {turns} |"
+                ));
+            } else {
+                lines.push(format!(
+                    "  {day:<12} {model:<24} {fresh:>8} {cached:>8} {output:>7} {turns:>5}"
+                ));
+            }
+        };
+        table_row(["day", "model", "fresh", "cached", "output", "turns"]);
+        if markdown {
+            table_row(["---"; 6]);
+        }
+        for row in account["usage"].as_array().into_iter().flatten() {
+            let day = row["day"].as_str().unwrap_or("?");
+            let model = row["model"].as_str().unwrap_or("?");
+            table_row([
+                &if markdown {
+                    markdown_text(day)
+                } else {
+                    day.into()
+                },
+                &if markdown {
+                    markdown_text(model)
+                } else {
+                    model.into()
+                },
+                &compact(row["fresh_input"].as_u64().unwrap_or(0)),
+                &compact(row["cached_input"].as_u64().unwrap_or(0)),
+                &compact(row["output"].as_u64().unwrap_or(0)),
+                &row["turns"].as_u64().unwrap_or(0).to_string(),
+            ]);
         }
         lines.push(String::new());
     }
     lines
 }
 
-fn compact(value: i64) -> String {
-    match value.abs() {
-        0..=9_999 => value.to_string(),
-        10_000..=999_999 => format!("{:.1}k", value as f64 / 1_000.0),
-        _ => format!("{:.1}M", value as f64 / 1_000_000.0),
+fn markdown_text(value: &str) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_punctuation() {
+            escaped.push('\\');
+        }
+        escaped.push(if ch.is_control() { ' ' } else { ch });
+    }
+    escaped
+}
+
+pub(crate) fn compact(value: u64) -> String {
+    match value {
+        0..=999 => value.to_string(),
+        1_000..=999_949 => format!("{:.1}k", value as f64 / 1_000.0),
+        _ => format!("{:.1}m", value as f64 / 1_000_000.0),
     }
 }
 
@@ -532,7 +585,7 @@ mod tests {
              ],
              "fresh_input":0,"cached_input":0,"output":0,"turns":0,"usage":[]}
         ]});
-        let lines = usage_lines(&value, Some("acct"));
+        let lines = usage_lines(&value, Some("acct"), false);
         assert_eq!(lines[0], "acct (chatgpt_plan) · current");
         assert!(lines[1].contains("42.5% used of 300m window"));
         assert!(lines[1].contains("resets "));
@@ -542,11 +595,18 @@ mod tests {
             .iter()
             .any(|line| line.starts_with("  limit 5h: 12.5% used · resets ")));
         assert!(lines.iter().any(|line| line == "  limit 7d: 57.8% used"));
+
+        let markdown = usage_lines(&value, Some("acct"), true);
+        let source = markdown.join("\n");
+        assert!(source.contains("\n\n| day | model | fresh | cached | output | turns |\n"));
+        assert!(source.contains("| 12.0k | 3.0k | 4.5k | 3 |"));
+        assert_eq!(compact(13_300), "13.3k");
+        assert_eq!(compact(11_200_000), "11.2m");
     }
 
     #[test]
     fn usage_lines_report_an_empty_ledger() {
-        let lines = usage_lines(&json!({"days":14,"accounts":[]}), None);
+        let lines = usage_lines(&json!({"days":14,"accounts":[]}), None, false);
         assert_eq!(lines, ["No token usage recorded in the last 14 days"]);
     }
 }

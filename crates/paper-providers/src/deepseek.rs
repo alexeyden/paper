@@ -25,6 +25,10 @@ impl Provider for DeepSeek {
         self.0.models().await
     }
 
+    async fn balance(&self) -> Result<Vec<crate::AccountBalance>> {
+        self.0.balance().await
+    }
+
     async fn stream(
         &self,
         request: CompletionRequest,

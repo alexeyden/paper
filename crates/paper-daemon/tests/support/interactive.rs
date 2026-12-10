@@ -11,6 +11,15 @@ async fn interactive_peer_with_command_limit(
     env: &Env,
     commands: u32,
 ) -> (pty::Pty, BufReader<UnixStream>) {
+    let (terminal, peer, _) = interactive_peer_with_options(env, commands, false).await;
+    (terminal, peer)
+}
+
+async fn interactive_peer_with_options(
+    env: &Env,
+    commands: u32,
+    account_status: bool,
+) -> (pty::Pty, BufReader<UnixStream>, UnixListener) {
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
     let listener = UnixListener::bind(env.socket()).unwrap();
     let mut command = env.command(cli_binary());
@@ -24,7 +33,8 @@ async fn interactive_peer_with_command_limit(
         &mut peer,
         &init,
         json!({
-            "protocolVersion":rpc::PROTOCOL_VERSION, "serverInfo":{"name":"paperd"}
+            "protocolVersion":rpc::PROTOCOL_VERSION, "serverInfo":{"name":"paperd"},
+            "accountStatus": account_status
         }),
     )
     .await;
@@ -47,7 +57,7 @@ async fn interactive_peer_with_command_limit(
         pty.screen.text("chrome", "A")
     })
     .await;
-    (pty, peer)
+    (pty, peer, listener)
 }
 
 async fn notify_fixture(peer: &mut BufReader<UnixStream>, sequence: u64, kind: &str, data: Value) {
@@ -233,7 +243,7 @@ async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() 
         }
         draft.iter().enumerate().all(|(index, line)| {
             row(&|text| text == *line)
-                .is_some_and(|(at, _)| at == [x, y - (draft.len() - index) as f32])
+                .is_some_and(|(at, _)| at == [x, y - (draft.len() - index) as f32 - 0.25])
         })
     };
     terminal
@@ -269,7 +279,8 @@ async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
             .collect();
         let bottom = f32::from(rows - 1);
         let height = (last - first + 1) as f32;
-        let top = bottom - height;
+        let padding = (bottom - height).clamp(0.0, 0.25);
+        let top = bottom - height - padding;
         let border = draws.iter().any(|draw| {
             matches!(draw, pty::Draw::Rect([x, y, width, h])
                 if *x > 0.0 && *y == top && *width > 1.0 && *h == height)
@@ -294,13 +305,13 @@ async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
         let scrollbar = match (thumb, scrollbar) {
             (None, None) => true,
             (Some(false), Some((y, _))) => (y - top - 0.05).abs() < 0.001,
-            (Some(true), Some((y, h))) => (y + h - bottom + 0.05).abs() < 0.001,
+            (Some(true), Some((y, h))) => (y + h - bottom + padding + 0.05).abs() < 0.001,
             _ => false,
         };
         let caret_y = if thumb == Some(false) {
             top
         } else {
-            bottom - 1.0
+            bottom - padding - 1.0
         };
         let caret = draws.iter().any(|draw| {
             matches!(draw, pty::Draw::Rect([_, y, _, h])
@@ -416,7 +427,7 @@ async fn scrolling_dense_transcript_keeps_lower_rows_and_partial_lines_visible()
             |pty| {
                 pty.screen
                     .element("sheet")
-                    .is_some_and(|sheet| sheet.clip[1] == 5.0)
+                    .is_some_and(|sheet| sheet.clip[1] == 4.05)
                     && pty.screen.element("sheet.1").is_none()
             },
         )
@@ -567,6 +578,66 @@ async fn interactive_arrow_scrolling_handles_tall_blocks_and_returns_to_the_tail
 }
 
 #[tokio::test]
+async fn interactive_status_shows_the_selected_accounts_usage() {
+    let env = Env::new();
+    let (mut terminal, mut peer, listener) = interactive_peer_with_options(&env, 4096, true).await;
+    let (balance_peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    let mut balance_peer = BufReader::new(balance_peer);
+    let init = expect_cli_request(&mut balance_peer, "initialize").await;
+    reply_to_cli(
+        &mut balance_peer,
+        &init,
+        json!({
+            "protocolVersion":rpc::PROTOCOL_VERSION, "serverInfo":{"name":"paperd"},
+            "accountStatus": true,
+        }),
+    )
+    .await;
+    expect_cli_request(&mut balance_peer, "initialized").await;
+    let request = expect_cli_request(&mut balance_peer, "account.status").await;
+    let route = request["params"]["route"].clone();
+    assert_eq!(route["provider"], "deepseek");
+    reply_to_cli(
+        &mut balance_peer,
+        &request,
+        json!({
+            "route": route,
+            "balances": [{"currency":"USD","total_balance":"12.34"}],
+        }),
+    )
+    .await;
+    terminal
+        .until("DeepSeek balance", |pty| {
+            pty.screen.text("chrome", "$12.34 left") && !pty.screen.text("chrome", "API key")
+        })
+        .await;
+    notify_fixture(&mut peer, 2, "session.selection", json!({
+        "provider":"openai","model":"openai/gpt-fixture","auth":"chatgpt_plan","account":"fixture-plan"
+    })).await;
+    let request = expect_cli_request(&mut peer, "account.status").await;
+    let route = request["params"]["route"].clone();
+    assert_eq!(route["account"], "fixture-plan");
+    reply_to_cli(
+        &mut peer,
+        &request,
+        json!({
+            "route": route,
+            "windows": [{"label":"5h","used_percent":42},{"label":"7d","used_percent":17}],
+        }),
+    )
+    .await;
+    terminal
+        .until("ChatGPT quota windows", |pty| {
+            pty.screen.text("chrome", "5h 58% left / 7d 83% left")
+                && !pty.screen.text("chrome", "$12.34")
+                && !pty.screen.text("chrome", "ChatGPT plan")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_usage_command_shows_provider_limits() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
@@ -587,9 +658,8 @@ async fn interactive_usage_command_shows_provider_limits() {
     terminal
         .until("usage dialog lists the account", |pty| {
             pty.screen.text("chrome", "Usage and limits")
-                && pty
-                    .screen
-                    .text("chrome", "api-key:deepseek (api_key) · current")
+                && pty.screen.text("chrome", "api-key:deepseek")
+                && pty.screen.text("chrome", "(api_key) · current")
                 && pty.screen.text("chrome", "fresh 12.0k")
         })
         .await;
@@ -829,7 +899,10 @@ async fn interactive_sheet_uses_pure_scrolling_and_reflows_between_widths() {
 async fn interactive_pending_cancel_rejected_draft_gap_and_cleanup() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
-    assert_eq!(terminal.screen.element("sheet").unwrap().clip, [80.0, 22.0]);
+    assert_eq!(
+        terminal.screen.element("sheet").unwrap().clip,
+        [80.0, 21.05]
+    );
     assert_eq!(terminal.screen.element("sheet").unwrap().order, 0);
     assert_eq!(terminal.screen.element("chrome").unwrap().order, 1);
 
@@ -1681,7 +1754,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         })
         .await;
     let screen = terminal.screen.element("sheet").unwrap();
-    assert_eq!(screen.clip, [80.0, 28.0]);
+    assert_eq!(screen.clip, [80.0, 27.05]);
     assert!(screen
         .commands
         .iter()
@@ -1739,7 +1812,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.resize(112, 40);
     terminal
         .until("maximized pane while idle", |pty| {
-            pty.screen.element("sheet").unwrap().clip == [112.0, 38.0]
+            pty.screen.element("sheet").unwrap().clip == [112.0, 37.05]
                 && pty.screen.element("chrome").unwrap().clip == [112.0, 40.0]
                 && pty.screen.element("sheet").unwrap().reanchors > reanchors
                 && pty.screen.element("chrome").unwrap().reanchors > reanchors
@@ -1748,7 +1821,7 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
     terminal.resize(65, 19);
     terminal
         .until("resized clip", |pty| {
-            pty.screen.element("sheet").unwrap().clip == [65.0, 17.0]
+            pty.screen.element("sheet").unwrap().clip == [65.0, 16.05]
         })
         .await;
     terminal.send(b"G\t\x1b[A").await;
@@ -2181,7 +2254,8 @@ async fn interactive_model_picker_enter_keeps_the_exact_pinned_plan_selection() 
     notify_fixture(&mut peer, 2, "session.selection", plan_a.clone()).await;
     terminal
         .until("pinned plan", |pty| {
-            pty.screen.text("chrome", "ChatGPT plan")
+            pty.screen.text("chrome", "openai/gpt-fixture")
+                && !pty.screen.text("chrome", "ChatGPT plan")
         })
         .await;
 
@@ -2211,7 +2285,8 @@ async fn interactive_model_picker_enter_keeps_the_exact_pinned_plan_selection() 
                 .is_err(),
             "confirming the pinned selection must not send a model switch"
         );
-        assert!(terminal.screen.text("chrome", "ChatGPT plan"));
+        assert!(terminal.screen.text("chrome", "openai/gpt-fixture"));
+        assert!(!terminal.screen.text("chrome", "ChatGPT plan"));
     }
 
     terminal.send(b"\x03\x03").await;

@@ -18,6 +18,7 @@ use paper_core::{
     config::{Paths, Theme as ThemeSetting, UiConfig},
     event::{Event, Record, Status},
     ids::{SessionId, TurnId},
+    route::{ProviderId, Route},
     session::SessionMeta,
 };
 use paper_ui::{
@@ -169,6 +170,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     login.poll();
                 }
                 if let Some(live) = &live {
+                    app.refresh_account_status(live);
                     if let Some(id) = app.tasks.refresh_id() {
                         app.inspect_task(live, id);
                     }
@@ -537,6 +539,11 @@ impl Element {
     }
 }
 
+enum InfoBody {
+    Plain(Vec<String>),
+    Markdown { source: String, scroll_limit: usize },
+}
+
 struct App {
     transcript: Transcript,
     tasks: Tasks,
@@ -545,7 +552,9 @@ struct App {
     composer: Composer,
     prompt_top: usize,
     answer: Option<AnswerEditor>,
-    info: Option<(String, Vec<String>, usize)>,
+    info: Option<(String, InfoBody, usize)>,
+    account_poll: Option<(Route, Instant)>,
+    account_status: Option<(Route, String)>,
     reader: Option<Reader>,
     search: Option<Search>,
     login: Option<Login>,
@@ -590,6 +599,8 @@ impl App {
             prompt_top: 0,
             answer: None,
             info: None,
+            account_poll: None,
+            account_status: None,
             reader: None,
             search: None,
             login: None,
@@ -642,9 +653,35 @@ impl App {
         }
     }
 
+    fn refresh_account_status(&mut self, live: &Live) {
+        let route = &self.transcript.route;
+        if !self.connected
+            || self.transcript.model.is_empty()
+            || (route.provider == ProviderId::Openai && !route.is_plan())
+        {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .account_poll
+            .as_ref()
+            .is_some_and(|(previous, due)| previous == route && now < *due)
+        {
+            return;
+        }
+        let command = Command::Operation {
+            method: "account.status",
+            args: json!({"route": route}),
+        };
+        if live.send.try_send(command).is_ok() {
+            self.account_poll = Some((route.clone(), now + Duration::from_secs(60)));
+        }
+    }
+
     fn disconnect(&mut self, message: impl Into<String>) {
         self.send_pending = false;
         self.connected = false;
+        self.account_poll = None;
         self.notice = Some(message.into());
         if let Turn::Pending { deadline, .. } = &mut self.turn {
             *deadline = None;
@@ -713,6 +750,15 @@ impl App {
                         *cancelling = false;
                     }
                     self.notice = Some(error.to_string());
+                }
+            }
+            Message::Operation("account.status", result) => {
+                if let Ok(value) = result {
+                    if let Ok(route) = serde_json::from_value::<Route>(value["route"].clone()) {
+                        if route == self.transcript.route {
+                            self.account_status = Some((route, account_summary(&value)));
+                        }
+                    }
                 }
             }
             Message::Operation(method, result) => {
@@ -859,6 +905,9 @@ impl App {
                     _ => {}
                 }
                 if matches!(record.event, Event::TurnCompleted(_) | Event::TurnFailed(_)) {
+                    if let Some((_, due)) = &mut self.account_poll {
+                        *due = (*due).min(Instant::now() + Duration::from_secs(2));
+                    }
                     if let Some(completed_turn) = record.turn_id {
                         match &mut self.turn {
                             Turn::Pending { completed, .. } => *completed = Some(completed_turn),
@@ -1027,7 +1076,7 @@ impl App {
                     .map(str::to_owned)
                     .collect()
             };
-            self.info = Some(("Authentication".into(), lines, 0));
+            self.info = Some(("Authentication".into(), InfoBody::Plain(lines), 0));
         } else if method == "skill.list" {
             let mut lines = value["skills"]
                 .as_array()
@@ -1051,7 +1100,7 @@ impl App {
             } else {
                 lines.insert(0, "Use /skill NAME with optional arguments.".into());
             }
-            self.info = Some(("Available skills".into(), lines, 0));
+            self.info = Some(("Available skills".into(), InfoBody::Plain(lines), 0));
         } else if method == "project.memory.list" {
             let mut lines = Vec::new();
             if let Some(notes) = value["notes"].as_array() {
@@ -1063,7 +1112,7 @@ impl App {
             if lines.is_empty() {
                 lines.push("No notes saved. Use /remember TEXT to add a project decision.".into());
             }
-            self.info = Some(("Project memory".into(), lines, 0));
+            self.info = Some(("Project memory".into(), InfoBody::Plain(lines), 0));
         } else if method == "project.memory.save" {
             self.notice = Some(format!("Saved project note #{}", value["id"]));
         } else if method == "project.memory.delete" {
@@ -1128,7 +1177,7 @@ impl App {
                     rows.push(str_field(failure, "error").to_owned());
                 }
             }
-            self.info = Some(("Schedules".into(), rows, 0));
+            self.info = Some(("Schedules".into(), InfoBody::Plain(rows), 0));
         } else if let Ok(task) =
             serde_json::from_value::<paper_core::monitor::Monitor>(value["task"].clone())
         {
@@ -1146,12 +1195,15 @@ impl App {
                     )
                 })
                 .collect();
-            self.info = Some(("Monitors".into(), rows, 0));
+            self.info = Some(("Monitors".into(), InfoBody::Plain(rows), 0));
         } else if method == "account.usage" {
             let current = self.transcript.route.quota_account();
             self.info = Some((
                 "Usage and limits".into(),
-                commands::usage_lines(&value, Some(&current)),
+                InfoBody::Markdown {
+                    source: commands::usage_lines(&value, Some(&current), true).join("\n"),
+                    scroll_limit: 0,
+                },
                 0,
             ));
         } else if method == "session.goal" {
@@ -1545,12 +1597,16 @@ impl App {
                 }
                 continue;
             }
-            if let Some((_, lines, offset)) = &mut self.info {
+            if let Some((_, body, offset)) = &mut self.info {
+                let limit = match body {
+                    InfoBody::Plain(lines) => lines.len().saturating_sub(1),
+                    InfoBody::Markdown { scroll_limit, .. } => *scroll_limit,
+                };
                 match key {
                     Key::Up => *offset = offset.saturating_sub(1),
-                    Key::Down => *offset = (*offset + 1).min(lines.len().saturating_sub(1)),
+                    Key::Down => *offset = (*offset + 1).min(limit),
                     Key::PageUp => *offset = offset.saturating_sub(10),
-                    Key::PageDown => *offset = (*offset + 10).min(lines.len().saturating_sub(1)),
+                    Key::PageDown => *offset = (*offset + 10).min(limit),
                     Key::Escape | Key::Ctrl('c') | Key::Enter => self.info = None,
                     _ => {}
                 }
@@ -1882,7 +1938,15 @@ impl App {
             editor_height as u16 + 1
         }
         .min(rows);
-        page.height = f32::from(rows - chrome_rows);
+        let sheet_height = f32::from(rows - chrome_rows);
+        page.height = if self.search.is_some() {
+            sheet_height
+        } else {
+            snap_row(
+                (sheet_height - PROMPT_PANEL_PADDING - PROMPT_GAP).max(0.0),
+                page.cell[1],
+            )
+        };
         let activity = if self.connected
             && self.history.window.is_none()
             && self.busy()
@@ -2323,15 +2387,58 @@ impl App {
                 },
             );
         }
-        if let Some((title, lines, offset)) = &self.info {
-            return paint_dialog(
-                page,
-                rows,
-                self.theme,
-                title,
-                lines.iter().skip(*offset),
-                "↑/↓ Scroll · Esc Close",
-            );
+        if let Some((title, body, offset)) = &mut self.info {
+            let footer = "↑/↓ Scroll · Esc Close";
+            return match body {
+                InfoBody::Plain(lines) => paint_dialog(
+                    page,
+                    rows,
+                    self.theme,
+                    title,
+                    lines.iter().skip(*offset),
+                    footer,
+                ),
+                InfoBody::Markdown {
+                    source,
+                    scroll_limit,
+                } => {
+                    let block = Block {
+                        id: BlockId {
+                            session: String::new(),
+                            sequence: 0,
+                        },
+                        revision: 0,
+                        content: Content::Markdown(source.clone()),
+                        image_artifacts: Vec::new(),
+                    };
+                    let geometry = Geometry {
+                        width: page.width,
+                        cell: page.cell,
+                    };
+                    let laid = layout::Layout::build(&block, true, geometry, self.theme, &|_| None);
+                    let height = (f32::from(rows) - 1.0 - DIALOG_BODY_Y).max(0.0);
+                    *scroll_limit =
+                        (laid.height - layout::BLOCK_GAP - height).max(0.0).ceil() as usize;
+                    *offset = (*offset).min(*scroll_limit);
+                    let mut draws =
+                        paint_dialog(page, rows, self.theme, title, std::iter::empty(), footer);
+                    let top = *offset as f32;
+                    let bottom = top + height;
+                    for item in laid.visible(top, bottom) {
+                        let (y, end) = item.vertical();
+                        if y >= top && end <= bottom {
+                            if let layout::Item::Draw(draw) = item {
+                                draws.push(paint::translated(
+                                    draw.clone(),
+                                    page.x,
+                                    DIALOG_BODY_Y - top,
+                                ));
+                            }
+                        }
+                    }
+                    draws
+                }
+            };
         }
         if let (Some(editor), Some(question)) = (&self.answer, &self.transcript.question) {
             let q = &question.questions[editor.index.min(question.questions.len() - 1)];
@@ -2381,16 +2488,33 @@ impl App {
             };
             return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
         }
-        let edit_y = page.height;
+        let unpadded_top = f32::from(rows.saturating_sub(editor_height as u16 + 1));
+        let panel_y = snap_row((unpadded_top - PROMPT_PANEL_PADDING).max(0.0), page.cell[1]);
+        let edit_y = (panel_y + PROMPT_PANEL_TOP_INSET).min(unpadded_top);
         let edit_height = editor_height as f32;
         let edit_right = page.x + page.width as f32;
         let [pixel_x, pixel_y] = page.cell.map(|pixels| 1.0 / f32::from(pixels));
         let border_x = pixel_x.min(0.2);
         let border_y = pixel_y.min(0.2);
-        let mut commands = vec![
+        // Cover the antialiased edge of the clipped sheet layer before drawing its shadow.
+        let mut shadow_page = page;
+        if page.height > pixel_y {
+            shadow_page.height -= pixel_y;
+        }
+        let gap = panel_y - shadow_page.height;
+        let mut commands = vec![Draw::Rect {
+            bounds: [0.0, shadow_page.height, page.columns, gap],
+            color: self.theme.background,
+        }];
+        commands.extend(paint::sheet_bottom_shadow(shadow_page, self.theme, gap));
+        commands.extend([
             Draw::Rect {
-                bounds: [0.0, edit_y, page.columns, f32::from(rows) - edit_y],
+                bounds: [0.0, panel_y, page.columns, f32::from(rows) - panel_y],
                 color: self.theme.paper,
+            },
+            Draw::Rect {
+                bounds: [0.0, panel_y, page.columns, border_y],
+                color: self.theme.rule,
             },
             Draw::Rect {
                 bounds: [page.x, edit_y, page.width as f32, edit_height],
@@ -2405,7 +2529,11 @@ impl App {
                 ],
                 color: self.theme.paper,
             },
-        ];
+            Draw::Rect {
+                bounds: [page.x, edit_y, page.width as f32, border_y],
+                color: self.theme.scrollbar,
+            },
+        ]);
         let (edit_x, edit_width) = prompt_column(page);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
@@ -2452,27 +2580,32 @@ impl App {
             format!("{status}{separator}Press Ctrl+C again to exit")
         } else if let Some(details) = details {
             format!("{status}{separator}{details}")
-        } else if let Some(usage) = self.transcript.usage.as_ref().filter(|usage| {
-            usage.selection.as_ref().is_none_or(|selection| {
-                selection.model == self.transcript.model && selection.route == self.transcript.route
-            })
-        }) {
-            let estimate = usage
-                .cost_estimate
-                .as_ref()
-                .map_or_else(String::new, |cost| format!(" · ≈${:.6}", cost.usd));
-            format!(
-                "{status}{separator}{} · {} · {} tokens{estimate}",
-                self.transcript.model,
-                self.transcript.route.auth.label(),
-                usage.total_tokens
-            )
         } else if !self.transcript.model.is_empty() {
-            format!(
-                "{status}{separator}{} · {}",
-                self.transcript.model,
-                self.transcript.route.auth.label()
-            )
+            let mut line = format!("{status}{separator}{}", self.transcript.model);
+            if let Some((_, summary)) = self
+                .account_status
+                .as_ref()
+                .filter(|(route, summary)| route == &self.transcript.route && !summary.is_empty())
+            {
+                line.push_str(" · ");
+                line.push_str(summary);
+            }
+            if let Some(usage) = self.transcript.usage.as_ref().filter(|usage| {
+                usage.selection.as_ref().is_none_or(|selection| {
+                    selection.model == self.transcript.model
+                        && selection.route == self.transcript.route
+                })
+            }) {
+                line.push_str(&format!(
+                    " · {} tokens · {} context",
+                    commands::compact(usage.total_tokens),
+                    commands::compact(usage.prompt_tokens),
+                ));
+                if let Some(cost) = &usage.cost_estimate {
+                    line.push_str(&format!(" · ≈${:.6}", cost.usd));
+                }
+            }
+            line
         } else {
             status
         };
@@ -2688,6 +2821,26 @@ mod effort_command_tests {
     }
 
     #[test]
+    fn account_summary_formats_remaining_quota_and_balance() {
+        assert_eq!(
+            super::account_summary(&json!({"windows": [
+                {"label": "7d", "used_percent": 17},
+                {"label": "5h", "used_percent": 42, "resets_at": 1},
+                {"label": "300m", "used_percent": 42},
+                {"label": "month", "used_percent": 1}
+            ]})),
+            "5h 58% left / 7d 83% left",
+        );
+        assert_eq!(
+            super::account_summary(&json!({"balances": [
+                {"currency": "USD", "total_balance": "12.34"},
+                {"currency": "CNY", "total_balance": "5.00"}
+            ]})),
+            "$12.34 left / ¥5.00 left",
+        );
+    }
+
+    #[test]
     fn usage_command_reads_the_ledger_for_the_default_or_given_days() {
         let (method, args) = background_command("/usage").unwrap().unwrap();
         assert_eq!(method, "account.usage");
@@ -2701,6 +2854,63 @@ mod effort_command_tests {
     }
 }
 
+fn account_summary(value: &Value) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let mut parts = Vec::new();
+    for (label, aliases) in [("5h", ["5h", "300m"]), ("7d", ["7d", "168h"])] {
+        if let Some(used) = value["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|window| {
+                let name = window["label"].as_str()?;
+                if !aliases.contains(&name)
+                    || window["resets_at"]
+                        .as_i64()
+                        .is_some_and(|reset| reset <= now)
+                {
+                    return None;
+                }
+                window["used_percent"].as_f64()
+            })
+        {
+            parts.push(format!(
+                "{label} {:.0}% left",
+                (100.0 - used).clamp(0.0, 100.0)
+            ));
+        }
+    }
+    for (currency, symbol) in [("USD", "$"), ("CNY", "¥")] {
+        if let Some(balance) =
+            value["balances"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|balance| {
+                    if balance["currency"].as_str()? != currency {
+                        return None;
+                    }
+                    balance["total_balance"]
+                        .as_str()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|amount| amount.is_finite())
+                })
+        {
+            parts.push(format!("{symbol}{balance:.2} left"));
+        }
+    }
+    parts.join(" / ")
+}
+
+fn snap_row(row: f32, cell_height: u16) -> f32 {
+    let pixels = f32::from(cell_height);
+    (row * pixels).round() / pixels
+}
+
+const PROMPT_GAP: f32 = 0.5;
+const PROMPT_PANEL_PADDING: f32 = 0.45;
+const PROMPT_PANEL_TOP_INSET: f32 = 0.2;
 const DIALOG_BODY_Y: f32 = 1.5;
 
 fn prompt_column(page: Page) -> (f32, usize) {

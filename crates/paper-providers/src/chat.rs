@@ -94,6 +94,54 @@ impl ChatCompletions {
         .await
     }
 
+    pub(crate) async fn balance(&self) -> Result<Vec<crate::AccountBalance>> {
+        #[derive(Deserialize)]
+        struct Response {
+            balance_infos: Vec<crate::AccountBalance>,
+        }
+
+        let key = self
+            .key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .context("Missing DeepSeek API key")?;
+        let mut url = self.endpoint.clone();
+        url.path_segments_mut()
+            .expect("HTTP endpoint")
+            .pop()
+            .pop()
+            .extend(["user", "balance"]);
+        tokio::time::timeout(self.idle_timeout.min(Duration::from_secs(5)), async {
+            let mut response = self
+                .client
+                .get(url)
+                .bearer_auth(key)
+                .send()
+                .await
+                .map_err(|_| anyhow::anyhow!("DeepSeek balance request failed"))?;
+            ensure!(
+                response.status().is_success(),
+                "DeepSeek balance returned HTTP {}",
+                response.status()
+            );
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| anyhow::anyhow!("DeepSeek balance stream failed"))?
+            {
+                ensure!(
+                    body.len() + chunk.len() <= 64 * 1024,
+                    "DeepSeek balance response exceeds size limit"
+                );
+                body.extend_from_slice(&chunk);
+            }
+            Ok(serde_json::from_slice::<Response>(&body)?.balance_infos)
+        })
+        .await
+        .context("DeepSeek balance request timed out")?
+    }
+
     pub(crate) async fn models(&self) -> Result<Vec<String>> {
         http::models(
             &self.client,

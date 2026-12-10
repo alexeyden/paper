@@ -489,8 +489,25 @@ async fn run(
                         }
                     }
                 }
+                Some(Command::Operation { method: "account.status", args })
+                    if args["route"]["provider"] != "openai" => {
+                    if client.account_status {
+                        let messages = messages.clone();
+                        tokio::spawn(async move {
+                            // Poll the provider without blocking session requests and live events.
+                            let result = timeout(Duration::from_secs(8), async {
+                                let mut client = Client::handshake().await?;
+                                client.call("account.status", args).await
+                            }).await.unwrap_or_else(|error| Err(error.into()));
+                            let _ = messages.send(Message::Operation("account.status", result)).await;
+                        });
+                    }
+                    continue;
+                }
                 Some(command @ (Command::Operation { .. } | Command::Cancel(_))) => {
                     let (method, args, request) = match command {
+                        Command::Operation { method: "account.status", .. }
+                            if !client.account_status => continue,
                         Command::Operation { method, mut args } => {
                             args["session_id"] = json!(session);
                             (method, args, Pending::Operation(method))

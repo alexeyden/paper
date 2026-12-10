@@ -312,10 +312,12 @@ pub struct RateLimitSnapshot {
     pub used_percent: f64,
     pub window_minutes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_window: Option<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     pub label: String,
     pub used_percent: f64,

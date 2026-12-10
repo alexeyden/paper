@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const DISCLOSURE_ICON_SCALE: f32 = 2.0;
 const DISCLOSURE_HEIGHT: f32 = DISCLOSURE_ICON_SCALE;
-pub(crate) const BLOCK_GAP: f32 = 0.75;
+pub const BLOCK_GAP: f32 = 0.75;
 pub(crate) const COLLAPSED_HEIGHT: f64 = (DISCLOSURE_HEIGHT + BLOCK_GAP) as f64;
 
 #[derive(Clone, Copy, PartialEq)]

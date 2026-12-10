@@ -76,6 +76,12 @@ pub enum ProviderEvent {
 
 pub type EventStream = Pin<Box<dyn Stream<Item = anyhow::Result<ProviderEvent>> + Send>>;
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct AccountBalance {
+    pub currency: String,
+    pub total_balance: String,
+}
+
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
     async fn models(&self) -> anyhow::Result<Vec<String>> {
@@ -84,6 +90,10 @@ pub trait Provider: Send + Sync {
 
     /// Current provider-reported usage windows, when the provider exposes them.
     async fn quota(&self) -> anyhow::Result<Vec<paper_core::event::QuotaWindow>> {
+        Ok(Vec::new())
+    }
+
+    async fn balance(&self) -> anyhow::Result<Vec<AccountBalance>> {
         Ok(Vec::new())
     }
 

@@ -357,12 +357,17 @@ async fn mock_at(
     let task = tokio::spawn(async move {
         let mut requests = Vec::new();
         for response in responses {
-            let (socket, _) = timeout(DEADLINE, listener.accept())
-                .await
-                .expect("missing HTTP request")
-                .unwrap();
-            let mut socket = BufReader::new(socket);
-            requests.push(read_request(&mut socket, request_line).await);
+            let mut socket = loop {
+                let (socket, _) = timeout(DEADLINE, listener.accept())
+                    .await
+                    .expect("missing HTTP request")
+                    .unwrap();
+                let mut socket = BufReader::new(socket);
+                if let Some(request) = read_request_or_balance(&mut socket, request_line).await {
+                    requests.push(request);
+                    break socket;
+                }
+            };
             let socket = socket.get_mut();
             match response {
                 Response::Status(status) => {
@@ -403,9 +408,19 @@ async fn mock_at(
 }
 
 async fn read_request(socket: &mut BufReader<TcpStream>, request_line: &str) -> Value {
+    read_request_or_balance(socket, request_line).await.unwrap()
+}
+
+async fn read_request_or_balance(
+    socket: &mut BufReader<TcpStream>,
+    request_line: &str,
+) -> Option<Value> {
     let mut line = String::new();
     socket.read_line(&mut line).await.unwrap();
-    assert_eq!(line, request_line);
+    let balance = line == "GET /v1/user/balance HTTP/1.1\r\n";
+    if !balance {
+        assert_eq!(line, request_line);
+    }
     let mut length = None;
     let mut auth = None;
     loop {
@@ -422,9 +437,22 @@ async fn read_request(socket: &mut BufReader<TcpStream>, request_line: &str) -> 
         }
     }
     assert_eq!(auth.as_deref(), Some(format!("Bearer {TEST_KEY}").as_str()));
+    if balance {
+        let body = r#"{"balance_infos":[{"currency":"USD","total_balance":"12.34"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        socket
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        return None;
+    }
     let mut body = vec![0; length.unwrap()];
     socket.read_exact(&mut body).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+    Some(serde_json::from_slice(&body).unwrap())
 }
 
 async fn send_sse(socket: &mut TcpStream, events: &str) {

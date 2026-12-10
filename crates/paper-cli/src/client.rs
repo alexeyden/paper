@@ -386,6 +386,7 @@ pub(crate) struct Client {
     records: VecDeque<Record>,
     pub(crate) paged: bool,
     pub(crate) history_windows: bool,
+    pub(crate) account_status: bool,
     generations: HashMap<SessionId, u64>,
     next_id: u64,
 }
@@ -414,6 +415,7 @@ impl Client {
             .as_array()
             .is_some_and(|formats| formats.contains(&json!(1)));
         client.history_windows = client.paged && hello["historyWindows"] == true;
+        client.account_status = hello["accountStatus"] == true;
         Ok(client)
     }
 
@@ -660,6 +662,7 @@ impl Client {
             next_id: 0,
             paged: false,
             history_windows: false,
+            account_status: false,
             generations: HashMap::new(),
         })
     }
@@ -776,6 +779,7 @@ mod tests {
             next_id: 0,
             paged: true,
             history_windows: true,
+            account_status: false,
             generations: HashMap::from([(SessionId("ses_live".into()), 1)]),
         }
     }

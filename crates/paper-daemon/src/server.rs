@@ -700,7 +700,7 @@ impl Connection {
                 }
                 self.handshake = Handshake::AwaitingInitialized;
                 return Ok(
-                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true}),
+                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true,"accountStatus":true}),
                 );
             }
             "initialized" if self.handshake == Handshake::AwaitingInitialized && !has_id => {
@@ -916,6 +916,58 @@ impl Connection {
             "daemon.stop" => {
                 self.stop_after_reply = true;
                 Ok(json!({"stopping": true}))
+            }
+            "account.status" => {
+                #[derive(Deserialize)]
+                struct AccountStatusRequest {
+                    route: Route,
+                }
+                let AccountStatusRequest { route } = params(request.params)?;
+                let (windows, balances) = match route.provider {
+                    ProviderId::Openai if route.is_plan() => {
+                        let account = route.quota_account();
+                        let catalog = state.catalog.lock().expect("catalog");
+                        let mut windows: Vec<_> = catalog
+                            .quota_short_window(&account)
+                            .map_err(storage_error)?
+                            .into_iter()
+                            .collect();
+                        if let Some(quota) = catalog.quota_state(&account).map_err(storage_error)? {
+                            let label = match quota.window_minutes {
+                                Some(300) => Some("5h"),
+                                Some(10_080) => Some("7d"),
+                                _ => None,
+                            };
+                            if let Some((label, used_percent)) = label.zip(quota.used_percent) {
+                                windows.retain(|window| window.label != label);
+                                windows.push(paper_core::event::QuotaWindow {
+                                    label: label.into(),
+                                    used_percent,
+                                    resets_at: quota.resets_at,
+                                });
+                            }
+                        }
+                        (windows, Vec::new())
+                    }
+                    ProviderId::Kimi => {
+                        let provider = state.settings.provider(&route).map_err(storage_error)?;
+                        let windows = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            provider.quota(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                        (windows, Vec::new())
+                    }
+                    ProviderId::Deepseek => {
+                        let provider = state.settings.provider(&route).map_err(storage_error)?;
+                        (Vec::new(), provider.balance().await.map_err(storage_error)?)
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                Ok(json!({"route": route, "windows": windows, "balances": balances}))
             }
             "account.usage" => {
                 #[derive(Deserialize)]

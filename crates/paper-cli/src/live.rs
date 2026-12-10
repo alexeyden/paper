@@ -546,6 +546,9 @@ async fn run(
                         continue;
                     }
                 };
+                if frame["method"] == "connection.heartbeat" {
+                    continue;
+                }
                 if frame["method"].is_string() {
                     if frame["method"] == "connection.error" || (frame["method"] == "session.error" && frame["params"]["session_id"] == session.0) {
                         let params = &frame["params"];

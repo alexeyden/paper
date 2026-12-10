@@ -532,6 +532,9 @@ async fn connection(stream: UnixStream, state: Arc<State>, id: u64) {
         stop_after_reply: false,
     };
     let wake = conn.wake.clone();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await;
     loop {
         let message = tokio::select! {
             biased;
@@ -558,6 +561,7 @@ async fn connection(stream: UnixStream, state: Arc<State>, id: u64) {
                 Some(message) => message,
                 None => continue,
             },
+            _ = heartbeat.tick() => rpc::notification("connection.heartbeat", json!({})),
             event = notifications.recv() => match event {
                 Some(message) if conn.is_after_snapshot(&message) => message,
                 Some(_) => continue,

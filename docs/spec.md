@@ -306,7 +306,10 @@ This exists because DeepSeek's JSON-Schema validator is stricter than OpenAI's, 
 
 ### 9.3 Streaming and cancellation
 
-- The daemon streams normalized events over IPC.
+- The daemon streams normalized events over IPC. Connections emit a lightweight
+  heartbeat every 15 seconds; a client that receives no frame for 45 seconds
+  reconnects and replays from its last committed sequence. A changed attachment
+  generation is an error that triggers the same recovery, never a silent filter.
 - A session can be cancelled at any time; cancellation propagates to the provider stream and running tools.
 - Partial text is preserved and marked interrupted.
 

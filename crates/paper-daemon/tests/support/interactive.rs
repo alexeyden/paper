@@ -426,6 +426,58 @@ async fn scrolling_dense_transcript_keeps_lower_rows_and_partial_lines_visible()
 }
 
 #[tokio::test]
+async fn reasoning_keeps_live_thinking_visible_around_tool_calls() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(&mut peer, 2, "turn.started", json!({})).await;
+    notify_fixture(
+        &mut peer,
+        3,
+        "reasoning.delta",
+        json!({"text":"Considering the next step"}),
+    )
+    .await;
+    terminal
+        .until("reasoning has a live indicator", |pty| {
+            pty.screen.text("sheet", "Thought for 1s") && pty.screen.text("sheet", "Thinking…")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        4,
+        "tool.started",
+        json!({"call_id":"read","name":"fs.read","arguments":{"path":"note.txt"}}),
+    )
+    .await;
+    terminal
+        .until("running tool is visible", |pty| {
+            pty.screen.text("sheet", "fs.read") && !pty.screen.text("sheet", "Thinking…")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        5,
+        "tool.completed",
+        json!({"call_id":"read","name":"fs.read","result":{"ok":true,"data":{"lines":"1\tready\n"}}}),
+    )
+    .await;
+    notify_fixture(
+        &mut peer,
+        6,
+        "reasoning.delta",
+        json!({"text":" after the result"}),
+    )
+    .await;
+    terminal
+        .until("thinking resumes after the tool result", |pty| {
+            pty.screen.text("sheet", "Thinking…") && pty.screen.text("sheet", "Thought for 2s")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_arrow_scrolling_handles_tall_blocks_and_returns_to_the_tail() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

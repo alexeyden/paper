@@ -237,6 +237,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                         let history_token = opened.cursor_token.clone().filter(|_| opened.history_windows);
                         live = Some(Live::new(client, opened.transcript.session.clone(),
                             opened.transcript.sequence, opened.cursor_token));
+                        app.stream_closed = false;
                         app.transcript = opened.transcript;
                         app.tasks.replace(opened.tasks);
                         app.schedule_count = opened.schedule_count;

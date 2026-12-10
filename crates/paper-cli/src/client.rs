@@ -587,13 +587,19 @@ impl Client {
     }
 
     pub(crate) async fn next(&mut self) -> Result<Value> {
+        self.next_with_timeout(Duration::from_secs(45)).await
+    }
+
+    async fn next_with_timeout(&mut self, read_timeout: Duration) -> Result<Value> {
         loop {
             if let Some(record) = self.records.pop_front() {
                 return Ok(rpc::notification("session.event", json!(record)));
             }
             let frame = match self.notifications.pop_front() {
                 Some(frame) => frame,
-                None => self.read().await?,
+                None => timeout(read_timeout, self.read())
+                    .await
+                    .context("Daemon live stream timed out")??,
             };
             if frame["method"] != "session.events" {
                 return Ok(frame);
@@ -601,7 +607,7 @@ impl Client {
             let params = &frame["params"];
             let session: SessionId = serde_json::from_value(params["session_id"].clone())?;
             if self.generations.get(&session).copied() != params["generation"].as_u64() {
-                continue;
+                anyhow::bail!("Live batch attachment generation changed");
             }
             let before = params["from"]
                 .as_u64()
@@ -717,6 +723,9 @@ impl Client {
         loop {
             let frame = self.read().await?;
             if frame["method"].is_string() {
+                if frame["method"] == "connection.heartbeat" {
+                    continue;
+                }
                 if frame["method"] == "connection.error" {
                     return rpc_failure(&frame["params"]);
                 }
@@ -750,4 +759,56 @@ fn check_coverage(events: &[Record], session: &SessionId, after: u64, through: u
     }
     ensure!(seen == through, "Session event coverage mismatch");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(stream: UnixStream) -> Client {
+        let (reader, writer) = stream.into_split();
+        Client {
+            reader: BufReader::new(reader),
+            writer,
+            pending: Vec::new(),
+            notifications: VecDeque::new(),
+            records: VecDeque::new(),
+            next_id: 0,
+            paged: true,
+            history_windows: true,
+            generations: HashMap::from([(SessionId("ses_live".into()), 1)]),
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_live_generation_is_an_error_instead_of_a_silent_filter() {
+        let (local, mut remote) = UnixStream::pair().unwrap();
+        let mut client = client(local);
+        let frame = rpc::notification(
+            "session.events",
+            json!({
+                "session_id":"ses_live","generation":2,"from":1,"through":0,"events":[]
+            }),
+        );
+        remote
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        let error = client.next().await.unwrap_err();
+        assert!(error.to_string().contains("generation changed"));
+    }
+
+    #[tokio::test]
+    async fn rpc_response_ignores_connection_heartbeats() {
+        let (local, mut remote) = UnixStream::pair().unwrap();
+        let mut client = client(local);
+        let heartbeat = rpc::notification("connection.heartbeat", json!({}));
+        let response = rpc::response(json!(0), Ok(json!({"ok":true})));
+        remote
+            .write_all(format!("{heartbeat}\n{response}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(client.response(0).await.unwrap(), json!({"ok":true}));
+        assert!(client.notifications.is_empty());
+    }
 }

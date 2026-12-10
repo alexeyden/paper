@@ -110,8 +110,7 @@ most 128 lines, and at most one sampled queued durable input.
 
 ## Publication
 
-The canonical repository is `alexeyden/paper`. Push the annotated tag at
-the commit verified by the Linux workflow. The tag workflow verifies the
-commit from a clean canonical clone and publishes the GitHub Release once
-all checks pass. The release entry records the tested commit, tag, URL and
-CI run.
+The canonical repository is `alexeyden/paper`. Verify the release commit
+from a clean clone using the Linux checks above. Push the annotated tag
+at that commit and publish the GitHub Release manually. Record the tested
+commit and tag in the release notes.

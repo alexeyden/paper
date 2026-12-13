@@ -681,6 +681,48 @@ impl App {
         }
     }
 
+    fn pane_status(&self) -> Option<(String, bool)> {
+        if !self.connected {
+            return None;
+        }
+        if self.transcript.question.is_some() {
+            return Some(("Waiting for your answer".into(), true));
+        }
+        if !self.busy() {
+            return None;
+        }
+        let text = if let Some(tool) = self.transcript.active_tool() {
+            let label = tool.label();
+            let detail = tool
+                .path
+                .as_deref()
+                .map(|path| {
+                    Path::new(path)
+                        .strip_prefix(&self.transcript.cwd)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or(path)
+                })
+                .or(tool.preview.as_deref());
+            detail.map_or_else(|| label.into(), |detail| format!("{label}: {detail}"))
+        } else if matches!(
+            self.turn,
+            Turn::Active {
+                cancelling: true,
+                ..
+            } | Turn::Pending { cancel: true, .. }
+        ) {
+            "Cancelling…".into()
+        } else {
+            self.transcript
+                .live_activity()
+                .unwrap_or("Thinking…")
+                .into()
+        };
+        Some((text, false))
+    }
+
     fn busy(&self) -> bool {
         !matches!(self.turn, Turn::Idle)
             || self.transcript.active.is_some()
@@ -2389,11 +2431,13 @@ impl App {
             self.caps,
             reanchor,
         );
-        if self.connected {
-            terminal.vstatus.update(self.tasks.items());
+        let title = if self.transcript.model.is_empty() {
+            "Paper"
         } else {
-            terminal.vstatus.clear();
-        }
+            &self.transcript.name
+        };
+        terminal.set_title(title)?;
+        terminal.vstatus.update(self.pane_status());
         terminal.send(packet)?;
         self.fill_after_jump();
         if advance > 0.0

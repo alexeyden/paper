@@ -1,97 +1,58 @@
-use crate::tasks;
-use paper_core::{
-    ids::MonitorId,
-    monitor::{Monitor, MonitorStatus},
-};
 use std::{
-    collections::HashMap,
     io,
     process::{Command, Stdio},
 };
 
+const KEY: &str = "paper.state";
+
 #[derive(Default)]
 pub(crate) struct Vstatus {
-    items: HashMap<MonitorId, Item>,
+    item: Option<(String, bool)>,
+    initialized: bool,
     unavailable: bool,
 }
 
-#[derive(PartialEq, Eq)]
-struct Item {
-    text: String,
-    status: MonitorStatus,
-    percent: Option<u8>,
-}
-
 impl Vstatus {
-    pub(crate) fn update(&mut self, tasks: &[Monitor]) {
-        if self.unavailable {
+    pub(crate) fn update(&mut self, item: Option<(String, bool)>) {
+        if self.unavailable || (self.initialized && self.item == item) {
             return;
         }
-        let next: HashMap<_, _> = tasks
-            .iter()
-            .filter(|task| {
-                task.task_status() == MonitorStatus::Running || self.items.contains_key(&task.id)
-            })
-            .map(|task| {
-                (
-                    task.id.clone(),
-                    Item {
-                        text: format!("{} · {}", task.name, tasks::label(task)),
-                        status: task.task_status(),
-                        percent: task.progress.and_then(|progress| progress.percent()),
-                    },
-                )
-            })
-            .collect();
-        for id in self.items.keys().filter(|id| !next.contains_key(*id)) {
-            let _ = command().args(["clear", "-k", &key(id)]).status();
-        }
-        for (id, item) in &next {
-            if self.items.get(id) == Some(item) {
-                continue;
-            }
-            let level = match item.status {
-                MonitorStatus::Failed => "error",
-                MonitorStatus::Cancelled | MonitorStatus::Interrupted => "warn",
-                _ => "info",
-            };
+        let result = if let Some((text, warning)) = &item {
+            let text: String = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(180)
+                .collect();
             let mut process = command();
-            process.args(["set", "-k", &key(id), "-l", level]);
-            if item.status == MonitorStatus::Running {
-                if let Some(percent) = item.percent {
-                    process.args(["-p", &percent.to_string()]);
-                } else {
-                    process.arg("--spin");
-                }
+            process.args([
+                "set",
+                "-k",
+                KEY,
+                "-l",
+                if *warning { "warn" } else { "info" },
+            ]);
+            if !warning {
+                process.arg("--spin");
             }
-            if process
-                .args(["--", &item.text])
-                .status()
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            {
-                self.unavailable = true;
-                return;
-            }
+            process.args(["--", &text]).status()
+        } else {
+            command().args(["clear", "-k", KEY]).status()
+        };
+        if result.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            self.unavailable = true;
         }
-        self.items = next;
+        self.initialized = true;
+        self.item = item;
     }
 
     pub(crate) fn clear(&mut self) {
-        if !self.items.is_empty() {
-            let _ = command()
-                .args(["clear", "--prefix", "-k", &prefix()])
-                .status();
-            self.items.clear();
+        if self.item.is_some() {
+            self.update(None);
         }
     }
-}
-
-fn prefix() -> String {
-    format!("paper.{}.task.", std::process::id())
-}
-
-fn key(id: &MonitorId) -> String {
-    format!("{}{}", prefix(), id.0)
 }
 
 fn command() -> Command {

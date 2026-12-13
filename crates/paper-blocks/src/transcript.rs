@@ -63,6 +63,7 @@ pub struct Transcript {
     pub sequence: u64,
     pub before: u64,
     pub cwd: String,
+    pub name: String,
     pub model: String,
     pub route: paper_core::route::Route,
     pub effort: paper_core::route::Effort,
@@ -95,6 +96,7 @@ pub struct Transcript {
 impl Transcript {
     pub fn new(session: SessionId) -> Self {
         Self {
+            name: session.0.clone(),
             session,
             sequence: 0,
             before: 0,
@@ -285,6 +287,7 @@ impl Transcript {
 
     pub fn metadata(&mut self, meta: &paper_core::session::SessionMeta) {
         self.cwd.clone_from(&meta.cwd);
+        self.name.clone_from(&meta.name);
         self.model.clone_from(&meta.model);
         self.route.clone_from(&meta.route);
         self.effort = meta.effort;
@@ -363,6 +366,19 @@ impl Transcript {
             .collect();
         self.prompts.retain(|id| self.active.as_ref() == Some(id));
         self.changed = (0..self.blocks.len()).collect();
+    }
+
+    pub fn active_tool(&self) -> Option<&ToolEntry> {
+        let location = self
+            .tools
+            .iter()
+            .filter(|((turn, _), _)| *turn == self.active)
+            .map(|(_, location)| location)
+            .max_by_key(|location| (location.block, location.call))?;
+        let Content::ToolGroup(group) = &self.blocks.get(location.block)?.content else {
+            return None;
+        };
+        group.calls.get(location.call)
     }
 
     pub fn live_activity(&self) -> Option<&'static str> {
@@ -803,10 +819,10 @@ impl Transcript {
                 }
             }
             Event::SessionArchive { archived } => self.archived = *archived,
+            Event::SessionMetadata { name, .. } => self.name.clone_from(name),
             Event::TodoChanged { .. }
             | Event::GoalRequestStarted { .. }
             | Event::QuestionContinued {}
-            | Event::SessionMetadata { .. }
             | Event::SessionForked(_)
             | Event::RoundCommitted { .. }
             | Event::OpenAiReplay { .. }

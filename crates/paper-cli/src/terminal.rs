@@ -16,8 +16,9 @@ use tokio::{
 const UNSUPPORTED: &str =
     "Interactive Paper requires a VGE terminal. Use paper -p PROMPT for headless output.";
 const TERMINAL_REPLY: &[u8] = b"\x1b_vge";
-const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[>9u";
-const LEAVE: &[u8] = b"\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h";
+const ENTER: &[u8] = b"\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[>9u";
+const LEAVE: &[u8] =
+    b"\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h\x1b]0;\x1b\\\x1b[23;0t";
 
 pub struct Terminal {
     pub(crate) vstatus: crate::vstatus::Vstatus,
@@ -26,6 +27,7 @@ pub struct Terminal {
     output: io::Stdout,
     prefix: String,
     enabled: bool,
+    title: String,
     replies: Replies,
 }
 
@@ -54,6 +56,7 @@ impl Terminal {
             output: io::stdout(),
             prefix,
             enabled: false,
+            title: String::new(),
             replies: Replies::default(),
         })
     }
@@ -76,6 +79,7 @@ impl Terminal {
         // Veter indexes the active text grid for hints. Preserve the shell
         // grid on the main screen while the graphics sheet is visible.
         self.enabled = true;
+        self.title.clear();
         self.write(ENTER)
     }
 
@@ -125,6 +129,19 @@ impl Terminal {
 
     pub fn pending_escape(&self) -> bool {
         self.replies.marker == 1 && self.replies.body.is_none()
+    }
+
+    pub fn set_title(&mut self, title: &str) -> io::Result<()> {
+        let title: String = title
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(200)
+            .collect();
+        if self.title != title {
+            self.write(format!("\x1b]0;{title}\x1b\\").as_bytes())?;
+            self.title = title;
+        }
+        Ok(())
     }
 
     pub fn send(&mut self, packet: Packet) -> io::Result<()> {

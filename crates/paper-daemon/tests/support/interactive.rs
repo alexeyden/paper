@@ -23,7 +23,15 @@ async fn interactive_peer_with_options(
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
     let listener = UnixListener::bind(env.socket()).unwrap();
     let mut command = env.command(cli_binary());
-    command.arg("--cwd").arg(&env.cwd);
+    command.arg("--cwd").arg(&env.cwd).env(
+        "PATH",
+        std::env::join_paths([
+            env._root.path().join("bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap(),
+    );
     let mut pty = pty::Pty::spawn(command, 80, 24);
     pty.probe_with_command_limit(b"A", commands).await;
     let (peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
@@ -212,6 +220,112 @@ async fn missing_ack_preserves_draft_and_late_ack_preserves_edits() {
     terminal
         .until("late acknowledgement", |pty| {
             pty.screen.text("sheet", "Thinking…") && pty.screen.text("chrome", "A draft edited")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn pane_title_and_activity_follow_the_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("vstatus");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> pane-status.log\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = env.cwd.join("pane-status.log");
+    let last_status = |suffix: &str| {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .last()
+            .is_some_and(|line| line.ends_with(suffix))
+    };
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    assert!(terminal.contains_raw(b"\x1b]0;ses_fixture\x1b\\"));
+    notify_fixture(
+        &mut peer,
+        2,
+        "session.metadata",
+        json!({
+            "name":"New pane name","provider":"deepseek"
+        }),
+    )
+    .await;
+    terminal
+        .until("pane title changes on rename", |pty| {
+            pty.contains_raw(b"\x1b]0;New pane name\x1b\\")
+        })
+        .await;
+    notify_fixture(&mut peer, 3, "turn.started", json!({})).await;
+    terminal
+        .until("thinking status", |_| {
+            last_status("set -k paper.state -l info --spin -- Thinking…")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        4,
+        "tool.started",
+        json!({
+            "call_id":"read","name":"fs.read","arguments":{"path":env.cwd.join("note.txt")}
+        }),
+    )
+    .await;
+    terminal
+        .until("tool replaces thinking status", |_| {
+            last_status("set -k paper.state -l info --spin -- Read: note.txt")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        5,
+        "tool.completed",
+        json!({
+            "call_id":"read","name":"fs.read","result":{"ok":true,"data":{}}
+        }),
+    )
+    .await;
+    terminal
+        .until("thinking resumes after the tool", |_| {
+            last_status("set -k paper.state -l info --spin -- Thinking…")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        6,
+        "question.waiting",
+        json!({
+            "version":1,"id":"q_fixture","questions":[{"prompt":"Proceed?","kind":"free_text"}],
+            "step":0,"completed":[],"remaining":[],
+            "asking":{"start_seq":6,"call":{"id":"ask","name":"ask.user","arguments":"{}"}}
+        }),
+    )
+    .await;
+    terminal
+        .until("a question replaces the spinner with a warning", |_| {
+            last_status("set -k paper.state -l warn -- Waiting for your answer")
+        })
+        .await;
+    notify_fixture(
+        &mut peer,
+        7,
+        "turn.completed",
+        json!({
+            "outcome":"success","interrupted":false
+        }),
+    )
+    .await;
+    terminal
+        .until("pane status clears after the turn", |_| {
+            last_status("clear -k paper.state")
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -1335,8 +1449,7 @@ async fn active_monitor_count_survives_reopen_and_clears_after_the_last_monitor(
 }
 
 #[tokio::test]
-async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
-    use std::os::unix::fs::PermissionsExt as _;
+async fn background_tasks_show_progress_and_terminal_status() {
     let cli = cli_binary();
     let env = Env::new();
     let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
@@ -1345,21 +1458,8 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
         .call("session.create", json!({"cwd":env.cwd,"name":"work"}))
         .await["result"]["session_id"]
         .clone();
-    let bin = env.cwd.join("bin");
-    fs::create_dir(&bin).unwrap();
-    let stub = bin.join("vstatus");
-    fs::write(
-        &stub,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$VSTATUS_LOG\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
-    let log = env.cwd.join("vstatus.log");
     let mut command = env.command(cli);
-    command
-        .args(["attach", "work"])
-        .env("PATH", &bin)
-        .env("VSTATUS_LOG", &log);
+    command.args(["attach", "work"]);
     let mut terminal = pty::Pty::spawn(command, 124, 36);
     terminal.probe(b"").await;
     terminal
@@ -1369,7 +1469,7 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
         "session_id":session,"action":"start","name":"Known download",
         "command":r#"printf '%s\n' 'PAPER_PROGRESS {"bytes":30,"total":100}'; echo known.log; while [ ! -f done-known ]; do sleep .05; done; printf '%s\n' 'PAPER_PROGRESS {"bytes":100,"total":100}'"#
     })).await["result"]["id"].as_str().unwrap().to_owned();
-    let unknown = rpc.call("shell.monitor", json!({
+    let _unknown = rpc.call("shell.monitor", json!({
         "session_id":session,"action":"start","name":"Unknown download",
         "command":r#"printf '%s\n' 'PAPER_PROGRESS {"bytes":42}'; echo unknown.log; while [ ! -f done-unknown ]; do sleep .05; done; exit 7"#
     })).await["result"]["id"].as_str().unwrap().to_owned();
@@ -1387,21 +1487,6 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
                 && pty.screen.text("chrome", "30%")
                 && pty.screen.text("chrome", "42 bytes")
                 && pty.screen.text("chrome", "Build job")
-        })
-        .await;
-    let indicator = |id: &str, content: &str| {
-        fs::read_to_string(&log)
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.contains(" set ") && line.contains(id))
-            .next_back()
-            .is_some_and(|line| line.contains(content))
-    };
-    terminal
-        .until("separate vstatus indicators", |_| {
-            indicator(&known, "-p 30")
-                && indicator(&unknown, "--spin")
-                && indicator(&build, "--spin")
         })
         .await;
     terminal.send(b"\x1b[B\x1b[B\r").await;
@@ -1427,24 +1512,10 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
             pty.screen.text("chrome", "Completed") && pty.screen.text("chrome", "42 bytes")
         })
         .await;
-    terminal
-        .until(
-            "completed vstatus item has no spinner or percentage argument",
-            |_| {
-                indicator(&known, "-l info -- Known download · Completed")
-                    && indicator(&unknown, "--spin")
-            },
-        )
-        .await;
     fs::write(env.cwd.join("done-unknown"), "").unwrap();
     terminal
         .until("failure status visible in list", |pty| {
             pty.screen.text("chrome", "Failed · exit 7")
-        })
-        .await;
-    terminal
-        .until("failure status visible through vstatus", |_| {
-            indicator(&unknown, "-l error -- Unknown download · Failed · exit 7")
         })
         .await;
     let cancel = rpc
@@ -1457,11 +1528,6 @@ async fn background_tasks_share_progress_and_terminal_status_with_vstatus() {
     terminal
         .until("cancelled task visible", |pty| {
             pty.screen.text("chrome", "Cancelled")
-        })
-        .await;
-    terminal
-        .until("cancelled vstatus task", |_| {
-            indicator(&build, "-l warn -- Build job · Cancelled")
         })
         .await;
     terminal.send(b"\x1b").await;

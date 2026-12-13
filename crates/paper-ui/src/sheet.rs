@@ -149,6 +149,10 @@ fn display_name(name: &str) -> &str {
 }
 
 impl ToolEntry {
+    pub fn label(&self) -> &str {
+        display_name(&self.name)
+    }
+
     pub fn heading(&self, index: usize) -> String {
         format!(
             "{}. {} · {}",

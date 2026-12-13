@@ -20,7 +20,7 @@ pub enum Key {
     PageDown,
     Ctrl(char),
     Alt(char),
-    Wheel(i32),
+    Wheel(i32, u16, u16),
     Click(u16, u16),
 }
 
@@ -144,8 +144,8 @@ fn csi(sequence: &[u8]) -> Option<Key> {
         let row = fields.next()?.ok()?.saturating_sub(1);
         return match button {
             0 => Some(Key::Click(col, row)),
-            64 => Some(Key::Wheel(-3)),
-            65 => Some(Key::Wheel(3)),
+            64 => Some(Key::Wheel(-3, col, row)),
+            65 => Some(Key::Wheel(3, col, row)),
             _ => None,
         };
     }

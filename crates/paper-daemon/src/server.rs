@@ -1330,6 +1330,7 @@ impl Connection {
                     after,
                     through,
                     cursor_token,
+                    trailing_images,
                 } = params(request.params)?;
                 if through <= after || through - after > rpc::HISTORY_PAGE {
                     return Err(RpcError::new(-32602, "Invalid history window"));
@@ -1338,6 +1339,7 @@ impl Connection {
                     after,
                     through,
                     token: cursor_token,
+                    trailing_images: trailing_images.unwrap_or(true),
                     reply,
                 })
                 .await
@@ -1809,6 +1811,7 @@ struct History {
     after: u64,
     through: u64,
     cursor_token: SessionId,
+    trailing_images: Option<bool>,
 }
 
 #[derive(Deserialize)]

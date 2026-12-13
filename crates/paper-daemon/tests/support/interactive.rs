@@ -767,6 +767,152 @@ async fn interactive_prompt_moves_by_character_word_and_line_with_a_centered_car
 }
 
 #[tokio::test]
+async fn contents_filters_headings_and_jumps_with_the_draft_intact() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let headings: String = (0..35)
+        .map(|index| format!("### Section {index:02}\n\n"))
+        .collect();
+    let filler = "Ordinary transcript line\n\n".repeat(45);
+    notify_fixture(
+        &mut peer,
+        2,
+        "user.prompt",
+        json!({"text":"Review the diff"}),
+    )
+    .await;
+    notify_fixture(
+        &mut peer,
+        3,
+        "text.delta",
+        json!({
+            "text": format!("# First response\n\n## Earlier heading\n\n{filler}")
+        }),
+    )
+    .await;
+    notify_fixture(
+        &mut peer,
+        4,
+        "tool.started",
+        json!({
+            "call_id":"call_fixture","name":"fs.read","arguments":{"path":"private-tool-label"}
+        }),
+    )
+    .await;
+    notify_fixture(
+        &mut peer,
+        5,
+        "text.delta",
+        json!({
+            "text": format!("Continuation\n\n{headings}### Exact destination\n\n{filler}End of response")
+        }),
+    )
+    .await;
+    terminal
+        .until("response tail", |pty| {
+            pty.screen.text("sheet", "End of response")
+        })
+        .await;
+    terminal.send(b"\x1b[<0;10;24M T").await;
+    terminal
+        .until("T remains part of the prompt draft", |pty| {
+            pty.screen.text("chrome", "A T")
+        })
+        .await;
+    terminal.send(b"\x14").await;
+    terminal
+        .until("contents open on the right", |pty| {
+            pty.screen
+                .element("sheet")
+                .is_some_and(|sheet| sheet.clip[0] < 80.0)
+                && pty.screen.element("chrome").is_some_and(|chrome| {
+                    chrome
+                        .commands
+                        .iter()
+                        .filter(|draw| {
+                            matches!(draw, pty::Draw::Text { text, .. }
+                        if text.trim_start_matches(['›', ' ']) == "First response")
+                        })
+                        .count()
+                        == 1
+                })
+                && pty.screen.text("chrome", "Earlier heading")
+                && pty.screen.text("chrome", "You: Review the diff")
+                && !pty.screen.text("chrome", "Exact destination")
+                && !pty.screen.text("chrome", "Continuation")
+                && !pty.screen.text("chrome", "private-tool-label")
+        })
+        .await;
+    terminal.send(b"\x1b[B").await;
+    terminal
+        .until("unselected request keeps its accent color", |pty| {
+            pty.screen.element("chrome").is_some_and(|chrome| {
+                chrome.commands.iter().any(|draw| {
+                    matches!(draw, pty::Draw::Text { text, color, .. }
+                if text == "  You: Review the diff" && *color == [53, 99, 94, 255])
+                })
+            })
+        })
+        .await;
+    terminal.send(b"\x1b[6~\x1b[6~").await;
+    terminal
+        .until("contents scrolls to later headings", |pty| {
+            pty.screen.text("chrome", "Exact destination")
+                && !pty.screen.text("chrome", "Earlier heading")
+        })
+        .await;
+    terminal.send(b"exact destination\x1b[A\x1b[B\r").await;
+    terminal
+        .until("selected heading at the sheet's reading edge", |pty| {
+            let heading = pty.screen.element("sheet").is_some_and(|sheet| {
+                sheet.commands.iter().any(|draw| {
+                    matches!(draw, pty::Draw::Text { at, text, .. }
+                if text == "Exact destination" && at[1].abs() < 0.1)
+                })
+            });
+            heading && !pty.screen.text("chrome", "Earlier heading")
+        })
+        .await;
+    terminal
+        .until("jump keeps contents open and preserves the draft", |pty| {
+            pty.screen
+                .element("sheet")
+                .is_some_and(|sheet| sheet.clip[0] < 80.0)
+                && pty.screen.text("chrome", "Overview")
+                && pty.screen.text("chrome", "A T")
+        })
+        .await;
+    terminal.send(b"\x1b[<65;10;12M").await;
+    terminal
+        .until("wheel over the sheet scrolls after selection", |pty| {
+            !pty.screen.text("sheet", "Exact destination")
+                && pty.screen.text("sheet", "Ordinary transcript line")
+                && pty.screen.text("chrome", "Overview")
+        })
+        .await;
+    terminal.send(b"\t\x15review the diff\r").await;
+    terminal
+        .until(
+            "Tab returns to contents and a request can be selected",
+            |pty| {
+                pty.screen.text("sheet", "Review the diff")
+                    && pty.screen.text("chrome", "You: Review the diff")
+            },
+        )
+        .await;
+    terminal.send(b"\x14").await;
+    terminal
+        .until("Ctrl+T closes contents", |pty| {
+            pty.screen
+                .element("sheet")
+                .is_some_and(|sheet| sheet.clip[0] == 80.0)
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_sheet_search_reveals_matches_and_preserves_the_draft() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
@@ -1372,6 +1518,18 @@ async fn fragmented_history_keeps_the_sheet_filled_on_attach_scroll_and_live_upd
                 },
             )
             .unwrap();
+        if i < 4 {
+            for _ in 0..if i == 0 { 43_000 } else { 384 } {
+                journal
+                    .append(
+                        turn.clone(),
+                        Event::ReasoningDelta {
+                            text: "thinking ".into(),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
         // Many provider deltas can occupy only a handful of screen rows.
         if i >= 40 {
             for _ in 0..160 {
@@ -1407,6 +1565,52 @@ async fn fragmented_history_keeps_the_sheet_filled_on_attach_scroll_and_live_upd
     terminal
         .until("context above the fragmented tail", |p| {
             p.screen.text("sheet", "Prompt 43") && p.screen.text("sheet", "Reply 44")
+        })
+        .await;
+    terminal.send(b"\x14\x1b[200~Prompt 00\x1b[201~").await;
+    terminal
+        .until(
+            "contents finds a user request in an earlier history window",
+            |pty| pty.screen.text("chrome", "› You: Prompt 00"),
+        )
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("contents jumps to the earlier request", |pty| {
+            pty.screen.text("sheet", "Prompt 00")
+        })
+        .await;
+    terminal.send(b"\x14").await;
+    terminal
+        .until("contents closed at the historical request", |pty| {
+            pty.screen.text("sheet", "Prompt 00")
+                && pty
+                    .screen
+                    .element("sheet")
+                    .is_some_and(|sheet| sheet.clip[0] == 100.0)
+        })
+        .await;
+    terminal
+        .until("later replies load without scrolling", |pty| {
+            pty.screen.text("sheet", "Prompt 00") && pty.screen.text("sheet", "Reply 02")
+        })
+        .await;
+    terminal.send(b"\x1b[<65;10;12M").await;
+    terminal
+        .until("one wheel step advances after closing contents", |pty| {
+            !pty.screen.text("sheet", "Prompt 00")
+                && pty.screen.element("sheet").is_some_and(|sheet| {
+                    sheet.commands.iter().any(|draw| {
+                        matches!(draw, pty::Draw::Text { text, .. }
+                if text.starts_with("Reply ") && text != "Reply 00")
+                    })
+                })
+        })
+        .await;
+    terminal.send(b"G\t").await;
+    terminal
+        .until("tail and prompt restored", |pty| {
+            pty.screen.text("sheet", "Reply 44") && pty.screen.text("chrome", "Write a prompt")
         })
         .await;
     terminal.send(b"continue\r").await;
@@ -2453,6 +2657,22 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
             pty::Draw::Text { text, scale, .. } if text == title && *scale < 1.0)));
     }
     assert!(!first.screen.text("sheet", "Recurring action"));
+    first.send(b"\x14").await;
+    first
+        .until("overview lists running monitors and schedules", |pty| {
+            pty.screen.text("chrome", "Overview")
+                && pty.screen.text("chrome", "Background")
+                && pty.screen.text("chrome", "unrelated monitor · Running")
+                && pty.screen.text("chrome", "Scheduled · One-time action")
+                && pty.screen.text("chrome", "Cron · Recurring action")
+        })
+        .await;
+    first.send(b"\x14").await;
+    first
+        .until("overview closed", |pty| {
+            !pty.screen.text("chrome", "Overview")
+        })
+        .await;
     first.send(b"/quit\r").await;
     verify_pty_exit(first).await;
 

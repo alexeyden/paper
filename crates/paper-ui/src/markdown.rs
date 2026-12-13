@@ -1,3 +1,4 @@
+use crate::sheet::ResponseOutline;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,6 +41,59 @@ pub fn parse(source: &str) -> Vec<Node> {
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
     );
     blocks(&mut events, None, 0)
+}
+
+pub(crate) fn outline(source: &str) -> ResponseOutline {
+    fn visit(nodes: Vec<Node>, outline: &mut ResponseOutline) {
+        for node in nodes {
+            let text = match node {
+                Node::Heading(level, text) => {
+                    let text = one_line(&plain(text));
+                    if outline.title.is_empty() && !text.is_empty() {
+                        outline.title_heading = Some(outline.headings.len());
+                    }
+                    outline.headings.push((level, text.clone()));
+                    text
+                }
+                Node::Paragraph(text) if outline.title.is_empty() => one_line(&plain(text)),
+                Node::Code { text, .. } if outline.title.is_empty() => one_line(&text),
+                Node::Table(rows) if outline.title.is_empty() => rows
+                    .into_iter()
+                    .next()
+                    .into_iter()
+                    .flatten()
+                    .map(plain)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                Node::Quote(nodes) => {
+                    visit(nodes, outline);
+                    continue;
+                }
+                Node::List(_, items) => {
+                    for item in items {
+                        visit(item, outline);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if outline.title.is_empty() {
+                outline.title = text;
+            }
+        }
+    }
+
+    fn one_line(text: &str) -> String {
+        text.lines()
+            .find(|line| !line.trim().is_empty())
+            .map_or_else(String::new, |line| {
+                line.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+    }
+
+    let mut outline = ResponseOutline::default();
+    visit(parse(source), &mut outline);
+    outline
 }
 
 pub(crate) fn first_code(source: &str) -> Option<String> {

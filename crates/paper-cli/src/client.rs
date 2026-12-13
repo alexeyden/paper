@@ -553,12 +553,14 @@ impl Client {
         token: &SessionId,
         after: u64,
         limit: u64,
+        trailing_images: bool,
     ) -> Result<HistoryPage> {
         let result = self
             .call(
                 "session.history",
                 json!({
                     "session_id":session, "cursor_token":token, "after":after, "through":limit,
+                    "trailing_images":trailing_images,
                 }),
             )
             .await?;

@@ -69,6 +69,7 @@ pub(crate) enum Command {
         after: u64,
         through: u64,
         token: SessionId,
+        trailing_images: bool,
         reply: Reply,
     },
     Resume(Reply),
@@ -565,6 +566,7 @@ impl Session {
                 after,
                 through,
                 token,
+                trailing_images,
                 reply,
             } => {
                 if self.failed || &token != self.stored.cursor_token() {
@@ -586,7 +588,7 @@ impl Session {
                                     .preferences_between(&id, after, end)
                                     .map_err(storage_error)?;
                                 page["preferences"] = json!(preferences);
-                                if end == through {
+                                if trailing_images && end == through {
                                     page["images"] = json!(Self::trailing_artifacts(&reader, end)?);
                                 }
                                 Ok(page)

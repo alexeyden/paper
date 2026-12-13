@@ -10,6 +10,7 @@ mod login;
 mod search;
 mod tasks;
 mod terminal;
+mod toc;
 mod vstatus;
 
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};

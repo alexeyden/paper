@@ -6,14 +6,19 @@ use crate::{
 use anyhow::{Context, Result};
 use paper_blocks::Transcript;
 use paper_core::{
-    event::Record,
+    event::{Event, Record},
     ids::{SessionId, TurnId},
     session::SessionMeta,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{BufRead, BufReader},
+    path::Path,
+    time::Duration,
+};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -341,50 +346,184 @@ pub async fn activity_start(session: SessionId, token: SessionId, before: u64) -
     .context("Timed out finding activity start")?
 }
 
+pub(crate) async fn contents(
+    session: SessionId,
+    token: SessionId,
+    through: u64,
+    progress: watch::Sender<u8>,
+) -> Result<Vec<crate::toc::Passage>> {
+    let local_session = session.clone();
+    let local_progress = progress.clone();
+    let local = tokio::task::spawn_blocking(move || {
+        index_local_contents(local_session, through, &local_progress)
+    })
+    .await?;
+    if let Ok(index) = local {
+        return Ok(index);
+    }
+    timeout(
+        Duration::from_secs(20),
+        index_remote_contents(session, token, through, &progress),
+    )
+    .await
+    .context("Timed out indexing earlier responses")?
+}
+
+fn index_local_contents(
+    session: SessionId,
+    through: u64,
+    progress: &watch::Sender<u8>,
+) -> Result<Vec<crate::toc::Passage>> {
+    let id = Path::new(&session.0);
+    anyhow::ensure!(id.file_name() == Some(id.as_os_str()), "Invalid session ID");
+    let path = paper_core::config::Paths::resolve()?
+        .state
+        .join("sessions")
+        .join(id)
+        .join("events.jsonl");
+    // Open the existing snapshot source read-only without holding the daemon's session lock.
+    let mut journal = BufReader::with_capacity(256 * 1024, std::fs::File::open(path)?);
+    let mut transcript = Transcript::new(session);
+    let mut passages = BTreeMap::new();
+    let mut line = Vec::new();
+    while transcript.sequence < through {
+        anyhow::ensure!(
+            journal.read_until(b'\n', &mut line)? > 0,
+            "Session journal ended early"
+        );
+        let mut record: Record = serde_json::from_slice(&line)?;
+        line.clear();
+        // Keep the passage boundary without retaining reasoning text in the projection.
+        if let Event::ReasoningDelta { text } = &mut record.event {
+            if !text.is_empty() {
+                text.clear();
+                text.push(' ');
+            }
+        }
+        record.hide_provider_state();
+        anyhow::ensure!(
+            record.session_id == transcript.session,
+            "Session journal changed"
+        );
+        transcript.apply(&record)?;
+        if transcript.sequence % 4096 == 0 || transcript.sequence == through {
+            index_contents_page(&mut passages, &mut transcript, through, progress)?;
+        }
+    }
+    Ok(passages.into_values().collect())
+}
+
+async fn index_remote_contents(
+    session: SessionId,
+    token: SessionId,
+    through: u64,
+    progress: &watch::Sender<u8>,
+) -> Result<Vec<crate::toc::Passage>> {
+    let mut client = handshake().await?;
+    let mut transcript = Transcript::new(session.clone());
+    let mut passages = BTreeMap::new();
+    while transcript.sequence < through {
+        let after = transcript.sequence;
+        let end = through.min(after.saturating_add(paper_core::rpc::HISTORY_PAGE));
+        let page = client
+            .history_page(&session, &token, after, end, false)
+            .await?;
+        for record in page.events {
+            transcript.apply(&record)?;
+        }
+        anyhow::ensure!(
+            transcript.sequence > after,
+            "Response index made no progress"
+        );
+        index_contents_page(&mut passages, &mut transcript, through, progress)?;
+    }
+    Ok(passages.into_values().collect())
+}
+
+fn index_contents_page(
+    passages: &mut BTreeMap<u64, crate::toc::Passage>,
+    transcript: &mut Transcript,
+    through: u64,
+    progress: &watch::Sender<u8>,
+) -> Result<()> {
+    anyhow::ensure!(!progress.is_closed(), "Contents panel closed");
+    crate::toc::Toc::collect(passages, transcript);
+    transcript.trim_before(transcript.sequence);
+    let percent = (transcript.sequence.saturating_mul(100) / through).min(100) as u8;
+    progress.send_if_modified(|previous| {
+        if percent > *previous {
+            *previous = percent;
+            true
+        } else {
+            false
+        }
+    });
+    Ok(())
+}
+
 pub async fn history(
     session: SessionId,
     token: SessionId,
     after: u64,
+    through: u64,
+    fill_until: Option<u64>,
+) -> Result<(Transcript, HashMap<String, bool>)> {
+    timeout(
+        Duration::from_secs(8),
+        read_history(
+            Transcript::starting_at(session, after),
+            token,
+            through,
+            fill_until,
+        ),
+    )
+    .await
+    .context("Timed out reading session history")?
+}
+
+pub(crate) async fn extend_history(
+    transcript: Transcript,
+    token: SessionId,
+    through: u64,
+) -> Result<(Transcript, HashMap<String, bool>)> {
+    read_history(transcript, token, through, None).await
+}
+
+async fn read_history(
+    mut transcript: Transcript,
+    token: SessionId,
     mut through: u64,
     fill_until: Option<u64>,
 ) -> Result<(Transcript, HashMap<String, bool>)> {
-    timeout(Duration::from_secs(8), async {
-        let mut client = handshake().await?;
-        let mut transcript = Transcript::starting_at(session.clone(), after);
-        let mut preferences = HashMap::new();
-        while transcript.sequence < through {
-            let page = client
-                .history_page(
-                    &session,
-                    &token,
-                    transcript.sequence,
-                    through.min(
-                        transcript
-                            .sequence
-                            .saturating_add(paper_core::rpc::HISTORY_PAGE),
-                    ),
-                )
-                .await?;
-            for record in page.events {
-                transcript.apply(&record)?;
-            }
-            for (first, source, path) in page.images {
-                transcript.image_artifact(first, &source, &path);
-            }
-            preferences.extend(page.preferences);
-            if transcript.sequence == through {
-                if let Some(end) = fill_until.filter(|&end| end > through) {
-                    let [cols, rows] = crate::terminal::Terminal::dimensions()?;
-                    if !fills_screen(&transcript, cols, rows, &preferences) {
-                        through = end.min(through.saturating_add(paper_core::rpc::HISTORY_WINDOW));
-                    }
+    let mut client = handshake().await?;
+    let session = transcript.session.clone();
+    let mut preferences = HashMap::new();
+    while transcript.sequence < through {
+        let after = transcript.sequence;
+        let page_end = through.min(after.saturating_add(paper_core::rpc::HISTORY_PAGE));
+        let page = timeout(
+            Duration::from_secs(8),
+            client.history_page(&session, &token, after, page_end, page_end == through),
+        )
+        .await
+        .context("Timed out reading a session history page")??;
+        for record in page.events {
+            transcript.apply(&record)?;
+        }
+        for (first, source, path) in page.images {
+            transcript.image_artifact(first, &source, &path);
+        }
+        preferences.extend(page.preferences);
+        if transcript.sequence == through {
+            if let Some(end) = fill_until.filter(|&end| end > through) {
+                let [cols, rows] = crate::terminal::Terminal::dimensions()?;
+                if !fills_screen(&transcript, cols, rows, &preferences) {
+                    through = end.min(through.saturating_add(paper_core::rpc::HISTORY_WINDOW));
                 }
             }
         }
-        Ok((transcript, preferences))
-    })
-    .await
-    .context("Timed out reading session history")?
+    }
+    Ok((transcript, preferences))
 }
 
 async fn list_agents(session: &SessionId, name: &str) -> Result<Value> {
@@ -510,7 +649,8 @@ async fn run(
                             if !client.account_status => continue,
                         Command::Operation { method, mut args } => {
                             args["session_id"] = json!(session);
-                            (method, args, Pending::Operation(method))
+                            let rpc_method = if method == "overview.schedules" { "schedule.list" } else { method };
+                            (rpc_method, args, Pending::Operation(method))
                         }
                         Command::Cancel(turn) => ("session.cancel", json!({"session_id":session,"turn_id":turn}), Pending::Cancel),
                         _ => unreachable!(),

@@ -100,6 +100,7 @@ pub struct Viewport {
     layouts: HashMap<usize, Cached>,
     choices: HashMap<BlockId, bool>,
     search: Option<(usize, Range<usize>)>,
+    jump: Option<(usize, Option<usize>)>,
     match_bounds: Vec<Rect>,
     pub counts: Counts,
 }
@@ -117,6 +118,7 @@ impl Default for Viewport {
             layouts: HashMap::new(),
             choices: HashMap::new(),
             search: None,
+            jump: None,
             match_bounds: Vec::new(),
             counts: Counts::default(),
         }
@@ -352,6 +354,10 @@ impl Viewport {
         })
     }
 
+    pub fn jump_to(&mut self, index: usize, heading: Option<usize>) {
+        self.jump = Some((index, heading));
+    }
+
     pub fn measure(
         &mut self,
         blocks: &[Block],
@@ -377,6 +383,23 @@ impl Viewport {
         }
         if blocks.is_empty() {
             return 0..0;
+        }
+        if let Some((index, heading)) = self.jump.take() {
+            if let Some(block) = blocks.get(index) {
+                self.build(index, block, geometry, theme, &image);
+                let layout = &self.layouts[&index].layout;
+                let row = heading
+                    .and_then(|heading| layout.heading_rows.get(heading))
+                    .copied()
+                    .unwrap_or(0.0);
+                self.follow = false;
+                self.anchor = Some(Anchor {
+                    id: block.id.clone(),
+                    index,
+                    inside: f64::from(row),
+                    from_bottom: None,
+                });
+            }
         }
         self.restore(blocks);
         self.match_bounds.clear();

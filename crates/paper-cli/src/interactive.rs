@@ -10,6 +10,7 @@ use crate::{
     search::Search,
     tasks::{self, Tasks},
     terminal::Terminal,
+    toc::{Target as TocTarget, Toc},
     Selection,
 };
 use anyhow::Result;
@@ -171,6 +172,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 }
                 if let Some(live) = &live {
                     app.refresh_account_status(live);
+                    app.refresh_overview_schedules(live);
                     if let Some(id) = app.tasks.refresh_id() {
                         app.inspect_task(live, id);
                     }
@@ -266,20 +268,41 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
             }
             _ = deadline(frame_due) => {
                 app.trim_history(dimensions[1]);
+                app.dirty = false;
                 app.frame(&mut terminal, dimensions, reanchor, &paths.state)?;
                 reanchor = false;
-                app.dirty = false;
                 frame_due = None;
             }
             changed = app.images.complete() => app.dirty |= changed,
+            _ = async {
+                if let Some(toc) = &mut app.toc {
+                    toc.complete().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => app.dirty |= app.toc_shown,
             (position, result) = app.history.complete() => {
+                let advance = std::mem::take(&mut app.history.advance);
                 match result {
                     Ok(Some((transcript, preferences, merged))) => {
+                        app.history_advance = advance;
                         app.replace_history(Some(transcript), position, merged);
                         app.apply_preferences(&preferences);
+                        match position {
+                            Position::Contents(target) => { app.jump_to_response(target); }
+                            Position::Later => {
+                                if let Some(target) = app.fill_jump {
+                                    app.jump_to_response(target);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     Ok(None) => {}
-                    Err(error) => app.notice = Some(format!("Could not load session history. {error:#}")),
+                    Err(error) => {
+                        app.fill_jump = None;
+                        app.notice = Some(format!("Could not load session history. {error:#}"));
+                    }
                 }
                 if let (Position::Match(direction), Some(search)) = (position, &mut app.search) {
                     search.land(direction);
@@ -386,7 +409,7 @@ impl Reader {
             Key::Down => 1.0,
             Key::PageUp => -(self.viewport.page() - 1.0).max(1.0),
             Key::PageDown => (self.viewport.page() - 1.0).max(1.0),
-            Key::Wheel(lines) => f64::from(lines),
+            Key::Wheel(lines, _, _) => f64::from(lines),
             Key::Home => -self.viewport.total(),
             Key::End => self.viewport.total(),
             _ => return false,
@@ -552,6 +575,8 @@ struct App {
     transcript: Transcript,
     tasks: Tasks,
     schedule_count: usize,
+    overview_schedules: Vec<String>,
+    overview_schedule_poll: Option<Instant>,
     history: History,
     composer: Composer,
     prompt_top: usize,
@@ -586,6 +611,11 @@ struct App {
     picker_notice: Option<String>,
     retry: Option<(SessionId, String)>,
     sheet_focus: bool,
+    toc: Option<Toc>,
+    toc_shown: bool,
+    toc_focus: bool,
+    history_advance: f64,
+    fill_jump: Option<TocTarget>,
     dirty: bool,
     interrupt: Option<Instant>,
     notice: Option<String>,
@@ -599,6 +629,8 @@ impl App {
             transcript,
             tasks: Tasks::default(),
             schedule_count: 0,
+            overview_schedules: Vec::new(),
+            overview_schedule_poll: None,
             history: History::default(),
             composer: Composer::default(),
             prompt_top: 0,
@@ -636,6 +668,11 @@ impl App {
             picker_notice: None,
             retry: None,
             sheet_focus: false,
+            toc: None,
+            toc_shown: false,
+            toc_focus: false,
+            history_advance: 0.0,
+            fill_jump: None,
             dirty: true,
             interrupt: None,
             notice: None,
@@ -693,6 +730,26 @@ impl App {
         self.notice
             .as_deref()
             .or_else(|| self.command_notice.as_ref().map(|(text, _)| text.as_str()))
+    }
+
+    fn refresh_overview_schedules(&mut self, live: &Live) {
+        if !self.toc_shown || !self.connected || self.schedule_count == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if self.overview_schedule_poll.is_some_and(|due| now < due) {
+            return;
+        }
+        if live
+            .send
+            .try_send(Command::Operation {
+                method: "overview.schedules",
+                args: json!({}),
+            })
+            .is_ok()
+        {
+            self.overview_schedule_poll = Some(now + Duration::from_secs(5));
+        }
     }
 
     fn disconnect(&mut self, message: impl Into<String>) {
@@ -778,6 +835,27 @@ impl App {
                     }
                 }
             }
+            Message::Operation("overview.schedules", result) => {
+                if let Ok(value) = result {
+                    self.overview_schedules = value["schedules"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|item| {
+                            let label = if item["cron"].is_string() {
+                                "Cron"
+                            } else {
+                                "Scheduled"
+                            };
+                            let prompt = str_field(item, "prompt")
+                                .lines()
+                                .find(|line| !line.trim().is_empty())
+                                .unwrap_or_default();
+                            format!("{label} · {}", prompt.trim())
+                        })
+                        .collect();
+                }
+            }
             Message::Operation(method, result) => {
                 if method == "agent.send" {
                     self.send_pending = false;
@@ -818,7 +896,14 @@ impl App {
                         self.viewport = Viewport::default();
                         self.reader = None;
                         self.search = None;
+                        self.overview_schedules.clear();
+                        self.overview_schedule_poll = None;
                         self.command_notice = None;
+                        self.toc = None;
+                        self.toc_shown = false;
+                        self.toc_focus = false;
+                        self.history_advance = 0.0;
+                        self.fill_jump = None;
                         self.preferences(&opened.preferences);
                         self.scrollbar_left = None;
                         self.turn = Turn::Idle;
@@ -920,7 +1005,13 @@ impl App {
                     {
                         self.notice = None;
                     }
-                    Event::ScheduleCount { count } => self.schedule_count = count,
+                    Event::ScheduleCount { count } => {
+                        self.schedule_count = count;
+                        self.overview_schedule_poll = None;
+                        if count == 0 {
+                            self.overview_schedules.clear();
+                        }
+                    }
                     Event::SessionArchive { archived: true } => self.schedule_count = 0,
                     _ => {}
                 }
@@ -1551,6 +1642,37 @@ impl App {
                 }
                 continue;
             };
+            if self.toc_shown {
+                if matches!(key, Key::Escape | Key::Ctrl('t'))
+                    || (self.toc_focus && key == Key::Ctrl('c'))
+                {
+                    self.toc_shown = false;
+                    self.toc_focus = false;
+                    continue;
+                }
+                let toc = self.toc.as_mut().expect("open contents panel");
+                let handle = match key {
+                    Key::Tab | Key::BackTab => {
+                        self.toc_focus = !self.toc_focus;
+                        self.sheet_focus = !self.toc_focus;
+                        continue;
+                    }
+                    Key::Click(col, row) => {
+                        self.toc_focus = toc.contains(col, row);
+                        self.toc_focus
+                    }
+                    Key::Wheel(_, col, row) => toc.contains(col, row),
+                    _ => self.toc_focus,
+                };
+                if handle {
+                    if let Some(target) = toc.key(key) {
+                        self.toc_focus = false;
+                        self.sheet_focus = true;
+                        self.select_contents(target);
+                    }
+                    continue;
+                }
+            }
             if self.tasks.panel.is_some() {
                 if let Some(id) = self.tasks.key(key) {
                     self.inspect_task(live, id);
@@ -1663,6 +1785,22 @@ impl App {
                 continue;
             }
             match key {
+                Key::Ctrl('t') => {
+                    if self
+                        .toc
+                        .as_ref()
+                        .is_none_or(|toc| !toc.covers(self.transcript.before))
+                    {
+                        self.toc = Some(Toc::new(self.history.contents(&self.transcript)));
+                    }
+                    if let Some(toc) = &mut self.toc {
+                        toc.update(&self.transcript);
+                    }
+                    self.toc_shown = true;
+                    self.overview_schedule_poll = None;
+                    self.refresh_overview_schedules(live);
+                    self.toc_focus = true;
+                }
                 Key::Ctrl('f') if self.sheet_focus => self.search = Some(Search::default()),
                 Key::Ctrl('c') => {
                     if self.interrupt.is_some_and(|until| Instant::now() <= until) {
@@ -1689,10 +1827,10 @@ impl App {
                         && !self.connecting
                         && self.turn.ack_deadline().is_none()
                         && self.composer.complete(Path::new(&self.transcript.cwd)) => {}
-                Key::Tab | Key::BackTab | Key::Ctrl('t') => {
+                Key::Tab | Key::BackTab => {
                     self.sheet_focus = !self.sheet_focus;
                 }
-                Key::Wheel(lines) => self.scroll(self.viewport.scroll() + f64::from(lines)),
+                Key::Wheel(lines, _, _) => self.scroll(self.viewport.scroll() + f64::from(lines)),
                 Key::Click(col, row) => self.click(col, row),
                 key if self.sheet_focus => self.sheet_key(key),
                 Key::Enter if self.submit(live) => return Ok(true),
@@ -1723,30 +1861,85 @@ impl App {
     }
 
     fn scroll(&mut self, offset: f64) {
+        self.fill_jump = None;
         let current = self.viewport.scroll();
         let page = self.viewport.page();
         let bottom = (self.viewport.total() - page).max(0.0);
-        if offset < current
-            && offset <= page * 2.0
-            && self.history.displaying(&self.transcript).before != 0
-        {
-            self.history.earlier(&self.transcript);
-        } else if offset > current
-            && offset >= bottom - page * 2.0
-            && self.history.window.is_some()
-            && !self.history.loading()
-        {
-            let latest = self.history.later(&self.transcript, page.ceil() as usize);
-            if offset > bottom && latest {
-                self.replace_history(None, Position::Anchor, None);
-                return;
+        if offset < current {
+            self.history.cancel_later();
+            self.history_advance = 0.0;
+            if offset <= page * 2.0 && self.history.displaying(&self.transcript).before != 0 {
+                self.history.earlier(&self.transcript);
+            }
+        } else if offset > current && offset >= bottom - page * 2.0 {
+            if let Some(window) = &self.history.window {
+                let next_response = self
+                    .toc
+                    .as_ref()
+                    .and_then(|toc| toc.next_response_after(window.sequence));
+                if !self.history.loading() {
+                    let anchor = window
+                        .blocks()
+                        .get(self.viewport.top())
+                        .map(|block| block.id.sequence);
+                    let latest = self.history.later(
+                        &self.transcript,
+                        page.ceil() as usize,
+                        next_response,
+                        anchor,
+                        false,
+                    );
+                    if offset > bottom && latest {
+                        self.replace_history(None, Position::Anchor, None);
+                        self.history_advance = offset - bottom;
+                        return;
+                    }
+                }
+                self.history
+                    .advance_when_loaded((offset - bottom).max(0.0), page);
             }
         }
         self.viewport
             .scroll_to(offset, self.history.displaying(&self.transcript).blocks());
     }
 
+    fn jump_to_response(&mut self, target: TocTarget) -> bool {
+        let window = self.history.displaying(&self.transcript);
+        if target.heading.is_some() && window.sequence < target.through {
+            return false;
+        }
+        if let Ok(index) = window
+            .blocks()
+            .binary_search_by_key(&target.sequence, |block| block.id.sequence)
+        {
+            self.viewport.jump_to(index, target.heading);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn select_contents(&mut self, target: TocTarget) {
+        self.history.cancel();
+        self.fill_jump = Some(target);
+        if self.jump_to_response(target) {
+            return;
+        }
+        if self
+            .transcript
+            .blocks()
+            .binary_search_by_key(&target.sequence, |block| block.id.sequence)
+            .is_ok()
+        {
+            self.replace_history(None, Position::Contents(target), None);
+            self.jump_to_response(target);
+        } else {
+            self.history.jump(&self.transcript, target);
+        }
+    }
+
     fn first_history(&mut self) {
+        self.fill_jump = None;
         if self.history.displaying(&self.transcript).before == 0 {
             self.history.cancel();
             self.scroll(0.0);
@@ -1756,12 +1949,44 @@ impl App {
     }
 
     fn last_history(&mut self) {
+        self.fill_jump = None;
         self.history.cancel();
         if self.history.window.is_some() {
             self.replace_history(None, Position::Last, None);
         } else {
             self.scroll(self.viewport.total());
         }
+    }
+
+    fn fill_after_jump(&mut self) {
+        if self.fill_jump.is_none() || self.history.loading() {
+            return;
+        }
+        let page = self.viewport.page();
+        let Some(window) = self.history.window.as_ref().filter(|window| {
+            window.sequence < self.transcript.sequence
+                && page > 0.0
+                && self.viewport.total() - self.viewport.scroll() < 2.0 * page
+        }) else {
+            self.fill_jump = None;
+            return;
+        };
+        let anchor = window
+            .blocks()
+            .get(self.viewport.top())
+            .map(|block| block.id.sequence);
+        let next_response = self
+            .toc
+            .as_ref()
+            .and_then(|toc| toc.next_response_after(window.sequence));
+        self.history.later(
+            &self.transcript,
+            page.ceil() as usize,
+            next_response,
+            anchor,
+            true,
+        );
+        self.dirty |= self.history.loading();
     }
 
     fn replace_history(
@@ -1782,7 +2007,7 @@ impl App {
         let blocks = self.history.displaying(&self.transcript).blocks();
         self.viewport.replace_window(
             blocks,
-            position == Position::Anchor,
+            matches!(position, Position::Anchor | Position::Later),
             position == Position::Last,
             merged,
         );
@@ -1949,7 +2174,23 @@ impl App {
         } else {
             Page::wide(cols, 0.0, self.caps.cell)
         };
-        let (_, editor_width) = prompt_column(page);
+        let sheet_cols = if self.toc_shown {
+            cols - Toc::width(cols)
+        } else {
+            cols
+        };
+        let mut sheet_page = if sheet_cols == cols {
+            page
+        } else if self.narrow {
+            Page::new(sheet_cols, page.height, self.narrow_width, page.cell)
+        } else {
+            Page::wide(sheet_cols, page.height, page.cell)
+        };
+        let editor_width = if self.setup.is_some() {
+            page.width - 2 * usize::from(page.width >= 3)
+        } else {
+            prompt_column(sheet_page).1
+        };
         let (editor, caret) = self.composer.rows(editor_width);
         let editor_height = editor
             .len()
@@ -1970,6 +2211,7 @@ impl App {
                 page.cell[1],
             )
         };
+        sheet_page.height = page.height;
         let activity = if self.connected
             && self.history.window.is_none()
             && self.busy()
@@ -2000,7 +2242,7 @@ impl App {
             self.transcript.blocks()
         };
         let geometry = Geometry {
-            width: page.width,
+            width: sheet_page.width,
             cell: page.cell,
         };
         let found = self.search.as_mut().and_then(|search| {
@@ -2009,7 +2251,7 @@ impl App {
             search.update(geometry, blocks, &changes, paged_search)
         });
         self.viewport.set_search(found, blocks);
-        let visible = self.viewport.measure(
+        let mut visible = self.viewport.measure(
             blocks,
             f64::from(page.height),
             geometry,
@@ -2017,19 +2259,60 @@ impl App {
             changes,
             |path| self.images.size(path),
         );
+        let advance = std::mem::take(&mut self.history_advance);
+        let requested_scroll = self.viewport.scroll() + advance;
+        if advance > 0.0 {
+            self.viewport.scroll_to(requested_scroll, blocks);
+            visible = self.viewport.measure(
+                blocks,
+                f64::from(page.height),
+                geometry,
+                self.theme,
+                [],
+                |path| self.images.size(path),
+            );
+        }
         if let Some((query, direction)) = self.search.as_mut().and_then(Search::take_seek) {
             self.history
                 .search(&self.transcript, query, direction, geometry);
         }
 
-        let chrome = self.chrome_commands(page, rows, editor_height, &editor, caret);
+        let mut chrome =
+            self.chrome_commands(page, sheet_page, rows, editor_height, &editor, caret);
+        if self.toc_shown {
+            let toc = self.toc.as_mut().expect("open contents panel");
+            toc.update(&self.transcript);
+            let budget = self
+                .caps
+                .commands
+                .saturating_mul(self.caps.elements - 1)
+                .saturating_sub(chrome.len());
+            let mut background: Vec<_> = self
+                .tasks
+                .items()
+                .iter()
+                .filter(|task| task.status == paper_core::monitor::MonitorStatus::Running)
+                .map(|task| format!("{} · {}", task.name, tasks::label(task)))
+                .collect();
+            if self.schedule_count > 0 {
+                background.extend(self.overview_schedules.iter().cloned());
+            }
+            chrome.extend(toc.draw(
+                cols,
+                page.height,
+                self.theme,
+                budget,
+                self.toc_focus,
+                &background,
+            ));
+        }
         let chrome = command_batches(chrome, self.caps, self.caps.elements - 1);
         let sheet_limit = self.caps.elements - chrome.len();
         let prefix = terminal.prefix().to_owned();
         let mut drawn = HashSet::new();
         let mut uploads = Vec::new();
         let painted = paint::sheet(
-            page,
+            sheet_page,
             self.theme,
             &self.viewport,
             visible,
@@ -2091,7 +2374,7 @@ impl App {
         self.sheet.update(
             &mut packet,
             &sheet_name,
-            [f32::from(cols), page.height],
+            [f32::from(sheet_cols), page.height],
             0,
             sheet,
             self.caps,
@@ -2112,12 +2395,22 @@ impl App {
             terminal.vstatus.clear();
         }
         terminal.send(packet)?;
+        self.fill_after_jump();
+        if advance > 0.0
+            && requested_scroll > self.viewport.scroll() + 0.01
+            && self.history.window.is_some()
+        {
+            // A new window can still fit on screen without adding enough room to scroll.
+            self.scroll(requested_scroll);
+            self.dirty = self.history.loading() || self.history_advance > 0.0;
+        }
         Ok(())
     }
 
     fn chrome_commands(
         &mut self,
         page: Page,
+        sheet_page: Page,
         rows: u16,
         editor_height: usize,
         editor: &[String],
@@ -2515,14 +2808,14 @@ impl App {
         let panel_y = snap_row((unpadded_top - PROMPT_PANEL_PADDING).max(0.0), page.cell[1]);
         let edit_y = (panel_y + PROMPT_PANEL_TOP_INSET).min(unpadded_top);
         let edit_height = editor_height as f32;
-        let (edit_left, edit_width) = prompt_box(page);
+        let (edit_left, edit_width) = prompt_box(sheet_page);
         let edit_span = edit_width as f32;
         let edit_right = edit_left + edit_span;
         let [pixel_x, pixel_y] = page.cell.map(|pixels| 1.0 / f32::from(pixels));
         let border_x = pixel_x.min(0.2);
         let border_y = pixel_y.min(0.2);
         // Cover the antialiased edge of the clipped sheet layer before drawing its shadow.
-        let mut shadow_page = page;
+        let mut shadow_page = sheet_page;
         if page.height > pixel_y {
             shadow_page.height -= pixel_y;
         }
@@ -2559,7 +2852,8 @@ impl App {
                 color: self.theme.scrollbar,
             },
         ]);
-        let (edit_x, edit_width) = prompt_column(page);
+        let (edit_x, edit_width) = prompt_column(sheet_page);
+        let (status_x, status_width) = prompt_column(page);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
                 "Prompt unconfirmed · Reconnecting…"
@@ -2641,9 +2935,14 @@ impl App {
             status
         };
         if rows >= 2 {
+            let status = if self.toc_shown {
+                format!("{status} · Tab Switch pane · Esc Close overview")
+            } else {
+                status
+            };
             commands.push(paint::text(
-                [edit_x, f32::from(rows - 1)],
-                layout::elide(&status, edit_width),
+                [status_x, f32::from(rows - 1)],
+                layout::elide(&status, status_width),
                 if !self.connected {
                     self.theme.error
                 } else if details.is_some() {
@@ -2686,7 +2985,11 @@ impl App {
                 ));
             }
         }
-        if !self.sheet_focus && self.turn.ack_deadline().is_none() && !self.connecting {
+        if !self.sheet_focus
+            && !self.toc_focus
+            && self.turn.ack_deadline().is_none()
+            && !self.connecting
+        {
             commands.push(paint_caret(
                 page,
                 self.theme,

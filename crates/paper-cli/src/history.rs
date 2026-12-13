@@ -1,4 +1,8 @@
-use crate::{live, search::Direction};
+use crate::{
+    live,
+    search::Direction,
+    toc::{IndexJob, Target},
+};
 use anyhow::Result;
 use paper_blocks::Transcript;
 use paper_core::{ids::SessionId, rpc::HISTORY_WINDOW};
@@ -8,16 +12,18 @@ use paper_ui::{
     sheet::BlockId,
 };
 use std::collections::HashMap;
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
 const OVERLAP: u64 = HISTORY_WINDOW / 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Position {
     Anchor,
+    Later,
     First,
     Last,
     Match(Direction),
+    Contents(Target),
 }
 
 type Loaded = (Transcript, HashMap<String, bool>, Option<BlockId>);
@@ -30,6 +36,7 @@ pub(crate) struct History {
     token: Option<SessionId>,
     job: Option<(Position, Job)>,
     pub(crate) trim_at: u64,
+    pub(crate) advance: f64,
 }
 
 impl History {
@@ -69,6 +76,7 @@ impl History {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.advance = 0.0;
         if let Some((_, job)) = self.job.take() {
             job.abort();
         }
@@ -115,7 +123,14 @@ impl History {
     }
 
     // Returns true when the latest window already contains the desired range.
-    pub(crate) fn later(&mut self, tail: &Transcript, rows: usize) -> bool {
+    pub(crate) fn later(
+        &mut self,
+        tail: &Transcript,
+        rows: usize,
+        next_response: Option<u64>,
+        anchor: Option<u64>,
+        prefetch: bool,
+    ) -> bool {
         let Some(window) = &self.window else {
             return false;
         };
@@ -126,22 +141,78 @@ impl History {
             .map_or(overlap, |block| {
                 overlap.min(block.id.sequence.saturating_sub(1))
             })
+            .min(anchor.map_or(u64::MAX, |sequence| sequence.saturating_sub(1)))
             .max(window.before);
-        if after >= tail.before || window.sequence == tail.sequence {
+        if window.sequence == tail.sequence || (!prefetch && after >= tail.before) {
             return true;
         }
-        self.request(
-            tail,
-            after,
-            (window.sequence + OVERLAP).min(tail.sequence),
-            Position::Anchor,
-        );
+        let through = next_response
+            .map_or_else(
+                || {
+                    window
+                        .sequence
+                        .saturating_add(paper_core::rpc::HISTORY_PAGE)
+                },
+                |sequence| sequence.saturating_add(OVERLAP),
+            )
+            .min(tail.sequence);
+        if let Some(token) = self.token.clone() {
+            let mut current = window.clone();
+            current.trim_before(after);
+            self.job = Some((
+                Position::Later,
+                tokio::spawn(async move {
+                    live::extend_history(current, token, through)
+                        .await
+                        .map(|(transcript, preferences)| Some((transcript, preferences, None)))
+                }),
+            ));
+        }
         false
+    }
+
+    pub(crate) fn cancel_later(&mut self) {
+        if matches!(self.job, Some((Position::Later, _))) {
+            self.cancel();
+        }
+    }
+
+    pub(crate) fn advance_when_loaded(&mut self, rows: f64, page: f64) {
+        if matches!(self.job, Some((Position::Later, _))) {
+            self.advance = (self.advance + rows).min(page);
+        }
     }
 
     pub(crate) fn first(&mut self, tail: &Transcript) {
         self.cancel();
         self.request(tail, 0, tail.sequence.min(HISTORY_WINDOW), Position::First);
+    }
+
+    pub(crate) fn contents(&self, tail: &Transcript) -> Option<IndexJob> {
+        if tail.before == 0 {
+            return None;
+        }
+        let token = self.token.clone()?;
+        let session = tail.session.clone();
+        let through = tail.sequence;
+        let (progress, updates) = watch::channel(0);
+        Some(IndexJob {
+            task: tokio::spawn(live::contents(session, token, through, progress)),
+            progress: updates,
+        })
+    }
+
+    pub(crate) fn jump(&mut self, tail: &Transcript, target: Target) {
+        self.cancel();
+        let through = target
+            .through
+            .max(target.sequence.saturating_add(HISTORY_WINDOW));
+        self.request(
+            tail,
+            target.sequence.saturating_sub(1),
+            through.min(tail.sequence),
+            Position::Contents(target),
+        );
     }
 
     pub(crate) fn search(

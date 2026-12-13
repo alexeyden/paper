@@ -34,12 +34,26 @@ pub enum Content {
     ToolGroup(ToolGroup),
 }
 
+#[derive(Default)]
+pub struct ResponseOutline {
+    pub title: String,
+    pub title_heading: Option<usize>,
+    pub headings: Vec<(u8, String)>,
+}
+
 impl Content {
     pub(crate) fn default_open(&self) -> bool {
         match self {
             Self::Disclosure { open, .. } => *open,
             Self::Activity { .. } | Self::ToolGroup(_) => false,
             _ => true,
+        }
+    }
+
+    pub fn response_outline(&self) -> Option<ResponseOutline> {
+        match self {
+            Self::Markdown(source) => Some(crate::markdown::outline(source)),
+            _ => None,
         }
     }
 

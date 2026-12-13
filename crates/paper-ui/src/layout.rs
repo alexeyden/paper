@@ -66,6 +66,7 @@ pub struct Layout {
     pub links: Vec<String>,
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
+    pub(crate) heading_rows: Vec<f32>,
     pub(crate) search: Option<TextMap>,
     short: Vec<usize>,
     tall: Vec<usize>,
@@ -118,6 +119,7 @@ impl Layout {
                 links: Vec::new(),
                 code: Vec::new(),
                 image_sizes: Vec::new(),
+                heading_rows: Vec::new(),
                 search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
                 short: Vec::new(),
                 tall: Vec::new(),
@@ -568,6 +570,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             match node {
                 Node::Paragraph(inlines) => self.inlines(inlines, x, width, 1.0, 0),
                 Node::Heading(level, text) => {
+                    self.laid.heading_rows.push(self.y);
                     let scale = [1.8, 1.55, 1.35, 1.22, 1.12, 1.0][usize::from(level - 1)];
                     self.inlines(text, x, width, scale, 1);
                 }

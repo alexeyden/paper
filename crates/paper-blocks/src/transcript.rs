@@ -148,6 +148,10 @@ impl Transcript {
         &self.blocks
     }
 
+    pub fn block_turn(&self, index: usize) -> Option<&TurnId> {
+        self.block_turns.get(index).and_then(Option::as_ref)
+    }
+
     /// Prepend an older history projection while retaining the current block
     /// identities used by viewport anchors and saved disclosure preferences.
     /// Returns the current block's identity when older content is merged into it.

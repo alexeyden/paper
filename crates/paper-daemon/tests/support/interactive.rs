@@ -219,10 +219,46 @@ async fn missing_ack_preserves_draft_and_late_ack_preserves_edits() {
 }
 
 #[tokio::test]
+async fn command_notice_expires_without_input() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    terminal.send(b"\x7f/effort high\r").await;
+    let request = expect_cli_request(&mut peer, "session.effort").await;
+    let response = rpc::response(
+        request["id"].clone(),
+        Err(paper_core::rpc::RpcError::new(
+            -32602,
+            "Effort changes require an idle session",
+        )),
+    );
+    peer.get_mut()
+        .write_all(format!("{response}\n").as_bytes())
+        .await
+        .unwrap();
+    terminal
+        .until("command error appears", |pty| {
+            pty.screen
+                .text("chrome", "Effort changes require an idle session")
+        })
+        .await;
+    terminal
+        .until("command error expires on its own", |pty| {
+            pty.screen.text("chrome", "Ready · deepseek-flash")
+                && !pty
+                    .screen
+                    .text("chrome", "Effort changes require an idle session")
+                && !pty.screen.text("chrome", "Ctrl+T Contents")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() {
     let env = Env::new();
-    let (mut terminal, _peer) = interactive_peer(&env).await;
-    terminal.send(b"\n0123456789abcdefghij").await;
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    terminal.send(b"\n0123456789abcdefghijklmn").await;
     let rows = |pty: &pty::Pty, draft: &[&str], status_y: f32, width: Option<usize>| {
         let Some(chrome) = pty.screen.element("chrome") else {
             return false;
@@ -248,13 +284,25 @@ async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() 
     };
     terminal
         .until("status below the multiline prompt", |pty| {
-            rows(pty, &["A", "0123456789abcdefghij"], 23.0, None)
+            rows(pty, &["A", "0123456789abcdefghijklmn"], 23.0, None)
+        })
+        .await;
+    notify_fixture(&mut peer, 2, "session.effort", json!("high")).await;
+    terminal
+        .until("live reasoning effort appears in the status", |pty| {
+            pty.screen.text("chrome", "effort high")
+        })
+        .await;
+    notify_fixture(&mut peer, 3, "session.effort", json!("default")).await;
+    terminal
+        .until("default effort appears after resetting", |pty| {
+            pty.screen.text("chrome", "effort default")
         })
         .await;
     terminal.resize(24, 10);
     terminal
         .until("prompt and status share their column after reflow", |pty| {
-            rows(pty, &["A", "0123456789ab", "cdefghij"], 9.0, Some(12))
+            rows(pty, &["A", "0123456789abcdefghij", "klmn"], 9.0, Some(20))
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -283,7 +331,7 @@ async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
         let top = bottom - height - padding;
         let border = draws.iter().any(|draw| {
             matches!(draw, pty::Draw::Rect([x, y, width, h])
-                if *x > 0.0 && *y == top && *width > 1.0 && *h == height)
+                if *x == 1.0 && *y == top && *width == 78.0 && *h == height)
         });
         let status = draws.iter().any(|draw| {
             matches!(draw, pty::Draw::Text { at, text, .. }

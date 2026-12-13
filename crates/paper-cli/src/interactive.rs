@@ -189,6 +189,10 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 if app.keys(keys.feed(&bytes, true), live.as_ref(), &mut terminal, &mut admission)? { return Ok(0); }
                 bytes.clear();
             }
+            _ = deadline(app.command_notice.as_ref().map(|(_, until)| *until)) => {
+                app.command_notice = None;
+                app.dirty = true;
+            }
             _ = deadline(app.interrupt) => {
                 app.interrupt = None;
                 app.dirty = true;
@@ -585,6 +589,7 @@ struct App {
     dirty: bool,
     interrupt: Option<Instant>,
     notice: Option<String>,
+    command_notice: Option<(String, Instant)>,
     models: Option<(Vec<paper_core::route::Selection>, usize)>,
 }
 
@@ -634,6 +639,7 @@ impl App {
             dirty: true,
             interrupt: None,
             notice: None,
+            command_notice: None,
             models: None,
         }
     }
@@ -676,6 +682,17 @@ impl App {
         if live.send.try_send(command).is_ok() {
             self.account_poll = Some((route.clone(), now + Duration::from_secs(60)));
         }
+    }
+
+    fn set_command_notice(&mut self, message: Option<String>) {
+        self.notice = None;
+        self.command_notice = message.map(|text| (text, Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn status_notice(&self) -> Option<&str> {
+        self.notice
+            .as_deref()
+            .or_else(|| self.command_notice.as_ref().map(|(text, _)| text.as_str()))
     }
 
     fn disconnect(&mut self, message: impl Into<String>) {
@@ -767,16 +784,18 @@ impl App {
                 }
                 match result {
                     Ok(value) => {
-                        self.notice = None;
+                        self.set_command_notice(None);
                         if method != "session.answer" {
                             self.show_operation(method, value);
+                            let message = self.notice.take();
+                            self.set_command_notice(message);
                         }
                     }
                     Err(error) => {
                         if let Some(answer) = &mut self.answer {
                             answer.pending = false;
                         }
-                        self.notice = Some(error.to_string());
+                        self.set_command_notice(Some(error.to_string()));
                     }
                 }
             }
@@ -799,6 +818,7 @@ impl App {
                         self.viewport = Viewport::default();
                         self.reader = None;
                         self.search = None;
+                        self.command_notice = None;
                         self.preferences(&opened.preferences);
                         self.scrollbar_left = None;
                         self.turn = Turn::Idle;
@@ -1319,7 +1339,7 @@ impl App {
                         self.sending = Some((self.composer.draft.clone(), operation));
                     }
                 } else {
-                    self.notice = Some("Add a message after the recipient".into())
+                    self.set_command_notice(Some("Add a message after the recipient".into()))
                 }
                 return false;
             }
@@ -1331,7 +1351,7 @@ impl App {
                     return false;
                 }
                 Some(Err(hint)) => {
-                    self.notice = Some(hint.into());
+                    self.set_command_notice(Some(hint.into()));
                     return false;
                 }
                 None => {}
@@ -1371,7 +1391,9 @@ impl App {
             }
             "/rename" if self.connected && !self.connecting => {
                 if argument.is_empty() {
-                    self.notice = Some("Enter /rename followed by a session name.".into());
+                    self.set_command_notice(Some(
+                        "Enter /rename followed by a session name.".into(),
+                    ));
                 } else if self.dispatch(
                     live,
                     Command::Operation {
@@ -1678,6 +1700,7 @@ impl App {
                 key if !self.connecting && self.turn.ack_deadline().is_none() => {
                     if self.connected {
                         self.notice = None;
+                        self.command_notice = None;
                     }
                     self.composer.edit(key);
                 }
@@ -2484,7 +2507,7 @@ impl App {
             let notice = if editor.pending {
                 "Sending answer…"
             } else {
-                self.notice.as_deref().unwrap_or(hint)
+                self.status_notice().unwrap_or(hint)
             };
             return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
         }
@@ -2492,7 +2515,9 @@ impl App {
         let panel_y = snap_row((unpadded_top - PROMPT_PANEL_PADDING).max(0.0), page.cell[1]);
         let edit_y = (panel_y + PROMPT_PANEL_TOP_INSET).min(unpadded_top);
         let edit_height = editor_height as f32;
-        let edit_right = page.x + page.width as f32;
+        let (edit_left, edit_width) = prompt_box(page);
+        let edit_span = edit_width as f32;
+        let edit_right = edit_left + edit_span;
         let [pixel_x, pixel_y] = page.cell.map(|pixels| 1.0 / f32::from(pixels));
         let border_x = pixel_x.min(0.2);
         let border_y = pixel_y.min(0.2);
@@ -2517,20 +2542,20 @@ impl App {
                 color: self.theme.rule,
             },
             Draw::Rect {
-                bounds: [page.x, edit_y, page.width as f32, edit_height],
+                bounds: [edit_left, edit_y, edit_span, edit_height],
                 color: self.theme.rule,
             },
             Draw::Rect {
                 bounds: [
-                    page.x + border_x,
+                    edit_left + border_x,
                     edit_y + border_y,
-                    page.width as f32 - 2.0 * border_x,
+                    edit_span - 2.0 * border_x,
                     edit_height - 2.0 * border_y,
                 ],
                 color: self.theme.paper,
             },
             Draw::Rect {
-                bounds: [page.x, edit_y, page.width as f32, border_y],
+                bounds: [edit_left, edit_y, edit_span, border_y],
                 color: self.theme.scrollbar,
             },
         ]);
@@ -2571,9 +2596,7 @@ impl App {
         let details = if self.history.loading() {
             Some("Loading session history…")
         } else {
-            self.notice
-                .as_deref()
-                .or(self.composer.completion.as_deref())
+            self.status_notice().or(self.composer.completion.as_deref())
         };
         let separator = if status.is_empty() { "" } else { " · " };
         let status = if self.interrupt.is_some() {
@@ -2581,14 +2604,22 @@ impl App {
         } else if let Some(details) = details {
             format!("{status}{separator}{details}")
         } else if !self.transcript.model.is_empty() {
-            let mut line = format!("{status}{separator}{}", self.transcript.model);
-            if let Some((_, summary)) = self
+            let mut line = format!(
+                "{status}{separator}{} · effort {}",
+                self.transcript.model,
+                self.transcript.effort.name(),
+            );
+            if let Some((route, summary)) = self
                 .account_status
                 .as_ref()
-                .filter(|(route, summary)| route == &self.transcript.route && !summary.is_empty())
+                .filter(|(route, _)| route == &self.transcript.route)
             {
-                line.push_str(" · ");
-                line.push_str(summary);
+                if !summary.is_empty() {
+                    line.push_str(" · ");
+                    line.push_str(summary);
+                } else if route.is_plan() {
+                    line.push_str(" · Limits unavailable");
+                }
             }
             if let Some(usage) = self.transcript.usage.as_ref().filter(|usage| {
                 usage.selection.as_ref().is_none_or(|selection| {
@@ -2913,9 +2944,16 @@ const PROMPT_PANEL_PADDING: f32 = 0.45;
 const PROMPT_PANEL_TOP_INSET: f32 = 0.2;
 const DIALOG_BODY_Y: f32 = 1.5;
 
+fn prompt_box(page: Page) -> (f32, usize) {
+    let columns = (page.columns as usize).max(1);
+    let margin = usize::from(columns >= 3);
+    (margin as f32, columns - 2 * margin)
+}
+
 fn prompt_column(page: Page) -> (f32, usize) {
-    let inset = usize::from(page.width >= 3);
-    (page.x + inset as f32, page.width - 2 * inset)
+    let (left, width) = prompt_box(page);
+    let inset = usize::from(width >= 3);
+    (left + inset as f32, width - 2 * inset)
 }
 
 fn paint_panel(page: Page, rows: u16, theme: Theme) -> Vec<Draw> {

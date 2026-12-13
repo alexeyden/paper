@@ -65,6 +65,7 @@ pub struct Transcript {
     pub cwd: String,
     pub model: String,
     pub route: paper_core::route::Route,
+    pub effort: paper_core::route::Effort,
     pub status: Status,
     pub archived: bool,
     pub active: Option<TurnId>,
@@ -100,6 +101,7 @@ impl Transcript {
             cwd: String::new(),
             model: String::new(),
             route: Default::default(),
+            effort: Default::default(),
             status: Status::Idle,
             archived: false,
             active: None,
@@ -281,6 +283,7 @@ impl Transcript {
         self.cwd.clone_from(&meta.cwd);
         self.model.clone_from(&meta.model);
         self.route.clone_from(&meta.route);
+        self.effort = meta.effort;
         self.archived = meta.archived;
     }
 
@@ -399,6 +402,7 @@ impl Transcript {
                 self.route.clone_from(&selection.route);
             }
             Event::SessionStatus { status } => self.status = *status,
+            Event::SessionEffort(effort) => self.effort = *effort,
             Event::PeerReceived(msg) => {
                 if !self.received.insert(msg.id.clone()) {
                     return Ok(());
@@ -799,7 +803,6 @@ impl Transcript {
             | Event::GoalRequestStarted { .. }
             | Event::QuestionContinued {}
             | Event::SessionMetadata { .. }
-            | Event::SessionEffort(_)
             | Event::SessionForked(_)
             | Event::RoundCommitted { .. }
             | Event::OpenAiReplay { .. }

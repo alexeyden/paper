@@ -59,9 +59,23 @@ paper daemon stop
 
 Set a name with `--name` at creation. `paper logs` emits sequenced JSONL records. Headless turns accept `text`, `json`, and `stream-json` output formats. Set `--cwd`, `--model`, or `--provider` when creating a session. Resume inherits those settings. `paper kill` cancels the turn and archives the session. An explicit resume reopens it. A daemon restart restores waiting questions and marks unfinished dispatched tools as outcome unknown.
 
-Set `context_window` and `compaction_threshold` under `[defaults]` to adjust when Paper summarizes older exchanges. The default window is 128K tokens, except `kimi/k3.1-pro`, which defaults to 1M. Use `[defaults.model_context_windows]` for per-model overrides. Summaries live in `memory.md` alongside the original journal.
+Paper summarizes older exchanges in two situations. Both keep the original journal and save summaries in `memory.md`.
 
-Compaction runs during a turn when the context approaches the threshold, including during a long single turn: older committed tool rounds are summarized while the current round stays intact. Paper also compacts in the background when a turn ends and the session is idle, so the next turn starts from the summarized context. Disable that with `idle_compaction = false` under `[defaults]`.
+- **During a turn**, Paper compacts when estimated context exceeds `compaction_threshold` (70% of the model window by default). This can summarize older tool rounds during a long turn while preserving the current round.
+- **While idle**, Paper schedules a background summary if a turn ends with at least 200,000 estimated context tokens and there are older exchanges to summarize. It waits one hour from the end of the turn and keeps the newest committed round intact. A new turn cancels the wait or an in-progress summary. Reading the sheet leaves the timer alone. Stopping the daemon cancels pending timers. The delay is independent of provider cache expiry.
+
+The following example shows the defaults in `config.toml`.
+
+```toml
+[defaults]
+context_window = 128000
+compaction_threshold = 0.7
+idle_compaction = true
+idle_compaction_min_tokens = 200000
+idle_compaction_delay_secs = 3600
+```
+
+The standard 128K window is below the default idle minimum. To enable idle summaries for that window, try `idle_compaction_min_tokens = 60000`. The `kimi/k3.1-pro` model defaults to a 1M window. Use `[defaults.model_context_windows]` for per-model window overrides. Set `idle_compaction_delay_secs = 0` to start as soon as an eligible turn finishes, or `idle_compaction = false` to disable background summaries.
 
 A turn has no round limit by default. Set `defaults.max_steps` to a positive number to cap the number of model rounds. Spawned agents keep a 50-round cap so they always reserve a round for their final report.
 
@@ -82,6 +96,9 @@ output are terminals. Use `paper config get KEY` and
 | `defaults.max_steps` | Non-negative integer; `0` removes the round limit | Daemon restart |
 | `defaults.context_window` | Positive integer | Daemon restart |
 | `defaults.compaction_threshold` | Number between 0 and 1, exclusive | Daemon restart |
+| `defaults.idle_compaction` | `true` or `false` | Daemon restart |
+| `defaults.idle_compaction_min_tokens` | Positive integer | Daemon restart |
+| `defaults.idle_compaction_delay_secs` | Non-negative integer | Daemon restart |
 | `providers.openai.auth` | `api_key` or `chatgpt_plan` | Daemon restart |
 
 New defaults apply when creating sessions. Existing sessions keep their saved

@@ -130,6 +130,7 @@ pub(crate) enum Command {
         ack: oneshot::Sender<Result<u64, ()>>,
     },
     Compacted {
+        cancel: CancellationToken,
         token: SessionId,
         model: String,
         through: u64,
@@ -305,6 +306,7 @@ pub(crate) struct Session {
     pub(super) catalog: Arc<Mutex<Catalog>>,
     subscribers: Vec<Subscriber>,
     active: Option<Active>,
+    compact_at: Option<tokio::time::Instant>,
     idle_compaction: Option<CancellationToken>,
     close: Vec<Reply>,
     failed: bool,
@@ -394,6 +396,7 @@ impl Session {
             catalog,
             subscribers: Vec::new(),
             active: None,
+            compact_at: None,
             idle_compaction: None,
             close: Vec::new(),
             failed: false,
@@ -437,6 +440,7 @@ impl Session {
                                     } else {
                                         registry.insert(id, SessionEntry::Failed);
                                     }
+                                    self.cancel_idle_compaction();
                                     drop(self);
                                     drop(registry);
                                     if result.is_ok() {
@@ -452,7 +456,15 @@ impl Session {
                         self.handle(command, &weak, shutting_down, &background);
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                     }
-                    _ = &mut idle, if self.active.is_none() => {
+                    _ = async {
+                        if let Some(at) = self.compact_at {
+                            tokio::time::sleep_until(at).await;
+                        }
+                    }, if self.compact_at.is_some() => {
+                        self.compact_at = None;
+                        self.start_idle_compaction(&weak, &background);
+                    }
+                    _ = &mut idle, if self.active.is_none() && self.compact_at.is_none() => {
                         let Some(registry) = registry.upgrade() else { break };
                         let mut registry = registry.lock().expect("session registry");
                         // The registry serializes activation with closing the old writer.
@@ -472,6 +484,7 @@ impl Session {
                     }
                 }
             }
+            self.cancel_idle_compaction();
         });
         tx
     }
@@ -647,7 +660,6 @@ impl Session {
                 submission,
                 reply,
             } => {
-                self.cancel_idle_compaction();
                 let result = sender
                     .upgrade()
                     .filter(|_| !shutting_down)
@@ -658,7 +670,6 @@ impl Session {
                 let _ = reply.send(result);
             }
             Command::Input(input, reply) => {
-                self.cancel_idle_compaction();
                 let result = sender
                     .upgrade()
                     .filter(|_| !shutting_down)
@@ -827,12 +838,16 @@ impl Session {
                 let _ = ack.send(result);
             }
             Command::Compacted {
+                cancel,
                 token,
                 model,
                 through,
                 summary,
                 usage,
             } => {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 self.idle_compaction = None;
                 if self.active.is_none()
                     && !self.failed
@@ -883,7 +898,9 @@ impl Session {
                     }
                 }
                 self.settings.dispatch.notify_one();
-                self.start_idle_compaction(sender, background);
+                if !shutting_down && self.close.is_empty() {
+                    self.schedule_idle_compaction();
+                }
                 if !self.close.is_empty() {
                     let result = self.archive(true);
                     for reply in self.close.drain(..) {
@@ -904,13 +921,52 @@ impl Session {
     }
 
     fn cancel_idle_compaction(&mut self) {
+        self.compact_at = None;
         if let Some(cancel) = self.idle_compaction.take() {
             cancel.cancel();
         }
     }
 
-    /// Summarize older completed exchanges while the session is idle, so the
-    /// next turn starts from the compacted context instead of compacting first.
+    // Only keep eligible session writers alive past IDLE_TIMEOUT. Leave the
+    // exchanges on disk during the wait, and ignore attachment/status traffic.
+    fn schedule_idle_compaction(&mut self) {
+        let limits = &self.settings.context;
+        if self.failed
+            || self.stored.meta.archived
+            || !limits.idle_compaction
+            || limits.window(&self.stored.meta.model) < limits.idle_compaction_min_tokens
+        {
+            return;
+        }
+        // Stored::history replays only records after the last summary.
+        let Ok(history) = self.stored.history() else {
+            return;
+        };
+        if history.exchanges.len() < 2 {
+            return;
+        }
+        let ratio = history.prompt_ratio.unwrap_or(0.25).clamp(0.05, 2.0);
+        let fixed = serde_json::to_vec(&paper_tools::definitions()).map_or(0, |tools| tools.len())
+            + 8 * 1024;
+        let memory = history
+            .memory
+            .as_ref()
+            .map_or(0, |memory| memory.summary.len());
+        let exchanges: usize = history
+            .exchanges
+            .iter()
+            .filter_map(|(_, messages)| serde_json::to_vec(messages).ok())
+            .map(|encoded| encoded.len())
+            .sum();
+        let tokens = ((fixed + memory + exchanges) as f64 * ratio).ceil() as usize;
+        if tokens >= limits.idle_compaction_min_tokens {
+            self.compact_at = Some(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(u64::from(limits.idle_compaction_delay_secs)),
+            );
+        }
+    }
+
     fn start_idle_compaction(
         &mut self,
         sender: &mpsc::WeakSender<Command>,
@@ -924,7 +980,10 @@ impl Session {
         {
             return;
         }
-        let Some(candidate) = self.idle_compaction_candidate() else {
+        let window = self.settings.context.window(&self.stored.meta.model);
+        let max_tokens = (window / 4).clamp(32, 4096);
+        let Some(candidate) = self.idle_compaction_candidate(window.saturating_sub(max_tokens))
+        else {
             return;
         };
         let Some(sender) = sender.upgrade() else {
@@ -943,9 +1002,6 @@ impl Session {
             .flatten()
             .cloned();
         let redactor = self.settings.redactor.clone();
-        let threshold = (self.settings.context.window(&model) as f64
-            * self.settings.context.compaction_threshold) as usize;
-        let max_tokens = threshold.saturating_div(4).clamp(32, 4096);
         let cancel = CancellationToken::new();
         self.idle_compaction = Some(cancel.clone());
         background.spawn(async move {
@@ -1011,6 +1067,7 @@ impl Session {
             }
             let _ = sender
                 .send(Command::Compacted {
+                    cancel,
                     token,
                     model,
                     through: candidate.through,
@@ -1021,41 +1078,21 @@ impl Session {
         });
     }
 
-    fn idle_compaction_candidate(&self) -> Option<IdleCompaction> {
+    fn idle_compaction_candidate(&self, input_budget: usize) -> Option<IdleCompaction> {
         let history = self.stored.history().ok()?;
-        let covered = history.memory.as_ref().map_or(0, |memory| memory.through);
-        let first = history
-            .exchanges
-            .partition_point(|(seq, _)| *seq <= covered);
-        // Retain the newest committed chunk; require an older one to compact.
-        if history.exchanges.len() <= first + 1 {
-            return None;
-        }
-        let end = history.exchanges.len() - 1;
+        // Keep the newest committed chunk verbatim.
+        let (_, older) = history.exchanges.split_last()?;
         let ratio = history.prompt_ratio.unwrap_or(0.25).clamp(0.05, 2.0);
-        let threshold = (self.settings.context.window(&self.stored.meta.model) as f64
-            * self.settings.context.compaction_threshold) as usize;
-        let estimate = |bytes: usize| (bytes as f64 * ratio).ceil() as usize;
-        let fixed = serde_json::to_vec(&paper_tools::definitions())
-            .map_or(0, |tools| tools.len())
-            .saturating_add(8 * 1024);
-        let mut bytes = history
-            .memory
-            .as_ref()
-            .map_or(0, |memory| memory.summary.len());
-        let whole: usize = history.exchanges[first..]
-            .iter()
-            .filter_map(|(_, messages)| serde_json::to_vec(messages).ok())
-            .map(|encoded| encoded.len())
-            .sum();
-        if estimate(bytes + whole + fixed) <= threshold {
-            return None;
-        }
+        let mut bytes = SUMMARY_INSTRUCTIONS.len()
+            + history
+                .memory
+                .as_ref()
+                .map_or(0, |memory| memory.summary.len());
         let mut compact = Vec::new();
         let mut through = None;
-        for (seq, messages) in &history.exchanges[first..end] {
+        for (seq, messages) in older {
             let encoded = serde_json::to_vec(messages).ok()?;
-            if estimate(bytes + encoded.len()) > threshold {
+            if ((bytes + encoded.len()) as f64 * ratio).ceil() as usize > input_budget {
                 break;
             }
             bytes += encoded.len();
@@ -1408,6 +1445,7 @@ impl Session {
         goal: Option<paper_core::ids::GoalId>,
         sender: mpsc::Sender<Command>,
     ) -> Worker {
+        self.cancel_idle_compaction();
         let cancel = CancellationToken::new();
         self.active = Some(Active {
             id: id.clone(),
@@ -1589,6 +1627,12 @@ impl Session {
     pub(super) fn append(&mut self, id: Option<TurnId>, event: Event) -> Result<Record, RpcError> {
         if self.failed {
             return Err(storage_error("previous write failed"));
+        }
+        if matches!(
+            event,
+            Event::SessionSelection(_) | Event::SessionArchive { archived: true }
+        ) {
+            self.cancel_idle_compaction();
         }
         let barrier = matches!(
             event,

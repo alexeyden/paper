@@ -175,6 +175,8 @@ pub struct ContextLimits {
     pub compaction_threshold: f64,
     pub model_context_windows: HashMap<String, usize>,
     pub idle_compaction: bool,
+    pub idle_compaction_min_tokens: usize,
+    pub idle_compaction_delay_secs: u32,
 }
 
 impl Default for ContextLimits {
@@ -184,6 +186,8 @@ impl Default for ContextLimits {
             compaction_threshold: 0.7,
             model_context_windows: HashMap::new(),
             idle_compaction: true,
+            idle_compaction_min_tokens: 200_000,
+            idle_compaction_delay_secs: 3600,
         }
     }
 }
@@ -212,6 +216,10 @@ impl ContextLimits {
         ensure!(
             self.compaction_threshold > 0.0 && self.compaction_threshold < 1.0,
             "compaction_threshold must be between zero and one"
+        );
+        ensure!(
+            self.idle_compaction_min_tokens > 0,
+            "idle_compaction_min_tokens must be positive"
         );
         Ok(())
     }
@@ -472,6 +480,9 @@ pub enum ConfigKey {
     MaxSteps,
     ContextWindow,
     CompactionThreshold,
+    IdleCompaction,
+    IdleCompactionMinTokens,
+    IdleCompactionDelaySecs,
     OpenAiBilling,
     Theme,
     ContentWidth,
@@ -484,6 +495,9 @@ impl ConfigKey {
             "defaults.max_steps" => Self::MaxSteps,
             "defaults.context_window" => Self::ContextWindow,
             "defaults.compaction_threshold" => Self::CompactionThreshold,
+            "defaults.idle_compaction" => Self::IdleCompaction,
+            "defaults.idle_compaction_min_tokens" => Self::IdleCompactionMinTokens,
+            "defaults.idle_compaction_delay_secs" => Self::IdleCompactionDelaySecs,
             "providers.openai.auth" => Self::OpenAiBilling,
             "ui.theme" => Self::Theme,
             "ui.content_width" => Self::ContentWidth,
@@ -497,6 +511,13 @@ impl ConfigKey {
             Self::MaxSteps => json!(config.defaults.max_steps),
             Self::ContextWindow => json!(config.defaults.context.context_window),
             Self::CompactionThreshold => json!(config.defaults.context.compaction_threshold),
+            Self::IdleCompaction => json!(config.defaults.context.idle_compaction),
+            Self::IdleCompactionMinTokens => {
+                json!(config.defaults.context.idle_compaction_min_tokens)
+            }
+            Self::IdleCompactionDelaySecs => {
+                json!(config.defaults.context.idle_compaction_delay_secs)
+            }
             Self::OpenAiBilling => json!(config.providers.openai.auth),
             Self::Theme => json!(match config.ui.theme {
                 Theme::Light => "light",
@@ -550,6 +571,22 @@ impl ConfigKey {
                 section(document.as_table_mut(), "defaults")?.insert(
                     "compaction_threshold",
                     toml_edit::value(raw.as_f64().context("Expected a number")?),
+                );
+            }
+            Self::IdleCompaction => {
+                section(document.as_table_mut(), "defaults")?.insert(
+                    "idle_compaction",
+                    toml_edit::value(raw.as_bool().context("Expected a boolean")?),
+                );
+            }
+            Self::IdleCompactionMinTokens => {
+                section(document.as_table_mut(), "defaults")?
+                    .insert("idle_compaction_min_tokens", toml_edit::value(integer()?));
+            }
+            Self::IdleCompactionDelaySecs => {
+                section(document.as_table_mut(), "defaults")?.insert(
+                    "idle_compaction_delay_secs",
+                    toml_edit::value(non_negative()?),
                 );
             }
             Self::OpenAiBilling => {

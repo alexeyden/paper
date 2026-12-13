@@ -418,6 +418,35 @@ async fn plain_terminal_and_config_diagnostics() {
         .get("error")
         .is_some());
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    for (key, default, value) in [
+        ("defaults.idle_compaction", json!(true), json!(false)),
+        (
+            "defaults.idle_compaction_min_tokens",
+            json!(200000),
+            json!(50000),
+        ),
+        ("defaults.idle_compaction_delay_secs", json!(3600), json!(0)),
+    ] {
+        assert_eq!(
+            a.call("config.get", json!({"key":key})).await["result"]["value"],
+            default
+        );
+        let set = a
+            .call("config.set", json!({"key":key, "value":value}))
+            .await;
+        assert_eq!(set["result"]["value"], value);
+        assert_eq!(set["result"]["takes_effect"], "daemon_restart");
+    }
+    for (key, value) in [
+        ("defaults.idle_compaction_min_tokens", 0),
+        ("defaults.idle_compaction_delay_secs", -1),
+    ] {
+        assert!(a
+            .call("config.set", json!({"key":key, "value":value}))
+            .await
+            .get("error")
+            .is_some());
+    }
     let unlimited = a
         .call("config.set", json!({"key":"defaults.max_steps","value":0}))
         .await;

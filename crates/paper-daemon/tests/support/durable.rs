@@ -1050,11 +1050,6 @@ async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
     let env = Env::new();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = Arc::new(SummarizingProvider { seen: seen.clone() });
-    let registry_tokens = serde_json::to_vec(&paper_tools::definitions())
-        .unwrap()
-        .len()
-        / 4;
-    let context_window = registry_tokens + 2200;
     let server = Server::bind_with_context(
         &env.socket(),
         env.paper_state(),
@@ -1063,8 +1058,9 @@ async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
         10,
         vec![],
         paper_core::config::ContextLimits {
-            context_window,
-            compaction_threshold: (registry_tokens + 1200) as f64 / context_window as f64,
+            // Reach the idle minimum well before active compaction at 70%.
+            idle_compaction_min_tokens: 1000,
+            idle_compaction_delay_secs: 2,
             ..Default::default()
         },
     )
@@ -1076,6 +1072,20 @@ async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
     let second = format!("recent exchange {}", "y".repeat(3000));
     success(&run_cli(&env, &["-p", &first, "--name", "idle-compact"]).await);
     success(&run_cli(&env, &["-p", &second, "--resume", "idle-compact"]).await);
+    // A detached session normally releases its writer after one second.
+    sleep(Duration::from_millis(1100)).await;
+    assert!(!seen.lock().unwrap().iter().any(|(summary, _)| *summary));
+    let restarted = tokio::time::Instant::now();
+    success(&run_cli(&env, &["-p", "newest prompt", "--resume", "idle-compact"]).await);
+    // Leave the session detached until the summary request actually starts.
+    timeout(Duration::from_secs(5), async {
+        while !seen.lock().unwrap().iter().any(|(summary, _)| *summary) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(restarted.elapsed() >= Duration::from_secs(2));
     let mut client = RpcClient::connect(&env.socket()).await;
     let id = client
         .call("session.resolve", json!({"session_id":"idle-compact"}))
@@ -1088,6 +1098,12 @@ async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
             .iter()
             .find(|event| event["type"] == "context.compacted")
         {
+            let requests = seen.lock().unwrap();
+            let summaries: Vec<_> = requests.iter().filter(|(summary, _)| *summary).collect();
+            assert_eq!(summaries.len(), 1);
+            let input = summaries[0].1.to_string();
+            assert!(input.contains("first exchange") && input.contains("recent exchange"));
+            assert!(!input.contains("newest prompt"));
             let through = summary["data"]["through_seq"].as_u64().unwrap();
             let through_kind = events[through as usize - 1]["type"].as_str().unwrap();
             assert!(
@@ -1103,8 +1119,44 @@ async fn idle_compaction_summarizes_completed_turns_without_a_new_prompt() {
         );
         sleep(Duration::from_millis(50)).await;
     }
+    // An eligible session with a new timer should not delay daemon shutdown.
+    success(&run_cli(&env, &["-p", "one more prompt", "--resume", "idle-compact"]).await);
+    shutdown.cancel();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn idle_compaction_skips_short_sessions() {
+    let env = Env::new();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = Arc::new(SummarizingProvider { seen: seen.clone() });
+    let server = Server::bind_with_context(
+        &env.socket(),
+        env.paper_state(),
+        "deepseek-flash".into(),
+        provider,
+        10,
+        vec![],
+        paper_core::config::ContextLimits {
+            idle_compaction_min_tokens: 60_000,
+            idle_compaction_delay_secs: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.serve(shutdown.clone()));
+    env.handshake().await;
+    success(&run_cli(&env, &["-p", "hello", "--name", "short"]).await);
+    success(&run_cli(&env, &["-p", "world", "--resume", "short"]).await);
+    sleep(Duration::from_millis(150)).await;
     shutdown.cancel();
     task.await.unwrap().unwrap();
+    assert!(!seen.lock().unwrap().iter().any(|(summary, _)| *summary));
 }
 
 #[tokio::test]

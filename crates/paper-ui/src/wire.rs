@@ -1,5 +1,5 @@
 //! Paper's VGE v0 subset, implemented from Veter's vector-graphics-extension
-//! specification at bb496b56f9f2b0d3c8c1129d873eaf518b6422e1.
+//! specification at bb496b56f9f2b0d3c8c1129d873eaf518b6422e1 plus §16 app jump targets.
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr as _;
 
@@ -26,6 +26,7 @@ pub struct Caps {
     pub image_bytes: usize,
     pub images: usize,
     pub encodings: u8,
+    pub jump_regions: usize,
 }
 
 impl Caps {
@@ -47,6 +48,7 @@ impl Caps {
                     text: number(body, 18)? as usize,
                     image_bytes: number(body, 22).unwrap_or(0) as usize,
                     images: number(body, 26).unwrap_or(0) as usize,
+                    jump_regions: number(body, 32).unwrap_or(0).min(4096) as usize,
                     encodings: body.get(30).copied().unwrap_or(0),
                 };
                 return (caps.cell.iter().all(|&n| n > 0)
@@ -58,6 +60,37 @@ impl Caps {
             frames = frames.get(9 + len..)?;
         }
         None
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Jump {
+    pub element: String,
+    pub revision: u32,
+    pub action: u32,
+}
+
+impl Jump {
+    pub fn from_reply(payload: &[u8]) -> Option<Self> {
+        let body = payload.get(14..)?;
+        if payload[0] != 0
+            || number(payload, 1)? as usize != payload.len() - 5
+            || payload[5] != 6
+            || number(payload, 6)? != 0
+            || number(payload, 10)? as usize != body.len()
+        {
+            return None;
+        }
+        // Element IDs are limited to 64 bytes, so their length fits one varint byte.
+        let len = usize::from(*body.first()?);
+        if len > 64 || body.len() != 1 + len + 8 {
+            return None;
+        }
+        Some(Self {
+            element: std::str::from_utf8(&body[1..1 + len]).ok()?.to_owned(),
+            revision: number(body, 1 + len)?,
+            action: number(body, 5 + len)?,
+        })
     }
 }
 
@@ -332,6 +365,21 @@ impl Packet {
         self.frame(5, NO_REPLY, &body);
     }
 
+    pub fn set_jump_targets(&mut self, name: &str, revision: u32, targets: &[(u32, &[Rect])]) {
+        let mut body = Vec::new();
+        id(&mut body, name);
+        body.extend(revision.to_le_bytes());
+        var(&mut body, targets.len());
+        for (action, regions) in targets {
+            body.extend(action.to_le_bytes());
+            var(&mut body, regions.len());
+            for rect in *regions {
+                units(&mut body, rect);
+            }
+        }
+        self.frame(0x12, NO_REPLY, &body);
+    }
+
     pub fn anchor_to_viewport(&mut self, name: &str) {
         let mut body = Vec::new();
         id(&mut body, name);
@@ -416,6 +464,7 @@ mod tests {
             image_bytes: 0,
             images: 0,
             encodings: 0,
+            jump_regions: 0,
         };
         let batches = command_batches(
             vec![

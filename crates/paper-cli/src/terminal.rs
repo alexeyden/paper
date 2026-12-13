@@ -120,6 +120,10 @@ impl Terminal {
         }
     }
 
+    pub fn take_jumps(&mut self) -> Vec<wire::Jump> {
+        std::mem::take(&mut self.replies.jumps)
+    }
+
     pub fn finish_escape(&mut self, keys: &mut Vec<u8>) {
         if self.replies.marker == 1 && self.replies.body.is_none() {
             keys.push(27);
@@ -187,6 +191,7 @@ fn set_raw(fd: libc::c_int, mut attributes: libc::termios) -> io::Result<()> {
 
 #[derive(Default)]
 struct Replies {
+    jumps: Vec<wire::Jump>,
     marker: usize,
     body: Option<Vec<u8>>,
     escape: bool,
@@ -201,7 +206,11 @@ impl Replies {
                 let decoded = if std::mem::take(&mut self.escape) {
                     if byte == b'\\' {
                         if !self.invalid {
-                            probe = Caps::from_reply(body).or(probe);
+                            if let Some(jump) = wire::Jump::from_reply(body) {
+                                self.jumps.push(jump);
+                            } else {
+                                probe = Caps::from_reply(body).or(probe);
+                            }
                         }
                         self.body = None;
                         self.invalid = false;

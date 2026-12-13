@@ -1,5 +1,5 @@
 //! Linux PTY fixture and independent VGE v0 decoder. Wire values come
-//! from Veter's specification at bb496b56f9f2b0d3c8c1129d873eaf518b6422e1.
+//! from Veter's specification at bb496b56f9f2b0d3c8c1129d873eaf518b6422e1 plus §16 app jump targets.
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -144,10 +144,24 @@ impl Pty {
             body.extend(field.to_le_bytes());
         }
         body.extend([3, 16]);
+        body.extend(4096u32.to_le_bytes());
+        self.reply(3, self.screen.probe_id, body, keyed_reply).await;
+    }
+
+    pub async fn jump(&mut self, revision: u32, action: u32) {
+        let id = format!("{}sheet", self.screen.prefix.as_ref().unwrap());
+        let mut body = vec![id.len() as u8];
+        body.extend(id.as_bytes());
+        body.extend(revision.to_le_bytes());
+        body.extend(action.to_le_bytes());
+        self.reply(6, 0, body, &[]).await;
+    }
+
+    async fn reply(&mut self, kind: u8, request: u32, body: Vec<u8>, keyed_reply: &[u8]) {
         let mut payload = vec![0];
         payload.extend((9 + body.len() as u32).to_le_bytes());
-        payload.push(3);
-        payload.extend(self.screen.probe_id.to_le_bytes());
+        payload.push(kind);
+        payload.extend(request.to_le_bytes());
         payload.extend((body.len() as u32).to_le_bytes());
         payload.extend(body);
         let mut reply = b"\x1b_vge".to_vec();
@@ -221,6 +235,8 @@ pub struct Element {
     pub order: i32,
     pub clip: [f32; 2],
     pub reanchors: usize,
+    pub revision: u32,
+    pub jumps: Vec<(u32, Vec<[f32; 4]>)>,
     pub commands: Vec<Draw>,
 }
 
@@ -334,6 +350,8 @@ impl Screen {
                             order,
                             clip,
                             reanchors: 0,
+                            revision: 0,
+                            jumps: Vec::new(),
                             commands
                         }
                     )
@@ -362,7 +380,9 @@ impl Screen {
             5 => {
                 let id = body.string();
                 let commands = self.draws(body);
-                self.elements.get_mut(&id).unwrap().commands = commands;
+                let el = self.elements.get_mut(&id).unwrap();
+                el.commands = commands;
+                el.jumps.clear();
                 self.updates += 1;
             }
             12 => {
@@ -401,6 +421,21 @@ impl Screen {
             15 => {
                 let id = body.string();
                 self.elements.get_mut(&id).unwrap().clip = body.floats();
+            }
+            0x12 => {
+                let el = self.elements.get_mut(&body.string()).unwrap();
+                el.revision = body.u32();
+                let mut ids = HashSet::new();
+                el.jumps = (0..body.var())
+                    .map(|_| {
+                        let id = body.u32();
+                        assert!(ids.insert(id));
+                        let count = body.var();
+                        assert!(count > 0);
+                        (id, (0..count).map(|_| body.floats()).collect())
+                    })
+                    .collect();
+                assert!(el.jumps.iter().map(|(_, rects)| rects.len()).sum::<usize>() <= 4096);
             }
             _ => panic!("unexpected VGE command {kind}"),
         }

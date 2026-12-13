@@ -33,6 +33,7 @@ use paper_ui::{
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
     time::Duration,
 };
@@ -178,7 +179,21 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     }
                 }
             }
-            result = terminal.read(&mut bytes) => { result?; }
+            result = terminal.read(&mut bytes) => {
+                result?;
+                for jump in terminal.take_jumps() {
+                    if jump.element == format!("{}sheet", terminal.prefix())
+                        && jump.revision == app.jump_revision
+                        && app.sheet_visible()
+                    {
+                        if let Some(index) = app.sheet_actions.iter().take(app.published_actions)
+                            .position(|action| action.id == jump.action)
+                        {
+                            app.activate(index);
+                        }
+                    }
+                }
+            }
             _ = deadline(app.turn.ack_deadline()) => {
                 if let Turn::Pending { deadline, .. } = &mut app.turn {
                     *deadline = None;
@@ -525,17 +540,22 @@ impl Layers {
         batches: Vec<Vec<Draw>>,
         caps: Caps,
         reanchor: bool,
-    ) {
+    ) -> bool {
+        let mut first_updated = false;
         self.elements.resize_with(batches.len(), Element::default);
         // Equal-order elements are drawn by creation order.
         for (index, (element, commands)) in self.elements.iter_mut().zip(batches).enumerate() {
             let name = layer_name(name, index);
-            element.update(packet, &name, size, order, commands, caps);
+            let updated = element.update(packet, &name, size, order, commands, caps);
+            if index == 0 {
+                first_updated = updated;
+            }
             if reanchor {
                 // A height change can pull scrollback into the live screen.
                 packet.anchor_to_viewport(&name);
             }
         }
+        first_updated
     }
 }
 
@@ -556,19 +576,22 @@ impl Element {
         order: i32,
         commands: Vec<Draw>,
         caps: Caps,
-    ) {
+    ) -> bool {
         if let Some(previous) = self.size {
             if size != previous {
                 packet.resize(name, size);
             }
-            if commands != self.commands {
-                packet.update(name, &commands, caps);
+            if commands == self.commands {
+                self.size = Some(size);
+                return false;
             }
+            packet.update(name, &commands, caps);
         } else {
             packet.create(name, size, order, &commands, caps);
         }
         self.size = Some(size);
         self.commands = commands;
+        true
     }
 }
 
@@ -585,6 +608,7 @@ enum Destination {
 
 #[derive(PartialEq)]
 struct SheetAction {
+    id: u32,
     destination: Destination,
     regions: Vec<Rect>,
 }
@@ -617,6 +641,8 @@ struct App {
     reset_images: bool,
     scrollbar_left: Option<f32>,
     sheet_actions: Vec<SheetAction>,
+    jump_revision: u32,
+    published_actions: usize,
     visited_links: HashSet<String>,
     opening_links: tokio::task::JoinSet<Result<()>>,
     turn: Turn,
@@ -677,6 +703,8 @@ impl App {
             reset_images: false,
             scrollbar_left: None,
             sheet_actions: Vec::new(),
+            jump_revision: 0,
+            published_actions: 0,
             visited_links: HashSet::new(),
             opening_links: tokio::task::JoinSet::new(),
             turn: Turn::Idle,
@@ -2463,7 +2491,9 @@ impl App {
             .map(|name| state.join("sessions").join(name));
         let mut actions: Vec<SheetAction> = Vec::new();
         if self.sheet_visible() {
+            let blocks = self.history.displaying(&self.transcript).blocks();
             let mut links = HashMap::new();
+            let mut ids = HashSet::new();
             for target in painted.targets {
                 let Some(layout) = self.viewport.layout(target.index) else {
                     continue;
@@ -2491,7 +2521,15 @@ impl App {
                     }
                     _ => continue,
                 };
+                // Keep Veter's key assignment stable across scrolling and reflow.
+                let mut hash = DefaultHasher::new();
+                (&blocks[target.index].id, target.action).hash(&mut hash);
+                let mut id = hash.finish() as u32;
+                while !ids.insert(id) {
+                    id = id.wrapping_add(1);
+                }
                 actions.push(SheetAction {
+                    id,
                     destination,
                     regions: vec![target.bounds],
                 });
@@ -2532,7 +2570,9 @@ impl App {
             .discard_extra(&mut packet, &sheet_name, sheet.len());
         self.chrome
             .discard_extra(&mut packet, &chrome_name, chrome.len());
-        self.sheet.update(
+        // Veter clears an element's jump map on UpdateCommands. All sheet
+        // batches share an origin and clip, so the first owns the entire map.
+        let updated = self.sheet.update(
             &mut packet,
             &sheet_name,
             [f32::from(sheet_cols), page.height],
@@ -2541,7 +2581,27 @@ impl App {
             self.caps,
             reanchor,
         );
+        let republish = if actions.is_empty() {
+            self.published_actions != 0
+        } else {
+            updated || actions != self.sheet_actions
+        };
         self.sheet_actions = actions;
+        if republish && self.caps.jump_regions > 0 {
+            self.jump_revision = self.jump_revision.wrapping_add(1);
+            let mut budget = self.caps.jump_regions;
+            let targets: Vec<_> = self
+                .sheet_actions
+                .iter()
+                .map_while(|action| {
+                    let count = budget.min(action.regions.len());
+                    budget -= count;
+                    (count > 0).then_some((action.id, &action.regions[..count]))
+                })
+                .collect();
+            self.published_actions = targets.len();
+            packet.set_jump_targets(&sheet_name, self.jump_revision, &targets);
+        }
         self.chrome.update(
             &mut packet,
             &chrome_name,

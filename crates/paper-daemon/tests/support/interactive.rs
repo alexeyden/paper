@@ -400,6 +400,79 @@ async fn clicking_a_sheet_link_opens_it() {
 }
 
 #[tokio::test]
+async fn sheet_jump_labels_open_links_and_pictures() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let opener = bin.join("xdg-open");
+    fs::write(&opener, "#!/bin/sh\necho \"$1\" >> opened\n").unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+    let picture = env.cwd.join("small pic.png");
+    image::RgbaImage::new(54, 40).save(&picture).unwrap();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(&mut peer, 2, "text.delta", json!({
+        "text": "[Read **this** guide](https://example.test/guide)\n\n![picture](small%20pic.png)\n\n[![linked](small%20pic.png)](https://example.test/linked)"
+    })).await;
+    terminal
+        .until("jump regions for a styled link and both pictures", |pty| {
+            pty.screen
+                .element("sheet")
+                .is_some_and(|sheet| sheet.jumps.len() == 3)
+        })
+        .await;
+    let sheet = terminal.screen.element("sheet").unwrap();
+    assert!(sheet.jumps[0].1.len() > 1);
+    let ids: Vec<_> = sheet.jumps.iter().map(|jump| jump.0).collect();
+    let revision = sheet.revision;
+    terminal.jump(revision, ids[0]).await;
+    terminal
+        .until("visited link redraw republishes jumps", |pty| {
+            pty.screen
+                .element("sheet")
+                .is_some_and(|sheet| sheet.revision != revision && sheet.jumps.len() == 3)
+        })
+        .await;
+    let opened = env.cwd.join("opened");
+    let mut expected = String::new();
+    let current = terminal.screen.element("sheet").unwrap().revision;
+    terminal.jump(revision, ids[0]).await;
+    assert!(terminal
+        .screen
+        .element("sheet")
+        .unwrap()
+        .jumps
+        .iter()
+        .map(|jump| jump.0)
+        .eq(ids.iter().copied()));
+    let unknown = (0..).find(|id| !ids.contains(id)).unwrap();
+    terminal.jump(current, unknown).await;
+    for (index, destination) in [
+        "https://example.test/guide",
+        picture.to_str().unwrap(),
+        "https://example.test/linked",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if index != 0 {
+            terminal.jump(current, ids[index]).await;
+        }
+        expected.push_str(destination);
+        expected.push('\n');
+        timeout(DEADLINE, async {
+            while fs::read_to_string(&opened).ok().as_ref() != Some(&expected) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn command_notice_expires_without_input() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

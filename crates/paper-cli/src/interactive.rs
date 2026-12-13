@@ -28,7 +28,7 @@ use paper_ui::{
     sheet::{Block, BlockId, Content},
     theme::Theme,
     viewport::Viewport,
-    wire::{command_batches, Caps, Draw, Packet},
+    wire::{command_batches, Caps, Draw, Packet, Rect},
 };
 use serde_json::{json, Value};
 use std::{
@@ -272,6 +272,12 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 app.frame(&mut terminal, dimensions, reanchor, &paths.state)?;
                 reanchor = false;
                 frame_due = None;
+            }
+            Some(result) = app.opening_links.join_next(), if !app.opening_links.is_empty() => {
+                if let Err(error) = result.map_err(anyhow::Error::from).and_then(|result| result) {
+                    app.set_command_notice(Some(error.to_string()));
+                    app.dirty = true;
+                }
             }
             changed = app.images.complete() => app.dirty |= changed,
             _ = async {
@@ -571,6 +577,18 @@ enum InfoBody {
     Markdown { source: String, scroll_limit: usize },
 }
 
+#[derive(PartialEq)]
+enum Destination {
+    Link(String),
+    Picture(std::path::PathBuf),
+}
+
+#[derive(PartialEq)]
+struct SheetAction {
+    destination: Destination,
+    regions: Vec<Rect>,
+}
+
 struct App {
     transcript: Transcript,
     tasks: Tasks,
@@ -598,6 +616,9 @@ struct App {
     images: Images,
     reset_images: bool,
     scrollbar_left: Option<f32>,
+    sheet_actions: Vec<SheetAction>,
+    visited_links: HashSet<String>,
+    opening_links: tokio::task::JoinSet<Result<()>>,
     turn: Turn,
     connecting: bool,
     connected: bool,
@@ -655,6 +676,9 @@ impl App {
             images: Images::default(),
             reset_images: false,
             scrollbar_left: None,
+            sheet_actions: Vec::new(),
+            visited_links: HashSet::new(),
+            opening_links: tokio::task::JoinSet::new(),
             turn: Turn::Idle,
             connecting: false,
             connected: true,
@@ -926,6 +950,9 @@ impl App {
                         self.agents = None;
                         self.send_pending = false;
                         self.sending = None;
+                        if self.transcript.session != opened.transcript.session {
+                            self.visited_links.clear();
+                        }
                         self.transcript = opened.transcript;
                         self.tasks = Tasks::default();
                         self.tasks.replace(opened.tasks);
@@ -948,6 +975,7 @@ impl App {
                         self.fill_jump = None;
                         self.preferences(&opened.preferences);
                         self.scrollbar_left = None;
+                        self.sheet_actions.clear();
                         self.turn = Turn::Idle;
                         self.retry = None;
                         self.reset_images = true;
@@ -978,6 +1006,7 @@ impl App {
                     self.viewport.invalidate(index);
                 }
                 self.scrollbar_left = None;
+                self.sheet_actions.clear();
             }
             Message::Reconnected(baseline) => {
                 self.connected = true;
@@ -2054,6 +2083,7 @@ impl App {
             merged,
         );
         self.scrollbar_left = None;
+        self.sheet_actions.clear();
         if let Some(search) = &mut self.search {
             search.invalidate();
         }
@@ -2118,7 +2148,60 @@ impl App {
                 f64::from(y) / self.viewport.page()
                     * (self.viewport.total() - self.viewport.page()),
             );
+        } else if let Some(action) = self.sheet_actions.iter().position(|action| {
+            action
+                .regions
+                .iter()
+                .any(|&[left, top, w, h]| x >= left && x < left + w && y >= top && y < top + h)
+        }) {
+            self.activate(action);
         }
+    }
+
+    fn sheet_visible(&self) -> bool {
+        self.tasks.panel.is_none()
+            && self.reader.is_none()
+            && self.login.is_none()
+            && self.setup.is_none()
+            && self.models.is_none()
+            && self.agents.is_none()
+            && self.picker.is_none()
+            && self.info.is_none()
+            && self.answer.is_none()
+    }
+
+    fn activate(&mut self, action: usize) {
+        let Some(action) = self.sheet_actions.get(action) else {
+            return;
+        };
+        self.dirty = true;
+        let target = match &action.destination {
+            Destination::Picture(path) => path.clone().into_os_string(),
+            Destination::Link(destination) => {
+                match link_destination(destination, Path::new(&self.transcript.cwd)) {
+                    Ok(target) => {
+                        self.visited_links.insert(destination.clone());
+                        target
+                    }
+                    Err(error) => {
+                        self.set_command_notice(Some(error.to_string()));
+                        return;
+                    }
+                }
+            }
+        };
+        self.opening_links.spawn(async move {
+            let status = tokio::process::Command::new("xdg-open")
+                .arg(target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .map_err(|error| anyhow::anyhow!("Could not open link: {error}"))?;
+            anyhow::ensure!(status.success(), "Could not open link ({status})");
+            Ok(())
+        });
     }
 
     fn picker_delete_key(&mut self, key: &Key) -> bool {
@@ -2358,7 +2441,7 @@ impl App {
             self.theme,
             &self.viewport,
             visible,
-            Controls::ReadOnly,
+            Controls::Links(&self.visited_links),
             self.caps.commands.saturating_mul(sheet_limit),
             |path| {
                 let id = self.images.id(path, &prefix)?;
@@ -2378,6 +2461,42 @@ impl App {
             .file_name()
             .filter(|name| *name == session_id.as_os_str())
             .map(|name| state.join("sessions").join(name));
+        let mut actions: Vec<SheetAction> = Vec::new();
+        if self.sheet_visible() {
+            let mut links = HashMap::new();
+            for target in painted.targets {
+                let Some(layout) = self.viewport.layout(target.index) else {
+                    continue;
+                };
+                let destination = match target.action {
+                    layout::Action::Link(index) => {
+                        // Each wrapped or styled fragment belongs to one Markdown link.
+                        let action = *links.entry((target.index, index)).or_insert(actions.len());
+                        if let Some(existing) = actions.get_mut(action) {
+                            existing.regions.push(target.bounds);
+                            continue;
+                        }
+                        Destination::Link(layout.links[index].clone())
+                    }
+                    layout::Action::Image(index) => {
+                        let (path, _) = &layout.image_sizes[index];
+                        let Some(path) = crate::images::image_path(
+                            path,
+                            Path::new(&self.transcript.cwd),
+                            session_dir.as_deref(),
+                        ) else {
+                            continue;
+                        };
+                        Destination::Picture(path)
+                    }
+                    _ => continue,
+                };
+                actions.push(SheetAction {
+                    destination,
+                    regions: vec![target.bounds],
+                });
+            }
+        }
         let mut candidates = 0;
         let limit = self.caps.images.min(VIEW_LIMIT);
         for path in painted.images {
@@ -2422,6 +2541,7 @@ impl App {
             self.caps,
             reanchor,
         );
+        self.sheet_actions = actions;
         self.chrome.update(
             &mut packet,
             &chrome_name,
@@ -3290,6 +3410,36 @@ const PROMPT_GAP: f32 = 0.5;
 const PROMPT_PANEL_PADDING: f32 = 0.45;
 const PROMPT_PANEL_TOP_INSET: f32 = 0.2;
 const DIALOG_BODY_Y: f32 = 1.5;
+
+fn link_destination(destination: &str, cwd: &Path) -> Result<std::ffi::OsString> {
+    use url::{ParseError, Url};
+
+    anyhow::ensure!(
+        !destination.is_empty() && !destination.chars().any(char::is_control),
+        "Invalid link destination"
+    );
+    let url = match Url::parse(destination) {
+        Ok(url) => url,
+        Err(ParseError::RelativeUrlWithoutBase) => Url::from_directory_path(cwd)
+            .map_err(|_| anyhow::anyhow!("Invalid session working directory"))?
+            .join(destination)?,
+        Err(error) => return Err(error.into()),
+    };
+    match url.scheme() {
+        "http" | "https" => Ok(url.as_str().into()),
+        "file" => {
+            let path = url
+                .to_file_path()
+                .map_err(|_| anyhow::anyhow!("Invalid local file link"))?;
+            anyhow::ensure!(
+                !path.as_os_str().as_encoded_bytes().contains(&0),
+                "Invalid local file link"
+            );
+            Ok(path.into_os_string())
+        }
+        scheme => anyhow::bail!("Unsupported link scheme {scheme}"),
+    }
+}
 
 fn prompt_box(page: Page) -> (f32, usize) {
     let columns = (page.columns as usize).max(1);

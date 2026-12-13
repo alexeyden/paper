@@ -27,6 +27,7 @@ pub enum Item {
         path: String,
         alt: String,
         resolved: bool,
+        ordinal: usize,
     },
 }
 
@@ -44,12 +45,13 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub enum Action {
     Toggle,
     Copy,
     CopyCode,
     Link(usize),
+    Image(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +66,7 @@ pub struct Layout {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
     pub links: Vec<String>,
+    pub(crate) link_hits: Vec<(usize, usize)>,
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
     pub(crate) heading_rows: Vec<f32>,
@@ -117,6 +120,7 @@ impl Layout {
                 items: Vec::new(),
                 hits: Vec::new(),
                 links: Vec::new(),
+                link_hits: Vec::new(),
                 code: Vec::new(),
                 image_sizes: Vec::new(),
                 heading_rows: Vec::new(),
@@ -225,6 +229,14 @@ impl Layout {
         view.laid
     }
     pub fn visible(&self, top: f32, bottom: f32) -> impl Iterator<Item = &Item> {
+        self.visible_indexed(top, bottom).map(|(_, item)| item)
+    }
+
+    pub(crate) fn visible_indexed(
+        &self,
+        top: f32,
+        bottom: f32,
+    ) -> impl Iterator<Item = (usize, &Item)> {
         let start = self
             .short
             .partition_point(|&index| self.items[index].vertical().0 + 3.0 < top);
@@ -241,7 +253,7 @@ impl Layout {
             })
             .collect();
         indices.sort_unstable();
-        indices.into_iter().map(|index| &self.items[index])
+        indices.into_iter().map(|index| (index, &self.items[index]))
     }
 }
 
@@ -756,15 +768,16 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                         search.push(&clean(&alt), &shown, [x, self.y], 1.0, false);
                         search.separate('\n');
                     }
+                    if link {
+                        self.link_hit(self.laid.links.len() - 1, [x, self.y, w, h]);
+                    }
                     self.laid.items.push(Item::Image {
                         bounds: [x, self.y, w, h],
                         path,
                         alt: shown,
                         resolved: size.is_some(),
+                        ordinal: self.laid.image_sizes.len() - 1,
                     });
-                    if link {
-                        self.link_hit(self.laid.links.len() - 1, [x, self.y, w, h]);
-                    }
                     self.y += h;
                     after_image = true;
                 }
@@ -808,6 +821,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
 
     fn link_hit(&mut self, index: usize, bounds: Rect) {
         if self.mode != Mode::Index && bounds[2] > 0.0 {
+            self.laid
+                .link_hits
+                .push((self.laid.items.len(), self.laid.hits.len()));
             self.laid.hits.push(Hit {
                 bounds,
                 action: Action::Link(index),
@@ -821,9 +837,6 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }
         let style = run.style;
         let at = [x, self.y];
-        if let Some(index) = run.link {
-            self.link_hit(index, [x, self.y, text.width() as f32 * scale, scale]);
-        }
         if style.chip {
             self.rect(
                 [at[0], at[1], text.width() as f32 * scale, scale],
@@ -835,6 +848,9 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         } else {
             self.theme.ink
         };
+        if let Some(index) = run.link {
+            self.link_hit(index, [x, self.y, text.width() as f32 * scale, scale]);
+        }
         self.text(text.to_owned(), at, scale, style, color, false);
     }
 }

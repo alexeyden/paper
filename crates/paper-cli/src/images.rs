@@ -77,6 +77,16 @@ pub struct Images {
     jobs: JoinSet<(String, ReadResult)>,
 }
 
+pub fn image_path(path: &str, cwd: &Path, session: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(artifact) = path.strip_prefix(URL_PREFIX) {
+        session
+            .zip(relative_path(artifact))
+            .map(|(dir, path)| dir.join(path))
+    } else {
+        local_image_path(path).map(|path| cwd.join(path))
+    }
+}
+
 impl Images {
     pub fn size(&self, path: &str) -> Option<[u32; 2]> {
         Some(self.entries.get(path)?.asset.as_ref()?.image.original_size)
@@ -108,14 +118,7 @@ impl Images {
         {
             return has_asset;
         }
-        let file = if let Some(artifact) = path.strip_prefix(URL_PREFIX) {
-            session
-                .zip(relative_path(artifact))
-                .map(|(dir, path)| dir.join(path))
-        } else {
-            local_image_path(path).map(|path| cwd.join(path))
-        };
-        let Some(file) = file else {
+        let Some(file) = image_path(path, cwd, session) else {
             return false;
         };
         self.pending.insert(path.into());

@@ -4,7 +4,7 @@ use crate::{
     viewport::Viewport,
     wire::{Draw, Rect},
 };
-use std::ops::Range;
+use std::{collections::HashSet, ops::Range};
 
 #[derive(Clone, Copy)]
 pub struct Page {
@@ -78,8 +78,9 @@ pub struct Painted {
 }
 
 #[derive(Clone, Copy)]
-pub enum Controls {
+pub enum Controls<'a> {
     ReadOnly,
+    Links(&'a HashSet<String>),
     Interactive(Option<usize>),
 }
 
@@ -119,7 +120,7 @@ pub fn sheet(
     theme: Theme,
     viewport: &Viewport,
     visible: Range<usize>,
-    controls: Controls,
+    controls: Controls<'_>,
     limit: usize,
     mut image_id: impl FnMut(&str) -> Option<String>,
 ) -> Painted {
@@ -171,17 +172,18 @@ pub fn sheet(
                 color: theme.accent,
             });
         }
-        for item in layout.visible(-y, page.height - y) {
+        for (item_index, item) in layout.visible_indexed(-y, page.height - y) {
             if result.commands.len() >= limit {
                 break;
             }
-            let draw = match item {
+            let mut draw = match item {
                 Item::Draw(draw) => translated(draw.clone(), page.x, y),
                 Item::Image {
                     bounds,
                     path,
                     alt,
                     resolved,
+                    ..
                 } => {
                     result.images.push(path.clone());
                     if let Some(id) = resolved.then(|| image_id(path)).flatten() {
@@ -199,6 +201,34 @@ pub fn sheet(
                     }
                 }
             };
+            if let Controls::Links(visited) = controls {
+                let hit = layout
+                    .link_hits
+                    .binary_search_by_key(&item_index, |&(item, _)| item)
+                    .ok()
+                    .map(|pos| &layout.hits[layout.link_hits[pos].1]);
+                if let Some(hit) = hit {
+                    if let (Action::Link(link), Draw::Text { color, .. }) = (hit.action, &mut draw)
+                    {
+                        if visited.contains(&layout.links[link]) {
+                            *color = theme.visited_link;
+                        }
+                    }
+                    result.targets.push(Target {
+                        bounds: shift(hit.bounds, page.x, y),
+                        action: hit.action,
+                        index,
+                    });
+                } else if let (Item::Image { ordinal, .. }, Draw::Image { bounds, .. }) =
+                    (item, &draw)
+                {
+                    result.targets.push(Target {
+                        bounds: *bounds,
+                        action: Action::Image(*ordinal),
+                        index,
+                    });
+                }
+            }
             result.commands.push(draw);
         }
         if matches!(controls, Controls::Interactive(_)) {

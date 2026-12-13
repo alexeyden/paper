@@ -333,6 +333,73 @@ async fn pane_title_and_activity_follow_the_session() {
 }
 
 #[tokio::test]
+async fn clicking_a_sheet_link_opens_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let opener = bin.join("xdg-open");
+    fs::write(&opener, "#!/bin/sh\nprintf '%s' \"$1\" > opened-link\n").unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(
+        &mut peer,
+        2,
+        "text.delta",
+        json!({
+            "text": "[Open the guide](https://example.test/guide)"
+        }),
+    )
+    .await;
+    terminal
+        .until("link label is visible", |pty| {
+            pty.screen.text("sheet", "Open the guide")
+        })
+        .await;
+    let [x, y] = terminal
+        .screen
+        .element("sheet")
+        .unwrap()
+        .commands
+        .iter()
+        .find_map(|draw| match draw {
+            pty::Draw::Text { at, text, .. } if text == "Open the guide" => Some(*at),
+            _ => None,
+        })
+        .unwrap();
+    terminal
+        .send(format!("\x1b[<0;{};{}M", x as u16 + 1, y as u16 + 1).as_bytes())
+        .await;
+    terminal
+        .until("clicked link changes to the visited color", |pty| {
+            pty.screen.element("sheet").is_some_and(|sheet| {
+                sheet.commands.iter().any(|draw| {
+                    matches!(draw, pty::Draw::Text { text, color, .. }
+                if text == "Open the guide" && *color == [105, 65, 139, 255])
+                })
+            })
+        })
+        .await;
+    timeout(DEADLINE, async {
+        loop {
+            if fs::read_to_string(env.cwd.join("opened-link"))
+                .as_deref()
+                .ok()
+                == Some("https://example.test/guide")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn command_notice_expires_without_input() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

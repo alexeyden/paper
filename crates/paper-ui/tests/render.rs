@@ -843,3 +843,57 @@ fn mermaid_only_queues_complete_visible_fences_and_restores_preview_after_search
             .any(|item| matches!(item, Item::Image { .. })));
     }
 }
+
+#[test]
+fn inline_question_scrolls_to_wrapped_choices_only_on_interaction() {
+    use paper_ui::sheet::{QuestionInput, QuestionWidget};
+    let mut viewport = Viewport::default();
+    let geometry = Geometry {
+        width: 18,
+        cell: [8, 16],
+    };
+    let mut blocks = vec![
+        markdown(1, "Context"),
+        block(
+            2,
+            Content::Question(QuestionWidget {
+                title: "Question 1 of 1".into(),
+                prompt: "Which item?".into(),
+                input: QuestionInput::Choices {
+                    items: (0..20)
+                        .map(|i| format!("Long wrapped choice {i}"))
+                        .collect(),
+                    selected: 0,
+                    checked: None,
+                },
+            }),
+        ),
+    ];
+    for choice in [0, 19, 9] {
+        let Content::Question(QuestionWidget {
+            input: QuestionInput::Choices { selected, .. },
+            ..
+        }) = &mut blocks[1].content
+        else {
+            unreachable!()
+        };
+        *selected = choice;
+        viewport.reveal_question(1);
+        viewport.measure(&blocks, 10.0, geometry, Theme::LIGHT, [1], |_| None);
+        let hit = viewport
+            .layout(1)
+            .unwrap()
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Choice(choice))
+            .unwrap();
+        let top = viewport.y(1) + hit.bounds[1];
+        assert!(
+            top >= 0.0 && top + hit.bounds[3] <= 10.0,
+            "choice {choice} at {top}"
+        );
+    }
+    viewport.scroll_to(0.0, &blocks);
+    viewport.measure(&blocks, 10.0, geometry, Theme::LIGHT, [], |_| None);
+    assert_eq!(viewport.scroll(), 0.0);
+}

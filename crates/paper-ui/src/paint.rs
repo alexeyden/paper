@@ -238,7 +238,9 @@ pub fn sheet(
             }
             result.commands.push(draw);
         }
-        if matches!(controls, Controls::Interactive(_)) {
+        if matches!(controls, Controls::Interactive(_))
+            || layout.focus.is_some() && matches!(controls, Controls::Links(_))
+        {
             for hit in &layout.hits {
                 let [x, top, w, height] = shift(hit.bounds, page.x, y);
                 if top < page.height && top + height > 0.0 {

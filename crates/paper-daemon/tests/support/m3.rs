@@ -128,10 +128,10 @@ async fn detached_goal_wake_restarts_waiting_and_answers_from_two_sheets() {
     tokio::join!(
         one.until("question in first sheet", |pty| pty
             .screen
-            .text("chrome", "Which check should be retried?")),
+            .text("sheet", "Which check should be retried?")),
         two.until("question in second sheet", |pty| pty
             .screen
-            .text("chrome", "Which check should be retried?")),
+            .text("sheet", "Which check should be retried?")),
     );
     tokio::join!(one.send(b"\r"), two.send(b"\x1b[B\r"));
     tokio::join!(
@@ -1337,7 +1337,7 @@ async fn oversized_free_text_stays_editable_until_it_fits_the_byte_limit() {
     sheet.probe(b"").await;
     sheet
         .until("free-text question", |pty| {
-            pty.screen.text("chrome", "Enter the response.")
+            pty.screen.text("sheet", "Enter the response.")
         })
         .await;
     let valid = "é".repeat(MAX_FREE_TEXT_ANSWER_BYTES / 'é'.len_utf8());
@@ -1444,5 +1444,95 @@ async fn monitor_limits_stop_jobs_and_report_each_expiration_once() {
             .count(),
         2
     );
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn inline_questions_support_mouse_keyboard_and_text_in_one_turn() {
+    use interactive::pty::{Draw, Pty};
+    cli_binary();
+    let env = Env::new();
+    let (url, mock) = mock(vec![
+        Response::Stream(tool("ask", "ask_user", json!({"questions":[
+            {"prompt":"Choose the target","kind":"single_choice","choices":["desktop","mobile"]},
+            {"prompt":"Which checks?","kind":"multi_select","choices":["unit","lint","build"]},
+            {"prompt":"Any notes?","kind":"free_text"}
+        ]}))),
+        Response::Stream(choice(json!({"content":"Answers received."}), None) + &done("stop")),
+    ]).await;
+    let daemon = env.daemon(&url).await;
+    let id = create(&env).await;
+    let mut command = env.command(cli_binary());
+    command.args(["attach", id.as_str().unwrap()]);
+    let mut sheet = Pty::spawn(command, 80, 26);
+    sheet.probe(b"").await;
+    sheet
+        .until("ready", |p| p.screen.text("chrome", "Write a prompt"))
+        .await;
+    sheet.send(b"saved draft").await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    client
+        .call(
+            "session.prompt",
+            json!({"session_id":id,"text":"Ask for preferences"}),
+        )
+        .await;
+    sheet
+        .until("inline choice", |p| {
+            p.screen.text("sheet", "mobile") && p.screen.text("sheet", "Question 1 of 3")
+        })
+        .await;
+    assert!(sheet.screen.text("sheet", "Ask for preferences"));
+    assert!(!sheet.screen.text("chrome", "Choose the target"));
+    let click = |sheet: &Pty, label: &str| {
+        let [x, y] = sheet
+            .screen
+            .element("sheet")
+            .unwrap()
+            .commands
+            .iter()
+            .find_map(|draw| match draw {
+                Draw::Text { at, text, .. } if text == label => Some(*at),
+                _ => None,
+            })
+            .unwrap();
+        format!("\x1b[<0;{};{}M", x as u16 + 1, (y + 0.5) as u16 + 1)
+    };
+    sheet.send(click(&sheet, "mobile").as_bytes()).await;
+    sheet.send(b"\r").await;
+    sheet
+        .until("multiple choices", |p| {
+            p.screen.text("sheet", "Which checks?")
+        })
+        .await;
+    sheet.send(b"\r").await;
+    sheet
+        .until("requires selection", |p| {
+            p.screen.text("chrome", "Select at least one")
+        })
+        .await;
+    sheet.send(click(&sheet, "lint").as_bytes()).await;
+    sheet.send(b"\x1b[B \r").await;
+    sheet
+        .until("inline text", |p| {
+            p.screen.text("sheet", "Type your answer")
+        })
+        .await;
+    sheet.send(b"hell!\x1b[Do").await;
+    sheet
+        .until("editable answer", |p| p.screen.text("sheet", "hello!"))
+        .await;
+    sheet.send(b"\r").await;
+    sheet
+        .until("restored draft", |p| {
+            p.screen.text("chrome", "saved draft") && p.screen.text("sheet", "Answers received.")
+        })
+        .await;
+    let requests = mock.await.unwrap();
+    assert_eq!(
+        result(&requests[1], "ask")["data"]["answers"],
+        json!(["mobile", ["build", "lint"], "hello!"])
+    );
+    assert!(sheet.screen.text("sheet", "build, lint"));
     stop(daemon).await;
 }

@@ -14,6 +14,7 @@ pub enum Tone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     User(String),
+    Question(QuestionWidget),
     Plain {
         label: Option<String>,
         text: String,
@@ -32,6 +33,26 @@ pub enum Content {
         text: String,
     },
     ToolGroup(ToolGroup),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionWidget {
+    pub title: String,
+    pub prompt: String,
+    pub input: QuestionInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionInput {
+    Choices {
+        items: Vec<String>,
+        selected: usize,
+        checked: Option<Vec<bool>>,
+    },
+    Text {
+        rows: Vec<String>,
+        caret: [usize; 2],
+    },
 }
 
 #[derive(Default)]
@@ -71,6 +92,7 @@ impl Content {
             | Self::Markdown(text)
             | Self::Activity { text, .. }
             | Self::Disclosure { text, .. } => Cow::Borrowed(text),
+            Self::Question(widget) => Cow::Borrowed(&widget.prompt),
             Self::ToolGroup(group) => {
                 let reasoning = group
                     .reasoning

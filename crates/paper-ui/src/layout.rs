@@ -2,7 +2,7 @@ use crate::{
     highlight,
     markdown::{self, Inline, Node, Style},
     search::TextMap,
-    sheet::{Block, Content, Tone, ToolStatus},
+    sheet::{Block, Content, QuestionInput, QuestionWidget, Tone, ToolStatus},
     theme::Theme,
     wire::{Color, Draw, Rect},
 };
@@ -59,6 +59,7 @@ impl Item {
 
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub enum Action {
+    Choice(usize),
     Toggle,
     Copy,
     CopyCode,
@@ -75,6 +76,7 @@ pub struct Hit {
 #[derive(Debug)]
 pub struct Layout {
     pub height: f32,
+    pub(crate) focus: Option<Rect>,
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
     pub links: Vec<String>,
@@ -132,6 +134,7 @@ impl Layout {
                 height: 0.0,
                 items: Vec::new(),
                 hits: Vec::new(),
+                focus: None,
                 links: Vec::new(),
                 link_hits: Vec::new(),
                 code: Vec::new(),
@@ -145,6 +148,7 @@ impl Layout {
         };
         let w = geometry.width.max(1) as f32;
         match &block.content {
+            Content::Question(widget) => view.question(widget, w),
             Content::User(text) if open => {
                 let inset = f32::from(w >= 3.0);
                 view.y += 0.25;
@@ -457,6 +461,87 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             }
         } else {
             self.disclosure(title.unwrap_or("Message"), width, tone, false, paper);
+        }
+    }
+
+    fn question(&mut self, widget: &QuestionWidget, w: f32) {
+        self.label(&widget.title, w);
+        self.lines(&widget.prompt, 0.0, w, self.theme.ink);
+        self.y += 0.35;
+        match &widget.input {
+            QuestionInput::Choices {
+                items,
+                selected,
+                checked,
+            } => {
+                let inset = if w >= 5.0 { 4.0 } else { 0.0 };
+                for (i, choice) in items.iter().enumerate() {
+                    let top = self.y;
+                    let active = i == *selected;
+                    let start = self.laid.items.len();
+                    self.y += 0.15;
+                    if inset > 0.0 {
+                        let mark = match checked {
+                            Some(flags) if flags[i] => "[✓]",
+                            Some(_) => "[ ]",
+                            None if active => " ●",
+                            None => " ○",
+                        };
+                        self.text(
+                            mark.into(),
+                            [0.5, self.y],
+                            1.0,
+                            Style::default(),
+                            self.theme.accent,
+                            false,
+                        );
+                    }
+                    self.lines(choice, inset, w - inset, self.theme.ink);
+                    self.y += 0.15;
+                    let bounds = [0.0, top, w, self.y - top];
+                    if active {
+                        self.laid.focus = Some(bounds);
+                        if self.mode != Mode::Index {
+                            self.laid.items.insert(
+                                start,
+                                Item::Draw(Draw::Rect {
+                                    bounds,
+                                    color: self.theme.user_paper,
+                                }),
+                            );
+                        }
+                    }
+                    self.laid.hits.push(Hit {
+                        bounds,
+                        action: Action::Choice(i),
+                    });
+                }
+            }
+            QuestionInput::Text { rows, caret } => {
+                let inset = f32::from(w >= 3.0);
+                self.rect(
+                    [0.0, self.y, w, rows.len() as f32 + 0.5],
+                    self.theme.user_paper,
+                );
+                self.y += 0.25;
+                let y = self.y + caret[1] as f32;
+                for line in rows {
+                    let (text, color) = if rows.len() == 1 && line.is_empty() {
+                        (
+                            elide("Type your answer", (w - 2.0 * inset) as usize),
+                            self.theme.muted,
+                        )
+                    } else {
+                        (line.clone(), self.theme.ink)
+                    };
+                    self.text(text, [inset, self.y], 1.0, Style::default(), color, false);
+                    self.y += 1.0;
+                }
+                let x = (inset + caret[0] as f32 - 0.07).clamp(0.0, w - 0.14);
+                self.rect([x, y + 0.1, 0.14, 0.8], self.theme.accent);
+                self.laid.focus = Some([0.0, y, w, 1.0]);
+                self.y += 0.25;
+            }
         }
     }
 

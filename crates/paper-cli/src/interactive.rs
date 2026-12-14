@@ -25,7 +25,7 @@ use paper_core::{
 use paper_ui::{
     layout::{self, Geometry},
     paint::{self, Controls, Page},
-    sheet::{Block, BlockId, Content},
+    sheet::{Block, BlockId, Content, QuestionInput, QuestionWidget},
     theme::Theme,
     viewport::Viewport,
     wire::{command_batches, Caps, Draw, Packet, Rect},
@@ -1151,9 +1151,16 @@ impl App {
                     text: Composer::default(),
                     selected: 0,
                     checked: HashSet::new(),
+                    hits: Vec::new(),
+                    reveal: true,
+                    size: None,
                 });
             }
-            None => self.answer = None,
+            None => {
+                if self.answer.take().is_some_and(|editor| editor.pending) {
+                    self.last_history();
+                }
+            }
             _ => {}
         }
     }
@@ -1184,6 +1191,22 @@ impl App {
             return;
         }
         let q = &question.questions[editor.index];
+        if let Key::Click(col, row) = key {
+            let (x, y) = (f32::from(col) + 0.5, f32::from(row) + 0.5);
+            let Some(&(_, i)) = editor.hits.iter().find(|([left, top, w, h], _)| {
+                x >= *left && x < left + w && y >= *top && y < top + h
+            }) else {
+                self.click(col, row);
+                return;
+            };
+            editor.selected = i;
+            if matches!(q.kind, MultiSelect) {
+                editor.toggle();
+                self.notice = None;
+            }
+            return;
+        }
+        editor.reveal = true;
         let answer = match key {
             Key::Enter => match q.kind {
                 FreeText => {
@@ -1201,7 +1224,10 @@ impl App {
                     .enumerate()
                     .filter_map(|(i, choice)| editor.checked.contains(&i).then_some(choice))
                     .collect::<Vec<_>>()),
-                MultiSelect => return,
+                MultiSelect => {
+                    self.notice = Some("Select at least one choice with Space".into());
+                    return;
+                }
             },
             key if matches!(q.kind, FreeText) => {
                 editor.text.edit(key);
@@ -1217,9 +1243,8 @@ impl App {
                 return;
             }
             Key::Text(text) if text == " " && matches!(q.kind, MultiSelect) => {
-                if !editor.checked.insert(editor.selected) {
-                    editor.checked.remove(&editor.selected);
-                }
+                self.notice = None;
+                editor.toggle();
                 return;
             }
             _ => return,
@@ -1227,10 +1252,12 @@ impl App {
         self.notice = None;
         editor.answers.push(answer);
         editor.index += 1;
-        editor.selected = 0;
-        editor.checked.clear();
-        editor.text = Composer::default();
-        if editor.index == question.questions.len() {
+        editor.hits.clear();
+        if editor.index < question.questions.len() {
+            editor.selected = 0;
+            editor.checked.clear();
+            editor.text = Composer::default();
+        } else {
             editor.pending = true;
             let args = json!({"question_id":editor.id, "answers":editor.answers});
             self.dispatch(
@@ -1866,6 +1893,10 @@ impl App {
                         self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT);
                     }
                     Key::Escape => self.cancel(live),
+                    Key::Wheel(lines, _, _) => {
+                        self.scroll(self.viewport.scroll() + f64::from(lines))
+                    }
+                    Key::PageUp | Key::PageDown => self.sheet_key(key),
                     _ => self.answer_key(key, live),
                 }
                 continue;
@@ -2196,7 +2227,6 @@ impl App {
             && self.agents.is_none()
             && self.picker.is_none()
             && self.info.is_none()
-            && self.answer.is_none()
     }
 
     fn activate(&mut self, action: usize) {
@@ -2350,14 +2380,16 @@ impl App {
             .len()
             .min(if self.setup.is_some() { 5 } else { 10 })
             .min(usize::from(rows.saturating_sub(1).max(1)));
-        let chrome_rows = if self.search.is_some() {
+        let chrome_rows = if self.answer.is_some() && self.search.is_none() {
+            1
+        } else if self.search.is_some() {
             2
         } else {
             editor_height as u16 + 1
         }
         .min(rows);
         let sheet_height = f32::from(rows - chrome_rows);
-        page.height = if self.search.is_some() {
+        page.height = if self.search.is_some() || self.answer.is_some() {
             sheet_height
         } else {
             snap_row(
@@ -2366,6 +2398,47 @@ impl App {
             )
         };
         sheet_page.height = page.height;
+        if let Some(editor) = &self.answer {
+            if editor.reveal && self.history.window.is_some() {
+                self.last_history();
+            }
+        }
+        if let (Some(editor), Some(question)) = (&mut self.answer, &self.transcript.question) {
+            editor.hits.clear();
+            let index = editor.index.min(question.questions.len() - 1);
+            let q = &question.questions[index];
+            let width = sheet_page.width;
+            let input = match q.kind {
+                paper_core::question::AnswerKind::FreeText => {
+                    let (rows, caret) = editor.text.rows(width - 2 * usize::from(width >= 3));
+                    QuestionInput::Text { rows, caret }
+                }
+                _ => QuestionInput::Choices {
+                    items: q.choices.clone(),
+                    selected: editor.selected,
+                    checked: matches!(q.kind, paper_core::question::AnswerKind::MultiSelect).then(
+                        || {
+                            (0..q.choices.len())
+                                .map(|i| editor.checked.contains(&i))
+                                .collect()
+                        },
+                    ),
+                },
+            };
+            let widget = QuestionWidget {
+                title: format!("Question {} of {}", index + 1, question.questions.len()),
+                prompt: q.prompt.clone(),
+                input,
+            };
+            let block = self.transcript.show_question(widget);
+            if self.history.window.is_none()
+                && (editor.reveal || editor.size != Some((width, rows)))
+            {
+                self.viewport.reveal_question(block);
+                editor.reveal = false;
+                editor.size = Some((width, rows));
+            }
+        }
         let activity = if self.connected
             && self.history.window.is_none()
             && self.busy()
@@ -2500,6 +2573,12 @@ impl App {
                     continue;
                 };
                 let destination = match target.action {
+                    layout::Action::Choice(index) => {
+                        if let Some(editor) = &mut self.answer {
+                            editor.hits.push((target.bounds, index));
+                        }
+                        continue;
+                    }
                     layout::Action::Link(index) => {
                         // Each wrapped or styled fragment belongs to one Markdown link.
                         let action = *links.entry((target.index, index)).or_insert(actions.len());
@@ -2982,52 +3061,36 @@ impl App {
             };
         }
         if let (Some(editor), Some(question)) = (&self.answer, &self.transcript.question) {
-            let q = &question.questions[editor.index.min(question.questions.len() - 1)];
-            let title = format!(
-                "Question {} of {}",
-                editor.index.min(question.questions.len() - 1) + 1,
-                question.questions.len()
-            );
-            let prompt_room = (usize::from(rows) / 3).max(1);
-            let wrapped = layout::hard_wrap(&q.prompt, page.width);
-            let mut lines: Vec<_> = wrapped.iter().take(prompt_room).cloned().collect();
-            if wrapped.len() > prompt_room {
-                if let Some(last) = lines.last_mut() {
-                    *last = layout::elide(&format!("{last}…"), page.width);
-                }
-            }
-            let hint = match q.kind {
-                paper_core::question::AnswerKind::FreeText => {
-                    lines.push(format!("› {}", editor.text.draft));
-                    "Enter Confirm · Esc Cancel turn"
-                }
-                _ => {
-                    let visible = usize::from(rows).saturating_sub(lines.len() + 3).max(1);
-                    let first = editor.selected.saturating_sub(visible.saturating_sub(1));
-                    for (index, choice) in q.choices.iter().enumerate().skip(first).take(visible) {
-                        let cursor = if index == editor.selected { "›" } else { " " };
-                        let mark = if editor.checked.contains(&index) {
-                            "[x] "
-                        } else if matches!(q.kind, paper_core::question::AnswerKind::MultiSelect) {
-                            "[ ] "
-                        } else {
-                            ""
-                        };
-                        lines.push(format!("{cursor} {mark}{choice}"));
-                    }
-                    if matches!(q.kind, paper_core::question::AnswerKind::MultiSelect) {
-                        "↑/↓ Move · Space Select · Enter Confirm · Esc Cancel turn"
-                    } else {
-                        "↑/↓ Move · Enter Confirm · Esc Cancel turn"
-                    }
-                }
-            };
-            let notice = if editor.pending {
+            use paper_core::question::AnswerKind::*;
+            let hint = if !self.connected {
+                "Disconnected · Reconnecting…"
+            } else if self.interrupt.is_some() {
+                "Press Ctrl+C again to exit"
+            } else if editor.pending {
                 "Sending answer…"
+            } else if let Some(notice) = self.status_notice() {
+                notice
+            } else if let Some(q) = question.questions.get(editor.index) {
+                match q.kind {
+                    FreeText => "Enter Confirm · Esc Cancel turn",
+                    SingleChoice => "↑/↓ Choose · Enter Confirm · Esc Cancel turn",
+                    MultiSelect => "↑/↓ Move · Space Toggle · Enter Confirm · Esc Cancel turn",
+                }
             } else {
-                self.status_notice().unwrap_or(hint)
+                "Enter Retry · Esc Cancel turn"
             };
-            return paint_dialog(page, rows, self.theme, &title, lines.iter(), notice);
+            let mut draws = paint_panel(page, rows, self.theme);
+            draws.push(paint::text(
+                [page.x, page.height],
+                layout::elide(hint, page.width),
+                if self.notice.is_some() {
+                    self.theme.warn
+                } else {
+                    self.theme.muted
+                },
+                false,
+            ));
+            return draws;
         }
         let unpadded_top = f32::from(rows.saturating_sub(editor_height as u16 + 1));
         let panel_y = snap_row((unpadded_top - PROMPT_PANEL_PADDING).max(0.0), page.cell[1]);
@@ -3234,6 +3297,17 @@ struct AnswerEditor {
     text: Composer,
     selected: usize,
     checked: HashSet<usize>,
+    hits: Vec<(Rect, usize)>,
+    reveal: bool,
+    size: Option<(usize, u16)>,
+}
+
+impl AnswerEditor {
+    fn toggle(&mut self) {
+        if !self.checked.insert(self.selected) {
+            self.checked.remove(&self.selected);
+        }
+    }
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {

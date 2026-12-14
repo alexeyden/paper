@@ -101,6 +101,7 @@ pub struct Viewport {
     choices: HashMap<BlockId, bool>,
     search: Option<(usize, Range<usize>)>,
     jump: Option<(usize, Option<usize>)>,
+    question_focus: Option<usize>,
     match_bounds: Vec<Rect>,
     pub counts: Counts,
 }
@@ -119,6 +120,7 @@ impl Default for Viewport {
             choices: HashMap::new(),
             search: None,
             jump: None,
+            question_focus: None,
             match_bounds: Vec::new(),
             counts: Counts::default(),
         }
@@ -354,6 +356,10 @@ impl Viewport {
         })
     }
 
+    pub fn reveal_question(&mut self, index: usize) {
+        self.question_focus = Some(index);
+    }
+
     pub fn jump_to(&mut self, index: usize, heading: Option<usize>) {
         self.jump = Some((index, heading));
     }
@@ -402,6 +408,22 @@ impl Viewport {
             }
         }
         self.restore(blocks);
+        if let Some(index) = self.question_focus.take().filter(|&i| i < blocks.len()) {
+            self.build(index, &blocks[index], geometry, theme, &image);
+            self.restore(blocks);
+            if let Some([_, row, _, height]) = self.layouts[&index].layout.focus {
+                let top = f64::from(self.y(index) + row);
+                let bottom = top + f64::from(height);
+                if top < 0.0 || bottom > page {
+                    let delta = if top < 0.0 {
+                        top - page * 0.25
+                    } else {
+                        (bottom - page + 0.5).min(top)
+                    };
+                    self.scroll_to(self.scroll + delta, blocks);
+                }
+            }
+        }
         self.match_bounds.clear();
         if let Some((index, bytes)) = self.search.clone() {
             if let Some(block) = blocks.get(index) {

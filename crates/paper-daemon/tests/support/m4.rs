@@ -199,7 +199,7 @@ async fn large_threaded_peer_message_waits_for_question_and_replays_once() {
     tokio::join!(left.probe(b""), right.probe(b""));
     right
         .until("question editor", |p| {
-            p.screen.text("chrome", "Which check should be retried?")
+            p.screen.text("sheet", "Which check should be retried?")
         })
         .await;
     right.send(b"\x1b[B").await;
@@ -215,7 +215,7 @@ async fn large_threaded_peer_message_waits_for_question_and_replays_once() {
     right.resize(78, 22);
     right
         .until("incoming send preserves question", |p| {
-            p.screen.text("chrome", "Which check should be retried?")
+            p.screen.text("sheet", "Which check should be retried?")
         })
         .await;
     drop(left);

@@ -96,8 +96,12 @@ work to child sessions with restricted tool access when you ask it to.
 Delegated agents may run for up to 50 rounds and are prompted to reserve
 the last one for their report.
 
-A waiting question appears in the sheet. Use the arrows and Enter to
-choose an answer, or type a response when a question asks for text.
+Questions appear directly in the sheet. Click a choice or use ↑/↓ to
+highlight it. For multiple selections, click or press Space to toggle each
+choice. For text questions, type in the highlighted field. Enter confirms
+each answer and sends the set after the final question. Esc cancels the turn.
+Use the wheel or Page Up and Page Down to review the conversation.
+Your prompt draft returns when the question closes.
 You can also answer from another terminal.
 
 ```sh

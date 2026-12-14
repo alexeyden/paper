@@ -710,24 +710,7 @@ impl Transcript {
                 self.status = Status::Waiting;
                 self.question = Some(question.clone());
                 self.passage = None;
-                let text = question
-                    .questions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, q)| {
-                        format!(
-                            "{}. {}{}",
-                            i + 1,
-                            q.prompt,
-                            if q.choices.is_empty() {
-                                String::new()
-                            } else {
-                                format!("\n   {}", q.choices.join(" / "))
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = Self::question_text(question, None);
                 self.question_block = Some(self.push(Content::Plain {
                     label: Some("Waiting for your answer".into()),
                     text,
@@ -740,12 +723,13 @@ impl Transcript {
                     .as_ref()
                     .is_some_and(|question| question.id == *id)
                 {
-                    let label = match resolution {
-                        paper_core::question::Resolution::Answered { .. } => "Answered",
-                        paper_core::question::Resolution::TimedOut => "Question timed out",
-                        paper_core::question::Resolution::Cancelled => "Question cancelled",
+                    use paper_core::question::Resolution::*;
+                    let (label, answers) = match resolution {
+                        Answered { answers } => ("Answered", Some(answers.as_slice())),
+                        TimedOut => ("Question timed out", None),
+                        Cancelled => ("Question cancelled", None),
                     };
-                    self.close_question(label);
+                    self.close_question(label, answers);
                     self.status = Status::Busy;
                 }
             }
@@ -833,7 +817,7 @@ impl Transcript {
             Event::Usage(usage) => self.usage = Some(usage.clone()),
             Event::TurnCompleted(terminal) | Event::TurnFailed(terminal) => {
                 if &self.active == turn {
-                    self.close_question("Question closed");
+                    self.close_question("Question closed", None);
                     self.active = None;
                     self.passage = None;
                 }
@@ -914,13 +898,60 @@ impl Transcript {
         }
     }
 
-    fn close_question(&mut self, title: &str) {
-        self.question = None;
-        if let Some(index) = self.question_block.take() {
-            if let Content::Plain { label, .. } = &mut self.blocks[index].content {
-                *label = Some(title.into());
+    pub fn show_question(&mut self, widget: paper_ui::sheet::QuestionWidget) -> usize {
+        let content = Content::Question(widget);
+        if let Some(index) = self.question_block {
+            if self.blocks[index].content != content {
+                self.replace(index, content);
             }
-            self.touch(index);
+            index
+        } else {
+            // A paged attach can carry the pending question separately from the events.
+            let index = self.push(content);
+            self.question_block = Some(index);
+            index
+        }
+    }
+
+    fn question_text(
+        question: &paper_core::question::WaitingQuestion,
+        answers: Option<&[Value]>,
+    ) -> String {
+        question
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let detail = match answers.and_then(|items| items.get(i)) {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => q.choices.join(" / "),
+                };
+                let mut line = format!("{}. {}", i + 1, q.prompt);
+                if !detail.is_empty() {
+                    line.push_str("\n   ");
+                    line.push_str(&detail);
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn close_question(&mut self, title: &str, answers: Option<&[Value]>) {
+        if let (Some(question), Some(index)) = (self.question.take(), self.question_block.take()) {
+            self.replace(
+                index,
+                Content::Plain {
+                    label: Some(title.into()),
+                    text: Self::question_text(&question, answers),
+                    tone: Tone::Normal,
+                },
+            );
         }
     }
 

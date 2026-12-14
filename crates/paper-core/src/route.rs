@@ -8,6 +8,7 @@ pub enum ProviderId {
     Deepseek,
     Openai,
     Kimi,
+    Local,
 }
 
 impl ProviderId {
@@ -16,6 +17,7 @@ impl ProviderId {
             "deepseek" => Ok(Self::Deepseek),
             "openai" => Ok(Self::Openai),
             "kimi" => Ok(Self::Kimi),
+            "local" => Ok(Self::Local),
             _ => anyhow::bail!("Unsupported provider"),
         }
     }
@@ -25,6 +27,7 @@ impl ProviderId {
             Self::Deepseek => "deepseek",
             Self::Openai => "openai",
             Self::Kimi => "kimi",
+            Self::Local => "local",
         }
     }
 }
@@ -157,9 +160,13 @@ impl Selection {
         ensure!(
             !slug.is_empty()
                 && slug.len() <= 240
-                && slug
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')),
+                && (selected == ProviderId::Local || !slug.contains('/'))
+                && slug.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')
+                        })
+                }),
             "Invalid model name"
         );
         Ok(Self {

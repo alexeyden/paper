@@ -18,13 +18,19 @@ use tokio::{
     time::{timeout, Instant},
 };
 
-const OPTIONS: [&str; 4] = [
+const OPTIONS: [&str; 5] = [
     "Continue with ChatGPT",
     "OpenAI API key",
     "DeepSeek API key",
     "Kimi API key",
+    "Local API key",
 ];
-const KEY_PROVIDERS: [ProviderId; 3] = [ProviderId::Openai, ProviderId::Deepseek, ProviderId::Kimi];
+const KEY_PROVIDERS: [ProviderId; 4] = [
+    ProviderId::Openai,
+    ProviderId::Deepseek,
+    ProviderId::Kimi,
+    ProviderId::Local,
+];
 const POLL: Duration = Duration::from_millis(500);
 
 pub struct Login {
@@ -449,6 +455,7 @@ impl Login {
                     ProviderId::Openai => "OpenAI API key",
                     ProviderId::Deepseek => "DeepSeek API key",
                     ProviderId::Kimi => "Kimi API key",
+                    ProviderId::Local => "Local API key",
                 },
                 vec![
                     "Paste or type your API key.".into(),

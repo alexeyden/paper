@@ -249,6 +249,40 @@ pub struct Providers {
     pub deepseek: DeepSeekConfig,
     pub openai: OpenAiConfig,
     pub kimi: KimiConfig,
+    pub local: LocalConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LocalConfig {
+    pub base_url: String,
+    pub api_key_env: String,
+    pub idle_timeout_secs: u64,
+    /// Optional allowlist mapping Paper names to exact server model IDs.
+    pub models: HashMap<String, String>,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8888/v1".into(),
+            api_key_env: "LOCAL_API_KEY".into(),
+            idle_timeout_secs: 300,
+            models: HashMap::new(),
+        }
+    }
+}
+
+impl LocalConfig {
+    pub fn model_id<'a>(&'a self, slug: &'a str) -> Result<&'a str> {
+        if self.models.is_empty() {
+            return Ok(slug);
+        }
+        self.models
+            .get(slug)
+            .map(String::as_str)
+            .context("Unknown local model. Check [providers.local.models]")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,7 +394,7 @@ impl Config {
     pub fn selection(&self) -> Result<Selection> {
         let provider = ProviderId::parse(&self.defaults.provider)?;
         let auth = match provider {
-            ProviderId::Deepseek | ProviderId::Kimi => AuthMode::ApiKey,
+            ProviderId::Deepseek | ProviderId::Kimi | ProviderId::Local => AuthMode::ApiKey,
             ProviderId::Openai => self.providers.openai.auth,
         };
         let base = Selection {
@@ -416,6 +450,13 @@ impl Config {
             "content_width must be positive"
         );
         let default = config.selection()?;
+        for (alias, id) in &config.providers.local.models {
+            Selection::resolve(&default, None, Some(&format!("local/{alias}")))?;
+            ensure!(
+                !id.trim().is_empty() && !id.chars().any(char::is_control),
+                "Invalid local model ID"
+            );
+        }
         for (model, price) in &config.pricing {
             ensure!(
                 Selection::resolve(&default, None, Some(model))?.model == *model,
@@ -451,6 +492,10 @@ impl Config {
             "plan_weekly_fresh_tokens must be positive"
         );
         for (key, timeout) in [
+            (
+                &config.providers.local.api_key_env,
+                config.providers.local.idle_timeout_secs,
+            ),
             (
                 &config.providers.deepseek.api_key_env,
                 config.providers.deepseek.idle_timeout_secs,

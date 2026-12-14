@@ -231,6 +231,9 @@ impl Settings {
                 selection.route.account = self.auth.as_ref().and_then(|auth| auth.active());
             }
         }
+        if selection.route.provider == ProviderId::Local {
+            self.provider_configs.local.model_id(selection.slug())?;
+        }
         self.provider(&selection.route)?;
         Ok(selection)
     }
@@ -270,6 +273,10 @@ impl Settings {
                 )?)),
                 ProviderId::Openai => Ok(Arc::new(paper_providers::OpenAi::new(
                     &self.provider_configs.openai,
+                    key,
+                )?)),
+                ProviderId::Local => Ok(Arc::new(paper_providers::Local::new(
+                    &self.provider_configs.local,
                     key,
                 )?)),
                 ProviderId::Kimi => Ok(Arc::new(paper_providers::Kimi::new(

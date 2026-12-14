@@ -953,3 +953,65 @@ async fn startup_reuses_a_successful_model_and_offers_replacements_when_removed(
     fixture.await.unwrap();
     stop(daemon).await;
 }
+
+#[tokio::test]
+async fn local_alias_pins_chat_requests_and_child_models() {
+    let (base, requests) = mock(vec![
+        Response::Stream(tool("read", "fs_read", json!({"path":"note.txt"}))),
+        Response::Stream(choice(json!({"content":"read locally"}), None) + &done("stop")),
+        Response::Stream(choice(json!({"content":"local child"}), None) + &done("stop")),
+    ])
+    .await;
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(env.config.join("paper/config.toml"), format!(
+        "[routes]\nbulk = 'deepseek/deepseek-flash'\n[providers.local]\nbase_url = {base:?}\napi_key_env = 'M5_FIXTURE_KEY'\n[providers.local.models]\nsmall = 'org/test-gguf'\n"
+    )).unwrap();
+    let process = env
+        .command(daemon_binary())
+        .env("M5_FIXTURE_KEY", TEST_KEY)
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let unknown = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"model":"local/not-listed"}),
+        )
+        .await;
+    assert!(unknown.get("error").is_some(), "{unknown}");
+    let created = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"model":"local/small"}),
+        )
+        .await;
+    let id = created["result"]["session_id"].clone();
+    assert!(id.is_string(), "{created}");
+    let turn = prompt(&mut client, &id, "read the file").await;
+    assert!(matches!(
+        terminal(&env, &id, &turn).await.event,
+        Event::TurnCompleted(_)
+    ));
+    let child = client.call("agent.spawn",json!({"session_id":id,"prompt":"check","tools":["fs.read"],"operation_id":"local-child"})).await;
+    let child_id = child["result"]["session_id"].clone();
+    assert!(child_id.is_string(), "{child}");
+    let child_meta = client
+        .call("session.resolve", json!({"session_id":child_id}))
+        .await;
+    assert_eq!(child_meta["result"]["model"], "local/small");
+    let requests = requests.await.unwrap();
+    assert!(requests
+        .iter()
+        .all(|request| request["model"] == "org/test-gguf"));
+    assert_eq!(
+        requests[1]["messages"].as_array().unwrap().last().unwrap()["role"],
+        "tool"
+    );
+    let records = Journal::read_path_after(&m3::journal_path(&env, &id), 0).unwrap();
+    assert!(records.iter().any(
+        |r| matches!(&r.event,Event::Usage(u) if u.total_tokens==12 && u.cost_estimate.is_none())
+    ));
+    stop(process).await;
+}

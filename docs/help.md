@@ -15,7 +15,7 @@ Paper starts `paperd` automatically if needed.
 Choose **New session** or one of your 10 most recently active sessions with
 the arrow keys and Enter. Press Esc to exit the picker. To start a new session
 directly, run `paper --name NAME` or pass another session setting.
-Enter `/login` to continue with ChatGPT or enter an OpenAI, DeepSeek, or Kimi
+Enter `/login` to continue with ChatGPT or enter an OpenAI, DeepSeek, Kimi, or local server
 API key. Choose a model and check its billing mode. Type a prompt and press Enter.
 For example, ask Paper to summarize the files in the current directory.
 
@@ -219,6 +219,7 @@ paper -p 'Continue the review' --resume SESSION --output-format json
 paper -p 'Check the build' --output-format stream-json
 paper auth login deepseek --mode api-key
 paper auth login kimi --mode api-key
+paper auth login local --mode api-key
 paper doctor
 paper config get ui.theme
 paper config set ui.theme dark

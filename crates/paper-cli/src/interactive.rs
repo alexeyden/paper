@@ -794,6 +794,7 @@ impl App {
         let route = &self.transcript.route;
         if !self.connected
             || self.transcript.model.is_empty()
+            || route.provider == ProviderId::Local
             || (route.provider == ProviderId::Openai && !route.is_plan())
         {
             return;

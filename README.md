@@ -23,7 +23,7 @@ paper
 Run the last command in Veter, from the directory you want Paper to work in.
 Paper starts `paperd` automatically if needed.
 Type `/help` to read the [built-in manual](docs/help.md) and `/login` to choose
-ChatGPT plan sign-in or enter an OpenAI, DeepSeek, or Kimi API key. Pick a model
+ChatGPT plan sign-in or enter an OpenAI, DeepSeek, Kimi, or local server API key. Pick a model
 and review the billing mode before submitting your first prompt.
 
 `make install PREFIX="$HOME/my tools"` installs both executables in
@@ -127,6 +127,43 @@ pay-as-you-go developer API, set `base_url = "https://api.moonshot.ai/v1"`
 under `[providers.kimi]` and select `kimi/kimi-k3.1-pro` explicitly.
 `api_key_env` is configurable in the same section. Restart a running daemon
 after changing its environment or provider configuration.
+
+### Local models with Unsloth Studio
+
+Start Studio and load a tool-capable model. Add the following settings to
+`~/.config/paper/config.toml`, merging any existing tables. Match the context
+window to the size you loaded and use the exact model ID from `/v1/models`.
+
+```toml
+[defaults.model_context_windows]
+"local/qwen4-35b" = 32768
+
+[providers.local]
+base_url = "http://127.0.0.1:8888/v1"
+api_key_env = "UNSLOTH_API_KEY"
+
+[providers.local.models]
+qwen4-35b = "unsloth/Qwen4-35B-A3B-GGUF"
+```
+
+Restart the daemon after editing the config. Enter the Studio key at the
+masked prompt or provide it through `UNSLOTH_API_KEY` in the daemon environment.
+
+```sh
+paper daemon stop
+paper daemon start
+paper auth login local
+paper --model local/qwen4-35b
+```
+
+You can also select the local model with `/model`. Local sessions keep
+subagents on the local provider even when global task routes point to
+cloud models. The alias table limits model selection to those entries.
+Omit it to use the server's model IDs directly with a `local/` prefix.
+Other loopback servers supporting OpenAI-compatible streaming Chat
+Completions and tools can use the same provider.
+
+### Upgrading
 
 Before upgrading, stop the old daemon and back up the entire Paper state
 and configuration directories together. The state directory contains

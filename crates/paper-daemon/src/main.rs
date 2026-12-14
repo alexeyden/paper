@@ -26,6 +26,7 @@ async fn run() -> Result<()> {
     let key = |name: &str| env::var(name).ok().filter(|key| !key.is_empty());
     let deepseek_key = key(&config.providers.deepseek.api_key_env);
     let openai_key = key(&config.providers.openai.api_key_env);
+    let local_key = key(&config.providers.local.api_key_env);
     let kimi_key = key(&config.providers.kimi.api_key_env);
     let mut providers: HashMap<_, Arc<dyn Provider>> = HashMap::new();
     if let Some(key) = &deepseek_key {
@@ -47,6 +48,15 @@ async fn run() -> Result<()> {
         providers.insert(
             ProviderId::Kimi,
             Arc::new(Kimi::new(&config.providers.kimi, Some(key.clone()))?),
+        );
+    }
+    if let Some(key) = &local_key {
+        providers.insert(
+            ProviderId::Local,
+            Arc::new(paper_providers::Local::new(
+                &config.providers.local,
+                key.clone(),
+            )?),
         );
     }
     let brave_key = config.web.search.as_ref().and_then(|_| {
@@ -77,6 +87,7 @@ async fn run() -> Result<()> {
         .into_iter()
         .chain(openai_key)
         .chain(kimi_key)
+        .chain(local_key)
         .chain(key("DEEPSEEK_API_KEY"))
         .chain(key("OPENAI_API_KEY"))
         .chain(key("KIMI_API_KEY"))

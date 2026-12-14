@@ -50,6 +50,12 @@ async fn show_welcome_caret(pty: &mut Pty, draft: &str, column: f32) {
 async fn interactive_fresh_sheet_api_sign_in() {
     for (provider, model, arrows, inference) in [
         (
+            "local",
+            "unsloth/example-GGUF",
+            b"\x1b[B\x1b[B\x1b[B\x1b[B\r".as_slice(),
+            "/chat/completions",
+        ),
+        (
             "deepseek",
             "deepseek-flash",
             b"\x1b[B\x1b[B\r".as_slice(),
@@ -169,9 +175,9 @@ async fn interactive_fresh_sheet_api_sign_in() {
             matches!(records.last().map(|record| &record.event),
             Some(Event::TurnFailed(_)) if provider == "openai")
                 || matches!(records.last().map(|record| &record.event),
-                Some(Event::TurnCompleted(_)) if provider == "deepseek")
+                Some(Event::TurnCompleted(_)) if provider != "openai")
         );
-        if provider == "deepseek" {
+        if provider != "openai" {
             show(&mut pty, "first complete").await;
         } else {
             show(&mut pty, "401").await;

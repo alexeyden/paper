@@ -405,10 +405,22 @@ impl Session {
             .map_err(invalid)?
             .unwrap_or(paper_core::route::TaskClass::Bulk);
         let model = args["model"].as_str();
+        // Keep local work on the same endpoint even when a global task route is paid.
+        let local = meta.route.provider == paper_core::route::ProviderId::Local;
         let mut selection = self
             .settings
-            .select(&meta.selection(), None, model, Some(task_class), None, None)
+            .select(
+                &meta.selection(),
+                None,
+                model,
+                (!local).then_some(task_class),
+                None,
+                None,
+            )
             .map_err(invalid)?;
+        if local && selection.route.provider != meta.route.provider {
+            return Err(invalid("Local sessions require local subagents"));
+        }
         if seq.is_some()
             && model.is_some()
             && selection.route != meta.route

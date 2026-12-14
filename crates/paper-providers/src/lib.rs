@@ -2,6 +2,7 @@ mod chat;
 mod deepseek;
 mod http;
 mod kimi;
+mod local;
 mod openai;
 mod sse;
 
@@ -10,6 +11,7 @@ mod schema;
 
 pub use deepseek::DeepSeek;
 pub use kimi::Kimi;
+pub use local::Local;
 
 /// The tool name exposed in chat-completions requests.
 pub fn deepseek_tool_name(name: &str) -> String {

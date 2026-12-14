@@ -56,7 +56,18 @@ impl ChatCompletions {
             .map_err(|_| anyhow::anyhow!("invalid {label} base URL"))?
             .pop_if_empty()
             .extend(["chat", "completions"]);
-        let client = Client::builder()
+        let mut builder = Client::builder();
+        if provider == ProviderId::Local {
+            ensure!(
+                matches!(
+                    endpoint.host_str(),
+                    Some("127.0.0.1" | "[::1]" | "localhost")
+                ),
+                "Local provider requires a loopback URL"
+            );
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| anyhow::anyhow!("could not initialize {label} HTTP client"))?;

@@ -735,6 +735,7 @@ impl Connection {
                     "providers": [
                         {"id": "deepseek", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Deepseek)},
                         {"id": "openai", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Openai)},
+                        {"id": "local", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Local)},
                         {"id": "kimi", "auth": AuthMode::ApiKey, "configured": configured(ProviderId::Kimi)},
                     ],
                     "chatgpt": state.settings.auth.as_ref().map(|auth| auth.status()),
@@ -841,6 +842,10 @@ impl Connection {
                         ..Route::default()
                     },
                     Route {
+                        provider: ProviderId::Local,
+                        ..Route::default()
+                    },
+                    Route {
                         provider: ProviderId::Kimi,
                         ..Route::default()
                     },
@@ -870,6 +875,12 @@ impl Connection {
                                 models
                                     .into_iter()
                                     .filter_map(|model| {
+                                        // Local catalogs use raw IDs such as org/model.
+                                        let model = if provider == ProviderId::Local {
+                                            format!("local/{model}")
+                                        } else {
+                                            model
+                                        };
                                         Selection::resolve(
                                             &base,
                                             Some(provider.name()),

@@ -2922,3 +2922,59 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
     shutdown.cancel();
     serve.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn mermaid_sheet_renders_once_and_opens_the_cached_picture() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let opener = bin.join("xdg-open");
+    fs::write(&opener, "#!/bin/sh\ncp \"$1\" opened.png\n").unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let diagram = "```mermaid\nflowchart LR\nA-->B\n";
+    notify_fixture(&mut peer, 2, "text.delta", json!({"text":diagram})).await;
+    terminal
+        .until("streaming diagram source", |pty| {
+            pty.screen.text("sheet", "A-->B")
+        })
+        .await;
+    assert_eq!(terminal.screen.total_uploads, 0);
+    notify_fixture(
+        &mut peer,
+        3,
+        "text.delta",
+        json!({
+            "text":format!("```\n\n{diagram}```\n\n```mermaid\ninvalid diagram\n```")
+        }),
+    )
+    .await;
+    terminal
+        .until("two diagram previews and code fallback", |pty| {
+            pty.screen.text("sheet", "invalid diagram")
+                && pty.screen.element("sheet").is_some_and(|sheet| {
+                    sheet.jumps.len() == 2
+                        && sheet
+                            .commands
+                            .iter()
+                            .filter(|d| matches!(d, pty::Draw::Image { .. }))
+                            .count()
+                            == 2
+                })
+        })
+        .await;
+    assert_eq!(terminal.screen.total_uploads, 1);
+    let sheet = terminal.screen.element("sheet").unwrap();
+    let (revision, id) = (sheet.revision, sheet.jumps[0].0);
+    terminal.jump(revision, id).await;
+    timeout(DEADLINE, async {
+        while image::image_dimensions(env.cwd.join("opened.png")).is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}

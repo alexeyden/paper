@@ -39,8 +39,36 @@ pub fn parse(source: &str) -> Vec<Node> {
     let mut events = Parser::new_ext(
         source,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    );
+    )
+    .into_offset_iter()
+    .map(|(event, range)| {
+        // CommonMark closes unfinished fences at EOF. While a response is
+        // streaming, keep those as ordinary code until the delimiter arrives.
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {
+            if info
+                .split_whitespace()
+                .next()
+                .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+                && !closed_fence(&source[range])
+            {
+                return Event::Start(Tag::CodeBlock(CodeBlockKind::Indented));
+            }
+        }
+        event
+    });
     blocks(&mut events, None, 0)
+}
+
+fn closed_fence(block: &str) -> bool {
+    let Some(marker @ (b'`' | b'~')) = block.bytes().next() else {
+        return false;
+    };
+    let width = block.bytes().take_while(|&b| b == marker).count();
+    let Some((_, last)) = block.rsplit_once('\n') else {
+        return false;
+    };
+    let last = last.trim_matches([' ', '\t', '>', '\r']);
+    last.len() >= width && last.bytes().all(|b| b == marker)
 }
 
 pub(crate) fn outline(source: &str) -> ResponseOutline {

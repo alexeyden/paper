@@ -24,3 +24,6 @@ image.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 url = "2"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
+tempfile.workspace = true

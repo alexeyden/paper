@@ -10,6 +10,18 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const DISCLOSURE_ICON_SCALE: f32 = 2.0;
 const DISCLOSURE_HEIGHT: f32 = DISCLOSURE_ICON_SCALE;
+pub const MERMAID_LIMIT: usize = 16 * 1024;
+// A NUL cannot occur in a filesystem path. Key diagrams by their complete
+// bounded source and palette so identical diagrams share a session cache entry.
+const MERMAID_LIGHT: &str = "\0mermaid:light:";
+const MERMAID_DARK: &str = "\0mermaid:dark:";
+
+pub fn diagram_source(key: &str) -> Option<(&str, bool)> {
+    key.strip_prefix(MERMAID_LIGHT)
+        .map(|s| (s, false))
+        .or_else(|| key.strip_prefix(MERMAID_DARK).map(|s| (s, true)))
+}
+
 pub const BLOCK_GAP: f32 = 0.75;
 pub(crate) const COLLAPSED_HEIGHT: f64 = (DISCLOSURE_HEIGHT + BLOCK_GAP) as f64;
 
@@ -69,6 +81,7 @@ pub struct Layout {
     pub(crate) link_hits: Vec<(usize, usize)>,
     pub code: Vec<String>,
     pub image_sizes: Vec<(String, Option<[u32; 2]>)>,
+    pub(crate) pending_diagrams: Vec<(usize, usize)>,
     pub(crate) heading_rows: Vec<f32>,
     pub(crate) search: Option<TextMap>,
     short: Vec<usize>,
@@ -123,6 +136,7 @@ impl Layout {
                 link_hits: Vec::new(),
                 code: Vec::new(),
                 image_sizes: Vec::new(),
+                pending_diagrams: Vec::new(),
                 heading_rows: Vec::new(),
                 search: (mode != Mode::Draw).then(|| TextMap::new(mode == Mode::Highlight)),
                 short: Vec::new(),
@@ -494,6 +508,42 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         self.search_wrapped(source, capacity, [text_x, top + 0.3], false);
         if self.mode == Mode::Index {
             return;
+        }
+
+        // The highlight pass keeps the searchable code rows and their exact
+        // offsets. Normal layout replaces them once a preview is available.
+        if self.mode == Mode::Draw
+            && language.is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+            && !source.trim().is_empty()
+            && code.len() <= MERMAID_LIMIT
+        {
+            let prefix = if self.theme.paper == Theme::DARK.paper {
+                MERMAID_DARK
+            } else {
+                MERMAID_LIGHT
+            };
+            let path = format!("{prefix}{code}");
+            if (self.image)(&path).is_some() {
+                self.inlines(
+                    vec![Inline::Image {
+                        path,
+                        alt: "Mermaid diagram".into(),
+                        link: false,
+                    }],
+                    x,
+                    width,
+                    1.0,
+                    0,
+                );
+                self.laid.code.push(code);
+                return;
+            }
+            // The background rectangle spans the full source block. Queue a
+            // render only when that rectangle reaches the visible sheet.
+            self.laid
+                .pending_diagrams
+                .push((self.laid.items.len(), self.laid.image_sizes.len()));
+            self.laid.image_sizes.push((path, None));
         }
 
         let spans = language.and_then(|language| highlight::code(language, &code, self.theme));

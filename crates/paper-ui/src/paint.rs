@@ -176,6 +176,13 @@ pub fn sheet(
             if result.commands.len() >= limit {
                 break;
             }
+            if let Ok(pos) = layout
+                .pending_diagrams
+                .binary_search_by_key(&item_index, |&(item, _)| item)
+            {
+                let ordinal = layout.pending_diagrams[pos].1;
+                result.images.push(layout.image_sizes[ordinal].0.clone());
+            }
             let mut draw = match item {
                 Item::Draw(draw) => translated(draw.clone(), page.x, y),
                 Item::Image {

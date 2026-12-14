@@ -2,7 +2,10 @@ use image::{codecs::webp::WebPEncoder, imageops::FilterType, ImageEncoder, Image
 use paper_core::artifact::{
     local_image_path, relative_path, IMAGE_LIMIT as FILE_LIMIT, IMAGE_SIDE_LIMIT, URL_PREFIX,
 };
-use paper_ui::wire::{Caps, Packet};
+use paper_ui::{
+    layout::diagram_source,
+    wire::{Caps, Packet},
+};
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, Metadata, OpenOptions},
@@ -55,6 +58,7 @@ struct Asset {
 }
 
 struct Entry {
+    preview: Option<tempfile::TempPath>,
     version: Option<FileVersion>,
     seen: u64,
     checked: Instant,
@@ -74,10 +78,10 @@ pub struct Images {
     assets: HashMap<FileVersion, Weak<Asset>>,
     pending: HashSet<String>,
     uploaded: HashSet<String>,
-    jobs: JoinSet<(String, ReadResult)>,
+    jobs: JoinSet<(String, ReadResult, Option<tempfile::TempPath>)>,
 }
 
-pub fn image_path(path: &str, cwd: &Path, session: Option<&Path>) -> Option<std::path::PathBuf> {
+fn image_path(path: &str, cwd: &Path, session: Option<&Path>) -> Option<std::path::PathBuf> {
     if let Some(artifact) = path.strip_prefix(URL_PREFIX) {
         session
             .zip(relative_path(artifact))
@@ -97,13 +101,25 @@ impl Images {
         Some(format!("{prefix}img.{}", asset.serial))
     }
 
+    pub fn open_path(
+        &self,
+        path: &str,
+        cwd: &Path,
+        session: Option<&Path>,
+    ) -> Option<std::path::PathBuf> {
+        if diagram_source(path).is_some() {
+            return Some(self.entries.get(path)?.preview.as_ref()?.to_path_buf());
+        }
+        image_path(path, cwd, session)
+    }
+
     pub fn request(&mut self, path: &str, cwd: &Path, session: Option<&Path>, caps: Caps) -> bool {
         let mut previous = None;
         let mut has_asset = false;
         if let Some(entry) = self.entries.get_mut(path) {
             entry.seen = self.frame;
             has_asset = entry.asset.is_some();
-            if entry.checked.elapsed() < RECHECK {
+            if diagram_source(path).is_some() || entry.checked.elapsed() < RECHECK {
                 return has_asset;
             }
             previous = entry.version;
@@ -118,13 +134,30 @@ impl Images {
         {
             return has_asset;
         }
+        if diagram_source(path).is_some() {
+            self.pending.insert(path.into());
+            let key = path.to_owned();
+            self.jobs.spawn(async move {
+                let (source, dark) = diagram_source(&key).unwrap();
+                let Ok(preview) = crate::mermaid::render(source, dark).await else {
+                    return (key, ReadResult::Loaded(None, None), None);
+                };
+                tokio::task::spawn_blocking(move || {
+                    let result = read(&preview, caps, None);
+                    (key, result, Some(preview))
+                })
+                .await
+                .expect("diagram decoder")
+            });
+            return true;
+        }
         let Some(file) = image_path(path, cwd, session) else {
             return false;
         };
         self.pending.insert(path.into());
         let path = path.to_owned();
         self.jobs
-            .spawn_blocking(move || (path, read(&file, caps, previous)));
+            .spawn_blocking(move || (path, read(&file, caps, previous), None));
         true
     }
 
@@ -132,7 +165,7 @@ impl Images {
         if self.jobs.is_empty() {
             return std::future::pending().await;
         }
-        let Some(Ok((path, result))) = self.jobs.join_next().await else {
+        let Some(Ok((path, result, preview))) = self.jobs.join_next().await else {
             return false;
         };
         self.pending.remove(&path);
@@ -160,6 +193,7 @@ impl Images {
         self.entries.insert(
             path,
             Entry {
+                preview: preview.filter(|_| asset.is_some()),
                 version,
                 seen: self.frame,
                 checked: Instant::now(),

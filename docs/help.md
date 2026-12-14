@@ -32,8 +32,12 @@ For example, ask Paper to summarize the files in the current directory.
 - Tab completes an `@file` path or switches to the transcript.
 - The wheel and Page Up or Page Down scroll. With the transcript focused,
   Up/Down or `j`/`k` scroll one line, Ctrl+U/D scroll half a page, and `g`/`G`
-  jump to the first or latest entries. Sheet blocks have no selection,
-  collapse, inspector, copy, or link actions.
+  jump to the first or latest entries.
+- Click a link, picture, or Mermaid diagram to open it. In Veter, press
+  Ctrl+Shift+F and type its jump label to open it from the keyboard.
+- Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
+  renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
+  source. If a diagram cannot render, its code stays visible.
 - Long sessions open at the latest entries. Scroll up to load earlier history.
   Paper prepares two screens beyond each viewport edge and fetches the next
   history window before the boundary. With the transcript focused, Home jumps

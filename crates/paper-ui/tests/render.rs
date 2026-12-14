@@ -777,3 +777,69 @@ fn anchored_reading_survives_image_arrival_collapse_resize_and_streaming() {
     assert_eq!(view.top(), anchor);
     assert!((view.y(anchor) - y).abs() < 0.01);
 }
+
+#[test]
+fn mermaid_only_queues_complete_visible_fences_and_restores_preview_after_search() {
+    use paper_ui::layout::{diagram_source, MERMAID_LIMIT};
+    let geometry = Geometry {
+        width: 40,
+        cell: [10, 20],
+    };
+    for source in [
+        "```mermaid\nflowchart LR\nA-->B\n".to_owned(),
+        "````mermaid\nflowchart LR\nA-->B\n```".to_owned(),
+        format!("```mermaid\n{}\n```", "x".repeat(MERMAID_LIMIT + 1)),
+    ] {
+        let layout = Layout::build(&markdown(1, source), true, geometry, Theme::LIGHT, &|_| {
+            None
+        });
+        assert!(layout.image_sizes.is_empty());
+        assert_eq!(layout.code.len(), 1);
+    }
+    let code = "flowchart LR\nA-->Needle\n";
+    for (fence, theme, dark) in [("```", Theme::LIGHT, false), ("~~~", Theme::DARK, true)] {
+        let blocks = [markdown(
+            1,
+            format!("{fence}Mermaid title\n{code}{fence}\n"),
+        )];
+        let mut view = Viewport::default();
+        let visible = view.measure(&blocks, 20., geometry, theme, [0], |_| None);
+        let page = Page::new(50, 20., 40, geometry.cell);
+        let frame = sheet(page, theme, &view, visible, Controls::ReadOnly, 128, |_| {
+            None
+        });
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(diagram_source(&frame.images[0]), Some((code, dark)));
+        assert_eq!(view.layout(0).unwrap().code, [code]);
+        let size = |_: &str| Some([800, 200]);
+        let visible = view.measure(&blocks, 20., geometry, theme, [], size);
+        let frame = sheet(page, theme, &view, visible, Controls::ReadOnly, 128, |_| {
+            Some("preview".into())
+        });
+        assert!(frame.commands.iter().any(|draw| matches!(
+            draw,
+            Draw::Image {
+                bounds: [_, _, 40., 5.],
+                ..
+            }
+        )));
+        let matched = Text::new(Layout::search_source(&blocks[0], geometry))
+            .matches("needle")
+            .next()
+            .unwrap();
+        view.set_search(Some((0, matched)), &blocks);
+        view.measure(&blocks, 20., geometry, theme, [], size);
+        assert_eq!(view.match_bounds().count(), 1);
+        assert!(shape(view.layout(0).unwrap())
+            .iter()
+            .any(|row| row.0.contains("Needle")));
+        view.set_search(None, &blocks);
+        view.measure(&blocks, 20., geometry, theme, [], size);
+        assert!(view
+            .layout(0)
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Image { .. })));
+    }
+}

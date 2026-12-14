@@ -2510,7 +2510,7 @@ impl App {
                     }
                     layout::Action::Image(index) => {
                         let (path, _) = &layout.image_sizes[index];
-                        let Some(path) = crate::images::image_path(
+                        let Some(path) = self.images.open_path(
                             path,
                             Path::new(&self.transcript.cwd),
                             session_dir.as_deref(),

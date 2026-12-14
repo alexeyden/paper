@@ -496,7 +496,7 @@ impl Viewport {
         if self.layouts.get(&index).is_some_and(|entry| {
             entry.revision == block.revision
                 && entry.open == open
-                && (!searchable || entry.layout.search.is_some())
+                && searchable == entry.layout.search.is_some()
                 && entry
                     .layout
                     .image_sizes

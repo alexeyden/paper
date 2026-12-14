@@ -7,6 +7,7 @@ mod input;
 mod interactive;
 mod live;
 mod login;
+mod mermaid;
 mod search;
 mod tasks;
 mod terminal;
@@ -168,6 +169,9 @@ enum Daemon {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(mermaid::WORKER.as_ref()) {
+        return mermaid::worker();
+    }
     let args = Args::parse();
     use clap::CommandFactory as _;
     if args.command.is_some() && args.prompt.is_some() {

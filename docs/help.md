@@ -37,6 +37,8 @@ For example, ask Paper to summarize the files in the current directory.
   jump to the first or latest entries.
 - Click a link, picture, or Mermaid diagram to open it. In Veter, press
   Ctrl+Shift+F and type its jump label to open it from the keyboard.
+  Over SSH, Veter opens web links and images on your desktop. Remote files
+  require `vsend` on the SSH server.
 - Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
   renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
   source. If a diagram cannot render, its code stays visible.

@@ -11,7 +11,7 @@ async fn interactive_peer_with_command_limit(
     env: &Env,
     commands: u32,
 ) -> (pty::Pty, BufReader<UnixStream>) {
-    let (terminal, peer, _) = interactive_peer_with_options(env, commands, false).await;
+    let (terminal, peer, _) = interactive_peer_with_options(env, commands, false, false).await;
     (terminal, peer)
 }
 
@@ -19,6 +19,7 @@ async fn interactive_peer_with_options(
     env: &Env,
     commands: u32,
     account_status: bool,
+    ssh: bool,
 ) -> (pty::Pty, BufReader<UnixStream>, UnixListener) {
     fs::create_dir_all(env.socket().parent().unwrap()).unwrap();
     let listener = UnixListener::bind(env.socket()).unwrap();
@@ -32,6 +33,9 @@ async fn interactive_peer_with_options(
         ])
         .unwrap(),
     );
+    if ssh {
+        command.env("SSH_TTY", "/dev/pts/1");
+    }
     let mut pty = pty::Pty::spawn(command, 80, 24);
     pty.probe_with_command_limit(b"A", commands).await;
     let (peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
@@ -423,6 +427,9 @@ async fn sheet_jump_labels_open_links_and_pictures() {
         .await;
     let sheet = terminal.screen.element("sheet").unwrap();
     assert!(sheet.jumps[0].1.len() > 1);
+    assert_eq!(sheet.actions[0], (1, "https://example.test/guide".into()));
+    assert_eq!(sheet.actions[1].0, 2);
+    assert_eq!(sheet.actions[2], (1, "https://example.test/linked".into()));
     let ids: Vec<_> = sheet.jumps.iter().map(|jump| jump.0).collect();
     let revision = sheet.revision;
     terminal.jump(revision, ids[0]).await;
@@ -434,7 +441,6 @@ async fn sheet_jump_labels_open_links_and_pictures() {
         })
         .await;
     let opened = env.cwd.join("opened");
-    let mut expected = String::new();
     let current = terminal.screen.element("sheet").unwrap().revision;
     terminal.jump(revision, ids[0]).await;
     assert!(terminal
@@ -447,27 +453,18 @@ async fn sheet_jump_labels_open_links_and_pictures() {
         .eq(ids.iter().copied()));
     let unknown = (0..).find(|id| !ids.contains(id)).unwrap();
     terminal.jump(current, unknown).await;
-    for (index, destination) in [
-        "https://example.test/guide",
-        picture.to_str().unwrap(),
-        "https://example.test/linked",
-    ]
-    .iter()
-    .enumerate()
-    {
-        if index != 0 {
-            terminal.jump(current, ids[index]).await;
-        }
-        expected.push_str(destination);
-        expected.push('\n');
-        timeout(DEADLINE, async {
-            while fs::read_to_string(&opened).ok().as_ref() != Some(&expected) {
-                sleep(Duration::from_millis(10)).await;
-            }
+    // These are notifications only. Neither Web nor Image may launch
+    // the same target a second time on the client.
+    terminal.jump(current, ids[1]).await;
+    terminal.jump(current, ids[2]).await;
+    // A linked image has no text to recolor. Synchronize on the next input.
+    terminal.send(b"after jumps").await;
+    terminal
+        .until("input after jumps", |p| {
+            p.screen.text("chrome", "after jumps")
         })
-        .await
-        .unwrap();
-    }
+        .await;
+    assert!(!opened.exists());
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
@@ -882,7 +879,8 @@ async fn interactive_arrow_scrolling_handles_tall_blocks_and_returns_to_the_tail
 #[tokio::test]
 async fn interactive_status_shows_the_selected_accounts_usage() {
     let env = Env::new();
-    let (mut terminal, mut peer, listener) = interactive_peer_with_options(&env, 4096, true).await;
+    let (mut terminal, mut peer, listener) =
+        interactive_peer_with_options(&env, 4096, true, false).await;
     let (balance_peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     let mut balance_peer = BufReader::new(balance_peer);
     let init = expect_cli_request(&mut balance_peer, "initialize").await;
@@ -2960,14 +2958,8 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
 }
 
 #[tokio::test]
-async fn mermaid_sheet_renders_once_and_opens_the_cached_picture() {
-    use std::os::unix::fs::PermissionsExt as _;
+async fn mermaid_sheet_renders_once_and_publishes_the_uploaded_image() {
     let env = Env::new();
-    let bin = env._root.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let opener = bin.join("xdg-open");
-    fs::write(&opener, "#!/bin/sh\ncp \"$1\" opened.png\n").unwrap();
-    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
     let diagram = "```mermaid\nflowchart LR\nA-->B\n";
     notify_fixture(&mut peer, 2, "text.delta", json!({"text":diagram})).await;
@@ -3002,15 +2994,8 @@ async fn mermaid_sheet_renders_once_and_opens_the_cached_picture() {
         .await;
     assert_eq!(terminal.screen.total_uploads, 1);
     let sheet = terminal.screen.element("sheet").unwrap();
-    let (revision, id) = (sheet.revision, sheet.jumps[0].0);
-    terminal.jump(revision, id).await;
-    timeout(DEADLINE, async {
-        while image::image_dimensions(env.cwd.join("opened.png")).is_err() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(sheet.actions[0].0, 2);
+    assert_eq!(sheet.actions[0], sheet.actions[1]);
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
@@ -3069,4 +3054,60 @@ async fn theme_switch_repaints_visible_text_and_persists_for_new_sheets() {
         .await;
     assert!(dark(&sheet));
     stop(daemon).await;
+}
+
+#[tokio::test]
+async fn ssh_file_jump_hands_the_tty_to_vsend_then_resumes_input() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let sender = bin.join("vsend");
+    fs::write(
+        &sender,
+        r#"#!/bin/sh
+test -t 0 && test -t 1 || exit 1
+for path do :; done
+printf '%s' "$path" > sent
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&sender, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut terminal, mut peer, _listener) =
+        interactive_peer_with_options(&env, 4096, false, true).await;
+    notify_fixture(
+        &mut peer,
+        2,
+        "text.delta",
+        json!({"text":"[file](note.txt)"}),
+    )
+    .await;
+    terminal
+        .until("file action", |p| {
+            p.screen
+                .element("sheet")
+                .is_some_and(|s| s.actions.len() == 1)
+        })
+        .await;
+    let sheet = terminal.screen.element("sheet").unwrap();
+    assert_eq!(sheet.actions[0].0, 0);
+    let (rev, id) = (sheet.revision, sheet.jumps[0].0);
+    terminal.jump(rev, id).await;
+    terminal
+        .until("transfer completed", |p| {
+            p.screen.text("chrome", "File sent to Veter")
+        })
+        .await;
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("sent")).unwrap(),
+        env.cwd.join("note.txt").to_str().unwrap()
+    );
+    terminal.send(b"resume").await;
+    terminal
+        .until("prompt still active", |p| {
+            p.screen.text("chrome", "Aresume")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
 }

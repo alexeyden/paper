@@ -13,7 +13,7 @@ use crate::{
     toc::{Target as TocTarget, Toc},
     Selection,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use paper_blocks::Transcript;
 use paper_core::{
     config::{Paths, Theme as ThemeSetting, UiConfig},
@@ -28,7 +28,7 @@ use paper_ui::{
     sheet::{Block, BlockId, Content, QuestionInput, QuestionWidget},
     theme::Theme,
     viewport::Viewport,
-    wire::{command_batches, Caps, Draw, Packet, Rect},
+    wire::{command_batches, Caps, Draw, JumpAction, Packet, Rect},
 };
 use serde_json::{json, Value};
 use std::{
@@ -142,6 +142,16 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
             }
             bytes.clear();
         }
+        // vsend owns the PTY while it exchanges VFT frames. Do not let
+        // Paper consume its replies or interleave unrelated graphic updates.
+        if let Some(path) = app.transfer.take() {
+            let result = send_file(&path).await;
+            app.set_command_notice(Some(match result {
+                Ok(()) => "File sent to Veter".into(),
+                Err(error) => format!("Could not send file: {error}"),
+            }));
+            app.dirty = true;
+        }
         if terminal.pending_escape() || keys.waiting_escape() {
             escape.get_or_insert_with(|| Instant::now() + ESCAPE_TIME);
         } else {
@@ -208,7 +218,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                         if let Some(index) = app.sheet_actions.iter().take(app.published_actions)
                             .position(|action| action.id == jump.action)
                         {
-                            app.activate(index);
+                            app.activate(index, true);
                         }
                     }
                 }
@@ -623,6 +633,7 @@ enum Destination {
 struct SheetAction {
     id: u32,
     destination: Destination,
+    jump: JumpAction,
     regions: Vec<Rect>,
 }
 
@@ -658,6 +669,7 @@ struct App {
     published_actions: usize,
     visited_links: HashSet<String>,
     opening_links: tokio::task::JoinSet<Result<()>>,
+    transfer: Option<std::path::PathBuf>,
     turn: Turn,
     connecting: bool,
     connected: bool,
@@ -721,6 +733,7 @@ impl App {
             published_actions: 0,
             visited_links: HashSet::new(),
             opening_links: tokio::task::JoinSet::new(),
+            transfer: None,
             turn: Turn::Idle,
             connecting: false,
             connected: true,
@@ -2270,7 +2283,7 @@ impl App {
                 .iter()
                 .any(|&[left, top, w, h]| x >= left && x < left + w && y >= top && y < top + h)
         }) {
-            self.activate(action);
+            self.activate(action, false);
         }
     }
 
@@ -2285,11 +2298,19 @@ impl App {
             && self.info.is_none()
     }
 
-    fn activate(&mut self, action: usize) {
+    fn activate(&mut self, action: usize, from_jump: bool) {
         let Some(action) = self.sheet_actions.get(action) else {
             return;
         };
         self.dirty = true;
+        // The host has already handled these gestures. Acknowledge a
+        // visited link locally without also launching the remote desktop.
+        if from_jump && !matches!(action.jump, JumpAction::Client) {
+            if let Destination::Link(destination) = &action.destination {
+                self.visited_links.insert(destination.clone());
+            }
+            return;
+        }
         let target = match &action.destination {
             Destination::Picture(path) => path.clone().into_os_string(),
             Destination::Link(destination) => {
@@ -2305,6 +2326,19 @@ impl App {
                 }
             }
         };
+        if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+        {
+            if Path::new(&target).is_absolute() {
+                self.transfer = Some(target.into());
+            } else {
+                self.set_command_notice(Some(
+                    "Open this link with Veter's jump labels (Ctrl+Shift+F)".into(),
+                ));
+            }
+            return;
+        }
         self.opening_links.spawn(async move {
             let status = tokio::process::Command::new("xdg-open")
                 .arg(target)
@@ -2657,7 +2691,7 @@ impl App {
                 let Some(layout) = self.viewport.layout(target.index) else {
                     continue;
                 };
-                let destination = match target.action {
+                let (destination, jump) = match target.action {
                     layout::Action::Choice(index) => {
                         if let Some(editor) = &mut self.answer {
                             editor.hits.push((target.bounds, index));
@@ -2671,10 +2705,24 @@ impl App {
                             existing.regions.push(target.bounds);
                             continue;
                         }
-                        Destination::Link(layout.links[index].clone())
+                        let raw = &layout.links[index];
+                        let jump = url::Url::parse(raw)
+                            .ok()
+                            .filter(|url| {
+                                matches!(url.scheme(), "http" | "https")
+                                    && url.has_host()
+                                    && url.as_str().len() <= 8192
+                                    && !raw.chars().any(char::is_control)
+                            })
+                            .map(|url| JumpAction::Web(url.into()))
+                            .unwrap_or(JumpAction::Client);
+                        (Destination::Link(raw.clone()), jump)
                     }
                     layout::Action::Image(index) => {
                         let (path, _) = &layout.image_sizes[index];
+                        let Some(image) = self.images.id(path, &prefix) else {
+                            continue;
+                        };
                         let Some(path) = self.images.open_path(
                             path,
                             Path::new(&self.transcript.cwd),
@@ -2682,7 +2730,7 @@ impl App {
                         ) else {
                             continue;
                         };
-                        Destination::Picture(path)
+                        (Destination::Picture(path), JumpAction::Image(image))
                     }
                     _ => continue,
                 };
@@ -2696,6 +2744,7 @@ impl App {
                 actions.push(SheetAction {
                     id,
                     destination,
+                    jump,
                     regions: vec![target.bounds],
                 });
             }
@@ -2761,7 +2810,7 @@ impl App {
                 .map_while(|action| {
                     let count = budget.min(action.regions.len());
                     budget -= count;
-                    (count > 0).then_some((action.id, &action.regions[..count]))
+                    (count > 0).then_some((action.id, &action.jump, &action.regions[..count]))
                 })
                 .collect();
             self.published_actions = targets.len();
@@ -3638,6 +3687,23 @@ const PROMPT_GAP: f32 = 0.5;
 const PROMPT_PANEL_PADDING: f32 = 0.45;
 const PROMPT_PANEL_TOP_INSET: f32 = 0.2;
 const DIALOG_BODY_Y: f32 = 1.5;
+
+async fn send_file(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        tokio::fs::metadata(path).await?.is_file(),
+        "Expected a regular file"
+    );
+    let status = tokio::process::Command::new("vsend")
+        .args(["--no-progress", "--timeout-ms", "3000", "--"])
+        .arg(path)
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .context("Could not run vsend on the SSH server")?;
+    anyhow::ensure!(status.success(), "vsend failed ({status})");
+    Ok(())
+}
 
 fn link_destination(destination: &str, cwd: &Path) -> Result<std::ffi::OsString> {
     use url::{ParseError, Url};

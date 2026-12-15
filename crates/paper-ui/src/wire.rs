@@ -64,6 +64,13 @@ impl Caps {
 }
 
 #[derive(Debug, PartialEq)]
+pub enum JumpAction {
+    Client,
+    Web(String),
+    Image(String),
+}
+
+#[derive(Debug, PartialEq)]
 pub struct Jump {
     pub element: String,
     pub revision: u32,
@@ -423,13 +430,29 @@ impl Packet {
         }
     }
 
-    pub fn set_jump_targets(&mut self, name: &str, revision: u32, targets: &[(u32, &[Rect])]) {
+    pub fn set_jump_targets(
+        &mut self,
+        name: &str,
+        revision: u32,
+        targets: &[(u32, &JumpAction, &[Rect])],
+    ) {
         let mut body = Vec::new();
         id(&mut body, name);
         body.extend(revision.to_le_bytes());
         var(&mut body, targets.len());
-        for (action, regions) in targets {
-            body.extend(action.to_le_bytes());
+        for (action_id, action, regions) in targets {
+            body.extend(action_id.to_le_bytes());
+            match action {
+                JumpAction::Client => body.push(0),
+                JumpAction::Web(url) => {
+                    body.push(1);
+                    bytes(&mut body, url.as_bytes());
+                }
+                JumpAction::Image(image) => {
+                    body.push(2);
+                    id(&mut body, image);
+                }
+            }
             var(&mut body, regions.len());
             for rect in *regions {
                 units(&mut body, rect);

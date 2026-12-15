@@ -238,6 +238,7 @@ pub struct Element {
     pub clip: [f32; 2],
     pub reanchors: usize,
     pub revision: u32,
+    pub actions: Vec<(u8, String)>,
     pub jumps: Vec<(u32, Vec<[f32; 4]>)>,
     pub commands: Vec<Draw>,
 }
@@ -353,6 +354,7 @@ impl Screen {
                             clip,
                             reanchors: 0,
                             revision: 0,
+                            actions: Vec::new(),
                             jumps: Vec::new(),
                             commands
                         }
@@ -385,6 +387,7 @@ impl Screen {
                 let el = self.elements.get_mut(&id).unwrap();
                 el.commands = commands;
                 el.jumps.clear();
+                el.actions.clear();
                 self.updates += 1;
             }
             6 => {
@@ -394,6 +397,7 @@ impl Screen {
                 let el = self.elements.get_mut(&id).unwrap();
                 el.commands[index] = draw;
                 el.jumps.clear();
+                el.actions.clear();
                 self.command_updates += 1;
             }
             7 => {
@@ -411,6 +415,7 @@ impl Screen {
                 text.replace_range(range, &body.string());
                 assert!(text.len() <= 65536 && !text.chars().any(char::is_control));
                 el.jumps.clear();
+                el.actions.clear();
                 self.text_updates += 1;
             }
             12 => {
@@ -454,10 +459,23 @@ impl Screen {
                 let el = self.elements.get_mut(&body.string()).unwrap();
                 el.revision = body.u32();
                 let mut ids = HashSet::new();
+                el.actions.clear();
                 el.jumps = (0..body.var())
                     .map(|_| {
                         let id = body.u32();
                         assert!(ids.insert(id));
+                        let tag = body.u8();
+                        let target = match tag {
+                            0 => String::new(),
+                            1 => body.string(),
+                            2 => {
+                                let image = body.string();
+                                assert!(self.images.contains(&image));
+                                image
+                            }
+                            _ => panic!("invalid jump action"),
+                        };
+                        el.actions.push((tag, target));
                         let count = body.var();
                         assert!(count > 0);
                         (id, (0..count).map(|_| body.floats()).collect())

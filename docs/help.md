@@ -29,6 +29,8 @@ For example, ask Paper to summarize the files in the current directory.
   Alt+D or Ctrl+Delete deletes forward by word. Ctrl+W or Alt+Backspace
   deletes backward by word. Ctrl+D deletes the next character. Ctrl+U/K
   delete to the start or end of the line.
+- `/theme` toggles dark and light mode. Use `/theme dark` or `/theme light`
+  to choose directly. Paper updates this sheet and saves your choice for new sheets.
 - Tab completes an `@file` path or switches to the transcript.
 - The wheel and Page Up or Page Down scroll. With the transcript focused,
   Up/Down or `j`/`k` scroll one line, Ctrl+U/D scroll half a page, and `g`/`G`

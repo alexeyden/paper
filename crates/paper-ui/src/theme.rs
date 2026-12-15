@@ -1,6 +1,6 @@
 use crate::wire::Color;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub background: Color,
     pub paper: Color,
@@ -44,7 +44,7 @@ impl Theme {
         accent: [135, 199, 184, 255],
         visited_link: [198, 162, 229, 255],
         user_paper: [43, 66, 59, 255],
-        scrollbar: [6, 5, 5, 255],
+        scrollbar: [128, 115, 101, 255],
         warn: [238, 187, 123, 255],
         error: [251, 155, 147, 255],
         shadow: [0, 0, 0, 38],

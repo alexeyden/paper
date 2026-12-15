@@ -1271,6 +1271,17 @@ impl App {
     }
 
     fn show_operation(&mut self, method: &str, value: Value) {
+        if method == "config.set" && value["key"] == "ui.theme" {
+            self.theme = match value["value"].as_str() {
+                Some("dark") => Theme::DARK,
+                Some("light") => Theme::LIGHT,
+                _ => {
+                    self.notice = Some("Unknown theme returned by Paper".into());
+                    return;
+                }
+            };
+            return;
+        }
         if method == "model.list" {
             match serde_json::from_value::<Vec<paper_core::route::Selection>>(
                 value["models"].clone(),
@@ -1507,6 +1518,31 @@ impl App {
     fn submit(&mut self, live: &Live) -> bool {
         let draft = self.composer.draft.trim().to_owned();
         if self.local_command(&draft) {
+            return false;
+        }
+        let mut words = draft.split_whitespace();
+        if words.next() == Some("/theme") {
+            let name = match (words.next(), words.next()) {
+                (None, _) if self.theme == Theme::DARK => "light",
+                (None, _) => "dark",
+                (Some(name @ ("light" | "dark")), None) => name,
+                _ => {
+                    self.set_command_notice(Some("Use /theme [dark|light]".into()));
+                    return false;
+                }
+            };
+            if self.connected
+                && !self.connecting
+                && self.dispatch(
+                    live,
+                    Command::Operation {
+                        method: "config.set",
+                        args: json!({"key":"ui.theme","value":name}),
+                    },
+                )
+            {
+                self.composer.clear();
+            }
             return false;
         }
         if self.connected && !self.connecting {

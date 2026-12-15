@@ -94,7 +94,7 @@ pub struct Viewport {
     scroll: f64,
     page: f64,
     follow: bool,
-    geometry: Option<Geometry>,
+    layout_key: Option<(Geometry, Theme)>,
     heights: Heights,
     anchor: Option<Anchor>,
     layouts: HashMap<usize, Cached>,
@@ -113,7 +113,7 @@ impl Default for Viewport {
             scroll: 0.0,
             page: 0.0,
             follow: true,
-            geometry: None,
+            layout_key: None,
             heights: Heights::default(),
             anchor: None,
             layouts: HashMap::new(),
@@ -373,8 +373,9 @@ impl Viewport {
         changed: impl IntoIterator<Item = usize>,
         image: impl Fn(&str) -> Option<[u32; 2]>,
     ) -> Range<usize> {
-        if self.geometry != Some(geometry) {
-            self.geometry = Some(geometry);
+        // Cached draw commands include palette colors and themed diagram keys.
+        if self.layout_key != Some((geometry, theme)) {
+            self.layout_key = Some((geometry, theme));
             self.layouts.clear();
         }
         self.page = page;

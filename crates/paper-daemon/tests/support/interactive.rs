@@ -2978,3 +2978,59 @@ async fn mermaid_sheet_renders_once_and_opens_the_cached_picture() {
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
+
+#[tokio::test]
+async fn theme_switch_repaints_visible_text_and_persists_for_new_sheets() {
+    cli_binary();
+    let env = Env::new();
+    let (url, requests) = mock(vec![Response::Stream(
+        choice(json!({"content":"# Moonrise"}), None) + &done("stop"),
+    )])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let id = m3::create(&env).await;
+    let attach = || {
+        let mut command = env.command(cli_binary());
+        command.args(["attach", id.as_str().unwrap()]);
+        pty::Pty::spawn(command, 80, 24)
+    };
+    let painted = |p: &pty::Pty, ink, muted| {
+        [
+            ("sheet", "Moonrise", ink),
+            ("chrome", "Write a prompt", muted),
+        ]
+        .iter()
+        .all(|(layer, label, expected)| {
+            p.screen.element(layer).is_some_and(|e| {
+                e.commands.iter().any(|d|
+                matches!(d,pty::Draw::Text{text,color,..} if text==label && color==expected)
+            )
+            })
+        })
+    };
+    let dark = |p: &pty::Pty| painted(p, [235, 222, 201, 255], [177, 161, 142, 255]);
+    let light = |p: &pty::Pty| painted(p, [47, 41, 34, 255], [105, 91, 74, 255]);
+    let mut sheet = attach();
+    sheet.probe(b"").await;
+    sheet
+        .until("ready", |p| p.screen.text("chrome", "Write a prompt"))
+        .await;
+    sheet.send(b"Give me a heading\r").await;
+    sheet.until("initial light palette", light).await;
+    requests.await.unwrap();
+    sheet.send(b"/theme dark\r").await;
+    sheet.until("recolored sheet and composer", dark).await;
+    let mut second = attach();
+    second.probe(b"").await;
+    second.until("remembered dark palette", dark).await;
+    second.send(b"/theme\r").await;
+    second.until("toggle to light", light).await;
+    second.send(b"/theme blue\r").await;
+    second
+        .until("unsupported palette", |p| {
+            p.screen.text("chrome", "Use /theme")
+        })
+        .await;
+    assert!(dark(&sheet));
+    stop(daemon).await;
+}

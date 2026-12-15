@@ -36,7 +36,10 @@ Enter submits a prompt and Ctrl+J inserts a newline. Tab switches between the co
 
 Paper renders fenced `mermaid` blocks in assistant replies locally with [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer). Click a diagram or use a Veter jump label to open its PNG. Ctrl+F searches the original source. Incomplete fences, diagrams over 16 KiB, and render failures stay visible as code. Some Mermaid syntax and styling can differ from the official renderer. Headless output and saved transcripts retain the original Markdown.
 
-Set `theme = "dark"` or set the narrow reading width with `content_width = 80` under `[ui]` in `${XDG_CONFIG_HOME:-$HOME/.config}/paper/config.toml`. The [M1 validation notes](docs/m1-validation.md) cover the tested Veter revision and keyboard behavior.
+Use `/theme` to switch between light and dark. `/theme dark` and `/theme light`
+select a palette directly. The change applies to this sheet and is saved for new sheets.
+
+Set the narrow reading width with `content_width = 80` under `[ui]` in `${XDG_CONFIG_HOME:-$HOME/.config}/paper/config.toml`. The [M1 validation notes](docs/m1-validation.md) cover the tested Veter revision and keyboard behavior.
 
 For a headless turn, pass `-p`. Bare `paper` exits with status 1 when stdin or stdout is redirected, including with piped input.
 

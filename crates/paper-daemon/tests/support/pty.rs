@@ -227,6 +227,8 @@ pub struct Screen {
     images: HashSet<String>,
     pub total_uploads: usize,
     pub updates: usize,
+    pub command_updates: usize,
+    pub text_updates: usize,
     pub prefix: Option<String>,
 }
 
@@ -385,6 +387,32 @@ impl Screen {
                 el.jumps.clear();
                 self.updates += 1;
             }
+            6 => {
+                let id = body.string();
+                let index = body.var();
+                let draw = self.draw(body);
+                let el = self.elements.get_mut(&id).unwrap();
+                el.commands[index] = draw;
+                el.jumps.clear();
+                self.command_updates += 1;
+            }
+            7 => {
+                let id = body.string();
+                let index = body.var();
+                let el = self.elements.get_mut(&id).unwrap();
+                let Draw::Text { text, .. } = &mut el.commands[index] else {
+                    panic!("text update on non-text command")
+                };
+                let range = match body.u8() {
+                    0 => 0..text.len(),
+                    1 => body.var()..body.var(),
+                    _ => panic!("invalid text update mode"),
+                };
+                text.replace_range(range, &body.string());
+                assert!(text.len() <= 65536 && !text.chars().any(char::is_control));
+                el.jumps.clear();
+                self.text_updates += 1;
+            }
             12 => {
                 let id = body.string();
                 assert!(matches!(body.u8(), 1 | 2));
@@ -444,49 +472,51 @@ impl Screen {
     fn draws(&self, body: &mut Reader<'_>) -> Vec<Draw> {
         let count = body.var();
         assert!(count <= 4096);
-        (0..count)
-            .map(|_| match body.u8() {
-                1 | 2 => {
-                    body.color();
-                    let count = body.var();
-                    // Paper uses polygons for rounded geometry and one rect per rectangle command.
-                    match count {
-                        1 => Draw::Rect(body.floats()),
-                        16 => {
-                            for _ in 0..count {
-                                body.floats::<2>();
-                            }
-                            Draw::Shape
+        (0..count).map(|_| self.draw(body)).collect()
+    }
+
+    fn draw(&self, body: &mut Reader<'_>) -> Draw {
+        match body.u8() {
+            1 | 2 => {
+                body.color();
+                let count = body.var();
+                // Paper uses polygons for rounded geometry and one rect per rectangle command.
+                match count {
+                    1 => Draw::Rect(body.floats()),
+                    16 => {
+                        for _ in 0..count {
+                            body.floats::<2>();
                         }
-                        _ => panic!("unexpected number of shape vertices or rectangles"),
+                        Draw::Shape
                     }
+                    _ => panic!("unexpected number of shape vertices or rectangles"),
                 }
-                32 => {
-                    let at = body.floats();
-                    let align = body.u8();
-                    let color = body.color();
-                    body.u8();
-                    let [scale] = body.floats();
-                    let text = body.string();
-                    assert!(text.len() <= 65536 && !text.chars().any(char::is_control));
-                    Draw::Text {
-                        at,
-                        align,
-                        color,
-                        scale,
-                        text,
-                    }
+            }
+            32 => {
+                let at = body.floats();
+                let align = body.u8();
+                let color = body.color();
+                body.u8();
+                let [scale] = body.floats();
+                let text = body.string();
+                assert!(text.len() <= 65536 && !text.chars().any(char::is_control));
+                Draw::Text {
+                    at,
+                    align,
+                    color,
+                    scale,
+                    text,
                 }
-                33 => {
-                    let bounds = body.floats();
-                    let id = body.string();
-                    assert!(self.images.contains(&id), "missing image {id}");
-                    assert_eq!(body.u8(), 0);
-                    Draw::Image { id, bounds }
-                }
-                other => panic!("unexpected draw opcode {other}"),
-            })
-            .collect()
+            }
+            33 => {
+                let bounds = body.floats();
+                let id = body.string();
+                assert!(self.images.contains(&id), "missing image {id}");
+                assert_eq!(body.u8(), 0);
+                Draw::Image { id, bounds }
+            }
+            other => panic!("unexpected draw opcode {other}"),
+        }
     }
 }
 

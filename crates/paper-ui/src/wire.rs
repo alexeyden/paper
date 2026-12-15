@@ -248,6 +248,12 @@ pub fn command_batches(commands: Vec<Draw>, caps: Caps, elements: usize) -> Vec<
 
 fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
     let mut encoded = Vec::new();
+    let count = encode_commands(&mut encoded, commands, caps);
+    var(out, count);
+    out.extend(encoded);
+}
+
+fn encode_commands(encoded: &mut Vec<u8>, commands: &[Draw], caps: Caps) -> usize {
     let mut count = 0;
     for command in commands {
         if count == caps.commands {
@@ -267,21 +273,21 @@ fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
                     text_parts(text, *at, *scale, *right, caps.text).take(caps.commands - count)
                 {
                     encoded.push(32);
-                    units(&mut encoded, &anchor);
+                    units(encoded, &anchor);
                     encoded.push(if *right { 2 } else { 0 });
-                    flat(&mut encoded, *color);
+                    flat(encoded, *color);
                     encoded.push(*font);
-                    units(&mut encoded, &[*scale]);
-                    bytes(&mut encoded, chunk.as_bytes());
+                    units(encoded, &[*scale]);
+                    bytes(encoded, chunk.as_bytes());
                     written += 1;
                 }
                 written
             }
             Draw::Rect { bounds, color } => {
                 encoded.push(2);
-                flat(&mut encoded, *color);
+                flat(encoded, *color);
                 encoded.push(1);
-                units(&mut encoded, bounds);
+                units(encoded, bounds);
                 1
             }
             Draw::Rounded {
@@ -290,7 +296,7 @@ fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
                 color,
             } => {
                 encoded.push(1);
-                flat(&mut encoded, *color);
+                flat(encoded, *color);
                 encoded.push(16);
                 let (rx, ry) = (rx.min(w / 2.0), ry.min(h / 2.0));
                 for (cx, cy, start) in [
@@ -301,25 +307,21 @@ fn draw(out: &mut Vec<u8>, commands: &[Draw], caps: Caps) {
                 ] {
                     for step in 0..4 {
                         let angle = (start + 30.0 * step as f32).to_radians();
-                        units(
-                            &mut encoded,
-                            &[cx + rx * angle.cos(), cy + ry * angle.sin()],
-                        );
+                        units(encoded, &[cx + rx * angle.cos(), cy + ry * angle.sin()]);
                     }
                 }
                 1
             }
             Draw::Image { bounds, id: image } => {
                 encoded.push(33);
-                units(&mut encoded, bounds);
-                id(&mut encoded, image);
+                units(encoded, bounds);
+                id(encoded, image);
                 encoded.push(0);
                 1
             }
         };
     }
-    var(out, count);
-    out.extend(encoded);
+    count
 }
 
 #[derive(Default)]
@@ -363,6 +365,62 @@ impl Packet {
         id(&mut body, name);
         draw(&mut body, commands, caps);
         self.frame(5, NO_REPLY, &body);
+    }
+
+    /// Patch a stable, already split command batch. Prefer a single full
+    /// update when reflow changes the count or more than a row and caret.
+    pub fn patch(&mut self, name: &str, old: &[Draw], new: &[Draw], caps: Caps) {
+        let changes = old.iter().zip(new).enumerate().filter(|(_, (a, b))| a != b);
+        if old.len() != new.len() || changes.clone().nth(2).is_some() {
+            self.update(name, new, caps);
+            return;
+        }
+        for (index, (before, after)) in changes {
+            let mut body = Vec::new();
+            id(&mut body, name);
+            var(&mut body, index);
+            if let (
+                Draw::Text {
+                    text: a,
+                    at,
+                    color,
+                    scale,
+                    font,
+                    right,
+                },
+                Draw::Text {
+                    text: b,
+                    at: pos,
+                    color: ink,
+                    scale: size,
+                    font: face,
+                    right: align,
+                },
+            ) = (before, after)
+            {
+                if (at, color, scale, font, right) == (pos, ink, size, face, align) {
+                    // Veter ranges use byte offsets on UTF-8 boundaries.
+                    let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+                    let start = a.floor_char_boundary(common);
+                    let suffix = a[start..]
+                        .bytes()
+                        .rev()
+                        .zip(b[start..].bytes().rev())
+                        .take_while(|(x, y)| x == y)
+                        .count();
+                    let end = a.ceil_char_boundary(a.len() - suffix);
+                    body.push(1);
+                    var(&mut body, start);
+                    var(&mut body, end);
+                    bytes(&mut body, &b.as_bytes()[start..b.len() - (a.len() - end)]);
+                    self.frame(7, NO_REPLY, &body);
+                    continue;
+                }
+            }
+            let count = encode_commands(&mut body, std::slice::from_ref(after), caps);
+            debug_assert_eq!(count, 1);
+            self.frame(6, NO_REPLY, &body);
+        }
     }
 
     pub fn set_jump_targets(&mut self, name: &str, revision: u32, targets: &[(u32, &[Rect])]) {

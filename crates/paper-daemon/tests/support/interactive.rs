@@ -976,6 +976,42 @@ async fn interactive_usage_command_shows_provider_limits() {
 }
 
 #[tokio::test]
+async fn prompt_patches_only_the_text_and_caret_until_wrapping() {
+    let env = Env::new();
+    let (mut terminal, _peer) = interactive_peer(&env).await;
+    let initial = terminal.screen.updates;
+    terminal.send("é雪".as_bytes()).await;
+    terminal
+        .until("insert Unicode", |p| p.screen.text("chrome", "Aé雪"))
+        .await;
+    assert_eq!(terminal.screen.text_updates, 1);
+    assert_eq!(terminal.screen.command_updates, 1);
+    terminal.send(b"\x1b[D").await;
+    terminal
+        .until("move caret", |p| p.screen.command_updates == 2)
+        .await;
+    assert_eq!(terminal.screen.text_updates, 1);
+    terminal.send("\x7fê".as_bytes()).await;
+    terminal
+        .until("replace inside line", |p| p.screen.text("chrome", "Aê雪"))
+        .await;
+    assert_eq!(terminal.screen.text_updates, 2);
+    assert_eq!(terminal.screen.command_updates, 2);
+    assert_eq!(terminal.screen.updates, initial);
+
+    let height = terminal.screen.element("sheet").unwrap().clip[1];
+    terminal.send(&[b'x'; 80]).await;
+    terminal
+        .until("wrap resizes sheet", |p| {
+            p.screen.element("sheet").unwrap().clip[1] < height
+        })
+        .await;
+    assert!(terminal.screen.updates > initial);
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_prompt_moves_by_character_word_and_line_with_a_centered_caret() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;

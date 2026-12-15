@@ -148,6 +148,25 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
             escape = None;
         }
 
+        // Coalesce a single terminal read, but never make a key wait for the
+        // streaming timer. A pending background frame still gets painted.
+        if std::mem::take(&mut app.input_pending)
+            || frame_due.is_some_and(|at| at <= Instant::now())
+        {
+            let prompt_only = !std::mem::take(&mut app.dirty);
+            if !prompt_only {
+                app.trim_history(dimensions[1]);
+            }
+            app.frame(
+                &mut terminal,
+                dimensions,
+                reanchor,
+                &paths.state,
+                prompt_only,
+            )?;
+            reanchor = false;
+            frame_due = None;
+        }
         if app.dirty && frame_due.is_none() {
             frame_due = Some(Instant::now() + FRAME_TIME);
         }
@@ -281,13 +300,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                 }
                 app.dirty = true;
             }
-            _ = deadline(frame_due) => {
-                app.trim_history(dimensions[1]);
-                app.dirty = false;
-                app.frame(&mut terminal, dimensions, reanchor, &paths.state)?;
-                reanchor = false;
-                frame_due = None;
-            }
+            _ = deadline(frame_due) => {}
             Some(result) = app.opening_links.join_next(), if !app.opening_links.is_empty() => {
                 if let Err(error) = result.map_err(anyhow::Error::from).and_then(|result| result) {
                     app.set_command_notice(Some(error.to_string()));
@@ -664,6 +677,7 @@ struct App {
     history_advance: f64,
     fill_jump: Option<TocTarget>,
     dirty: bool,
+    input_pending: bool,
     interrupt: Option<Instant>,
     notice: Option<String>,
     command_notice: Option<(String, Instant)>,
@@ -726,6 +740,7 @@ impl App {
             history_advance: 0.0,
             fill_jump: None,
             dirty: true,
+            input_pending: false,
             interrupt: None,
             notice: None,
             command_notice: None,
@@ -1738,6 +1753,8 @@ impl App {
         admission: &mut Option<Admission>,
     ) -> Result<bool> {
         for key in keys {
+            self.input_pending = true;
+            let already_dirty = self.dirty;
             self.dirty = true;
             if self.picker.is_some() && self.picker_delete_key(&key) {
                 continue;
@@ -2008,6 +2025,9 @@ impl App {
                         self.command_notice = None;
                     }
                     self.composer.edit(key);
+                    // Preserve invalidations from other keys in this read or
+                    // a pending event, but an edit alone only affects chrome.
+                    self.dirty = already_dirty;
                 }
                 _ => {}
             }
@@ -2387,6 +2407,7 @@ impl App {
         [cols, rows]: [u16; 2],
         reanchor: bool,
         state: &Path,
+        prompt_only: bool,
     ) -> Result<()> {
         self.sync_answer();
         let mut page = if self.narrow {
@@ -2434,6 +2455,34 @@ impl App {
             )
         };
         sheet_page.height = page.height;
+        if prompt_only
+            && !reanchor
+            && !self.toc_shown
+            && self.viewport.page() == f64::from(page.height)
+        {
+            let commands =
+                self.chrome_commands(page, sheet_page, rows, editor_height, &editor, caret);
+            let batches = command_batches(commands, self.caps, self.caps.elements - 1);
+            // A change in the number of chrome layers changes the sheet's
+            // command budget, even if the height stayed the same.
+            if batches.len() == self.chrome.elements.len() {
+                let mut packet = Packet::default();
+                let name = format!("{}chrome", terminal.prefix());
+                for (i, (element, commands)) in
+                    self.chrome.elements.iter_mut().zip(batches).enumerate()
+                {
+                    packet.patch(
+                        &layer_name(&name, i),
+                        &element.commands,
+                        &commands,
+                        self.caps,
+                    );
+                    element.commands = commands;
+                }
+                terminal.send(packet)?;
+                return Ok(());
+            }
+        }
         if let Some(editor) = &self.answer {
             if editor.reveal && self.history.window.is_some() {
                 self.last_history();
@@ -2849,18 +2898,26 @@ impl App {
             return paint_dialog(page, rows, self.theme, title, lines.iter(), footer);
         }
         if let Some(startup) = self.setup.as_ref().filter(|_| self.picker.is_none()) {
+            // The first input frame can precede the admission result. Only
+            // advertise commands once the welcome editor accepts them.
+            if self.connecting {
+                return paint_dialog(
+                    page,
+                    rows,
+                    self.theme,
+                    "Opening your session…",
+                    std::iter::empty(),
+                    "",
+                );
+            }
             let room = usize::from(rows.saturating_sub(3));
             let editor_height = editor_height.min(room);
             let first = caret[1].saturating_sub(editor_height.saturating_sub(1));
             let prompt = if page.width >= 3 { "› " } else { "" };
             let mut lines = layout::hard_wrap(
-                if self.connecting {
-                    "Opening your session…"
-                } else {
-                    self.notice
-                        .as_deref()
-                        .unwrap_or("Sign in to start a session.")
-                },
+                self.notice
+                    .as_deref()
+                    .unwrap_or("Sign in to start a session."),
                 page.width,
             );
             lines.truncate(room - editor_height);
@@ -2884,7 +2941,7 @@ impl App {
                     "/login Sign in · /model Pick model · /help Manual · /quit"
                 },
             );
-            if !self.connecting && editor_height > 0 {
+            if editor_height > 0 {
                 draws.push(paint_caret(
                     page,
                     self.theme,

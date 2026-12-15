@@ -14,6 +14,8 @@ use crate::{
     Selection,
 };
 use anyhow::{Context, Result};
+mod links;
+use links::{LinkMenu, Operation, Target};
 use paper_blocks::Transcript;
 use paper_core::{
     config::{Paths, Theme as ThemeSetting, UiConfig},
@@ -28,7 +30,7 @@ use paper_ui::{
     sheet::{Block, BlockId, Content, QuestionInput, QuestionWidget},
     theme::Theme,
     viewport::Viewport,
-    wire::{command_batches, Caps, Draw, JumpAction, Packet, Rect},
+    wire::{command_batches, Caps, Draw, Packet, Rect},
 };
 use serde_json::{json, Value};
 use std::{
@@ -142,15 +144,8 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
             }
             bytes.clear();
         }
-        // vsend owns the PTY while it exchanges VFT frames. Do not let
-        // Paper consume its replies or interleave unrelated graphic updates.
-        if let Some(path) = app.transfer.take() {
-            let result = send_file(&path).await;
-            app.set_command_notice(Some(match result {
-                Ok(()) => "File sent to Veter".into(),
-                Err(error) => format!("Could not send file: {error}"),
-            }));
-            app.dirty = true;
+        if let Some((op, target)) = app.link_job.take() {
+            app.perform_link(op, target, &mut terminal).await?;
         }
         if terminal.pending_escape() || keys.waiting_escape() {
             escape.get_or_insert_with(|| Instant::now() + ESCAPE_TIME);
@@ -216,9 +211,9 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                         && app.sheet_visible()
                     {
                         if let Some(index) = app.sheet_actions.iter().take(app.published_actions)
-                            .position(|action| action.id == jump.action)
+                            .position(|action| action.url == jump.url)
                         {
-                            app.activate(index, true);
+                            app.activate(index, Some((jump.context,jump.position)));
                         }
                     }
                 }
@@ -631,9 +626,8 @@ enum Destination {
 
 #[derive(PartialEq)]
 struct SheetAction {
-    id: u32,
     destination: Destination,
-    jump: JumpAction,
+    url: String,
     regions: Vec<Rect>,
 }
 
@@ -669,7 +663,8 @@ struct App {
     published_actions: usize,
     visited_links: HashSet<String>,
     opening_links: tokio::task::JoinSet<Result<()>>,
-    transfer: Option<std::path::PathBuf>,
+    link_menu: Option<LinkMenu>,
+    link_job: Option<(Operation, Target)>,
     turn: Turn,
     connecting: bool,
     connected: bool,
@@ -733,7 +728,8 @@ impl App {
             published_actions: 0,
             visited_links: HashSet::new(),
             opening_links: tokio::task::JoinSet::new(),
-            transfer: None,
+            link_menu: None,
+            link_job: None,
             turn: Turn::Idle,
             connecting: false,
             connected: true,
@@ -1769,6 +1765,14 @@ impl App {
             self.input_pending = true;
             let already_dirty = self.dirty;
             self.dirty = true;
+            if let Some(mut menu) = self.link_menu.take() {
+                match menu.key(key) {
+                    links::Choice::Stay => self.link_menu = Some(menu),
+                    links::Choice::Run(op) => self.link_job = Some((op, menu.target)),
+                    links::Choice::Cancel => {}
+                }
+                continue;
+            }
             if self.picker.is_some() && self.picker_delete_key(&key) {
                 continue;
             }
@@ -2283,12 +2287,13 @@ impl App {
                 .iter()
                 .any(|&[left, top, w, h]| x >= left && x < left + w && y >= top && y < top + h)
         }) {
-            self.activate(action, false);
+            self.activate(action, None);
         }
     }
 
     fn sheet_visible(&self) -> bool {
-        self.tasks.panel.is_none()
+        self.link_menu.is_none()
+            && self.tasks.panel.is_none()
             && self.reader.is_none()
             && self.login.is_none()
             && self.setup.is_none()
@@ -2296,61 +2301,6 @@ impl App {
             && self.agents.is_none()
             && self.picker.is_none()
             && self.info.is_none()
-    }
-
-    fn activate(&mut self, action: usize, from_jump: bool) {
-        let Some(action) = self.sheet_actions.get(action) else {
-            return;
-        };
-        self.dirty = true;
-        // The host has already handled these gestures. Acknowledge a
-        // visited link locally without also launching the remote desktop.
-        if from_jump && !matches!(action.jump, JumpAction::Client) {
-            if let Destination::Link(destination) = &action.destination {
-                self.visited_links.insert(destination.clone());
-            }
-            return;
-        }
-        let target = match &action.destination {
-            Destination::Picture(path) => path.clone().into_os_string(),
-            Destination::Link(destination) => {
-                match link_destination(destination, Path::new(&self.transcript.cwd)) {
-                    Ok(target) => {
-                        self.visited_links.insert(destination.clone());
-                        target
-                    }
-                    Err(error) => {
-                        self.set_command_notice(Some(error.to_string()));
-                        return;
-                    }
-                }
-            }
-        };
-        if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-            .iter()
-            .any(|key| std::env::var_os(key).is_some())
-        {
-            if Path::new(&target).is_absolute() {
-                self.transfer = Some(target.into());
-            } else {
-                self.set_command_notice(Some(
-                    "Open this link with Veter's jump labels (Ctrl+Shift+F)".into(),
-                ));
-            }
-            return;
-        }
-        self.opening_links.spawn(async move {
-            let status = tokio::process::Command::new("xdg-open")
-                .arg(target)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await
-                .map_err(|error| anyhow::anyhow!("Could not open link: {error}"))?;
-            anyhow::ensure!(status.success(), "Could not open link ({status})");
-            Ok(())
-        });
     }
 
     fn picker_delete_key(&mut self, key: &Key) -> bool {
@@ -2652,6 +2602,9 @@ impl App {
                 &background,
             ));
         }
+        if let Some(menu) = &mut self.link_menu {
+            menu.draw(&mut chrome, cols, rows, self.theme);
+        }
         let chrome = command_batches(chrome, self.caps, self.caps.elements - 1);
         let sheet_limit = self.caps.elements - chrome.len();
         let prefix = terminal.prefix().to_owned();
@@ -2686,12 +2639,12 @@ impl App {
         if self.sheet_visible() {
             let blocks = self.history.displaying(&self.transcript).blocks();
             let mut links = HashMap::new();
-            let mut ids = HashSet::new();
+
             for target in painted.targets {
                 let Some(layout) = self.viewport.layout(target.index) else {
                     continue;
                 };
-                let (destination, jump) = match target.action {
+                let (destination, public) = match target.action {
                     layout::Action::Choice(index) => {
                         if let Some(editor) = &mut self.answer {
                             editor.hits.push((target.bounds, index));
@@ -2714,13 +2667,12 @@ impl App {
                                     && url.as_str().len() <= 8192
                                     && !raw.chars().any(char::is_control)
                             })
-                            .map(|url| JumpAction::Web(url.into()))
-                            .unwrap_or(JumpAction::Client);
+                            .map(String::from);
                         (Destination::Link(raw.clone()), jump)
                     }
                     layout::Action::Image(index) => {
                         let (path, _) = &layout.image_sizes[index];
-                        let Some(image) = self.images.id(path, &prefix) else {
+                        let Some(_) = self.images.id(path, &prefix) else {
                             continue;
                         };
                         let Some(path) = self.images.open_path(
@@ -2730,21 +2682,23 @@ impl App {
                         ) else {
                             continue;
                         };
-                        (Destination::Picture(path), JumpAction::Image(image))
+                        (Destination::Picture(path), None)
                     }
                     _ => continue,
                 };
                 // Keep Veter's key assignment stable across scrolling and reflow.
-                let mut hash = DefaultHasher::new();
-                (&blocks[target.index].id, target.action).hash(&mut hash);
-                let mut id = hash.finish() as u32;
-                while !ids.insert(id) {
-                    id = id.wrapping_add(1);
-                }
+                let url = public.unwrap_or_else(|| {
+                    let mut hash = DefaultHasher::new();
+                    (&blocks[target.index].id, target.action).hash(&mut hash);
+                    let kind = match destination {
+                        Destination::Link(_) => "file",
+                        Destination::Picture(_) => "image",
+                    };
+                    format!("paper://{kind}/{:016x}", hash.finish())
+                });
                 actions.push(SheetAction {
-                    id,
                     destination,
-                    jump,
+                    url,
                     regions: vec![target.bounds],
                 });
             }
@@ -2810,7 +2764,7 @@ impl App {
                 .map_while(|action| {
                     let count = budget.min(action.regions.len());
                     budget -= count;
-                    (count > 0).then_some((action.id, &action.jump, &action.regions[..count]))
+                    (count > 0).then_some((action.url.as_str(), &action.regions[..count]))
                 })
                 .collect();
             self.published_actions = targets.len();

@@ -427,12 +427,12 @@ async fn sheet_jump_labels_open_links_and_pictures() {
         .await;
     let sheet = terminal.screen.element("sheet").unwrap();
     assert!(sheet.jumps[0].1.len() > 1);
-    assert_eq!(sheet.actions[0], (1, "https://example.test/guide".into()));
-    assert_eq!(sheet.actions[1].0, 2);
-    assert_eq!(sheet.actions[2], (1, "https://example.test/linked".into()));
-    let ids: Vec<_> = sheet.jumps.iter().map(|jump| jump.0).collect();
+    assert_eq!(sheet.jumps[0].0, "https://example.test/guide");
+    assert!(sheet.jumps[1].0.starts_with("paper://image/"));
+    assert_eq!(sheet.jumps[2].0, "https://example.test/linked");
+    let ids: Vec<_> = sheet.jumps.iter().map(|jump| jump.0.clone()).collect();
     let revision = sheet.revision;
-    terminal.jump(revision, ids[0]).await;
+    terminal.jump(revision, &ids[0]).await;
     terminal
         .until("visited link redraw republishes jumps", |pty| {
             pty.screen
@@ -442,22 +442,38 @@ async fn sheet_jump_labels_open_links_and_pictures() {
         .await;
     let opened = env.cwd.join("opened");
     let current = terminal.screen.element("sheet").unwrap().revision;
-    terminal.jump(revision, ids[0]).await;
+    terminal.jump(revision, &ids[0]).await;
     assert!(terminal
         .screen
         .element("sheet")
         .unwrap()
         .jumps
         .iter()
-        .map(|jump| jump.0)
-        .eq(ids.iter().copied()));
-    let unknown = (0..).find(|id| !ids.contains(id)).unwrap();
-    terminal.jump(current, unknown).await;
-    // These are notifications only. Neither Web nor Image may launch
-    // the same target a second time on the client.
-    terminal.jump(current, ids[1]).await;
-    terminal.jump(current, ids[2]).await;
-    // A linked image has no text to recolor. Synchronize on the next input.
+        .map(|jump| &jump.0)
+        .eq(ids.iter()));
+    terminal.jump(current, "paper://file/unknown").await;
+    terminal.activate(current, &ids[0], true).await;
+    terminal
+        .until("link menu", |p| p.screen.text("chrome", "Copy URL"))
+        .await;
+    assert!(terminal.screen.opened.is_empty());
+    terminal.send(b"o").await;
+    terminal
+        .until("browser request", |p| {
+            p.screen.opened == [ids[0].clone()]
+                && p.screen
+                    .element("sheet")
+                    .is_some_and(|s| s.jumps.len() == 3)
+        })
+        .await;
+    let current = terminal.screen.element("sheet").unwrap().revision;
+    terminal.jump(current, &ids[1]).await;
+    terminal
+        .until("original picture request", |p| p.screen.opened.len() == 2)
+        .await;
+    assert!(terminal.screen.opened[1].ends_with("/small%20pic.png"));
+    let current = terminal.screen.element("sheet").unwrap().revision;
+    terminal.jump(current, &ids[2]).await;
     terminal.send(b"after jumps").await;
     terminal
         .until("input after jumps", |p| {
@@ -2994,8 +3010,10 @@ async fn mermaid_sheet_renders_once_and_publishes_the_uploaded_image() {
         .await;
     assert_eq!(terminal.screen.total_uploads, 1);
     let sheet = terminal.screen.element("sheet").unwrap();
-    assert_eq!(sheet.actions[0].0, 2);
-    assert_eq!(sheet.actions[0], sheet.actions[1]);
+    assert!(sheet
+        .jumps
+        .iter()
+        .all(|(url, _)| url.starts_with("paper://image/")));
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
@@ -3086,13 +3104,34 @@ printf '%s' "$path" > sent
         .until("file action", |p| {
             p.screen
                 .element("sheet")
-                .is_some_and(|s| s.actions.len() == 1)
+                .is_some_and(|s| s.jumps.len() == 1)
         })
         .await;
     let sheet = terminal.screen.element("sheet").unwrap();
-    assert_eq!(sheet.actions[0].0, 0);
-    let (rev, id) = (sheet.revision, sheet.jumps[0].0);
-    terminal.jump(rev, id).await;
+    assert!(sheet.jumps[0].0.starts_with("paper://file/"));
+    let (rev, id) = (sheet.revision, sheet.jumps[0].0.clone());
+    terminal.jump(rev, &id).await;
+    terminal
+        .until("SSH file menu", |p| p.screen.text("chrome", "Copy path"))
+        .await;
+    assert!(!env.cwd.join("sent").exists());
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("dismissed menu restores jumps", |p| {
+            p.screen
+                .element("sheet")
+                .is_some_and(|s| s.jumps.len() == 1)
+        })
+        .await;
+    assert!(!env.cwd.join("sent").exists());
+    let rev = terminal.screen.element("sheet").unwrap().revision;
+    terminal.activate(rev, &id, true).await;
+    terminal
+        .until("file menu reopened", |p| {
+            p.screen.text("chrome", "Copy path")
+        })
+        .await;
+    terminal.send(b"o").await;
     terminal
         .until("transfer completed", |p| {
             p.screen.text("chrome", "File sent to Veter")

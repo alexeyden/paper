@@ -64,17 +64,12 @@ impl Caps {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum JumpAction {
-    Client,
-    Web(String),
-    Image(String),
-}
-
-#[derive(Debug, PartialEq)]
 pub struct Jump {
     pub element: String,
     pub revision: u32,
-    pub action: u32,
+    pub url: String,
+    pub context: bool,
+    pub position: [f32; 2],
 }
 
 impl Jump {
@@ -90,13 +85,40 @@ impl Jump {
         }
         // Element IDs are limited to 64 bytes, so their length fits one varint byte.
         let len = usize::from(*body.first()?);
-        if len > 64 || body.len() != 1 + len + 8 {
+        if len > 64 {
+            return None;
+        }
+        let mut start = 5 + len;
+        let first = *body.get(start)?;
+        start += 1;
+        let size = if first < 128 {
+            usize::from(first)
+        } else {
+            let hi = *body.get(start)?;
+            start += 1;
+            usize::from(first & 127) | (usize::from(hi) << 7)
+        };
+        let end = start + size;
+        if !(1..=8192).contains(&size) || body.len() != end + 9 {
+            return None;
+        }
+        let position = [
+            f32::from_bits(number(body, end + 1)?),
+            f32::from_bits(number(body, end + 5)?),
+        ];
+        if !position.into_iter().all(f32::is_finite) {
             return None;
         }
         Some(Self {
             element: std::str::from_utf8(&body[1..1 + len]).ok()?.to_owned(),
             revision: number(body, 1 + len)?,
-            action: number(body, 5 + len)?,
+            url: std::str::from_utf8(&body[start..end]).ok()?.to_owned(),
+            context: match body[end] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            position,
         })
     }
 }
@@ -430,29 +452,19 @@ impl Packet {
         }
     }
 
-    pub fn set_jump_targets(
-        &mut self,
-        name: &str,
-        revision: u32,
-        targets: &[(u32, &JumpAction, &[Rect])],
-    ) {
+    pub fn open_url(&mut self, url: &str) {
+        let mut body = Vec::new();
+        bytes(&mut body, url.as_bytes());
+        self.frame(0x13, NO_REPLY, &body);
+    }
+
+    pub fn set_jump_targets(&mut self, name: &str, revision: u32, targets: &[(&str, &[Rect])]) {
         let mut body = Vec::new();
         id(&mut body, name);
         body.extend(revision.to_le_bytes());
         var(&mut body, targets.len());
-        for (action_id, action, regions) in targets {
-            body.extend(action_id.to_le_bytes());
-            match action {
-                JumpAction::Client => body.push(0),
-                JumpAction::Web(url) => {
-                    body.push(1);
-                    bytes(&mut body, url.as_bytes());
-                }
-                JumpAction::Image(image) => {
-                    body.push(2);
-                    id(&mut body, image);
-                }
-            }
+        for (url, regions) in targets {
+            bytes(&mut body, url.as_bytes());
             var(&mut body, regions.len());
             for rect in *regions {
                 units(&mut body, rect);

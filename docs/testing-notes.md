@@ -182,9 +182,9 @@ Remove the generic “Working” text from the status line. Show the current act
 
 **Feature request · Closed**
 
-Launching `paper` with no arguments opens a session picker. **New session** appears first, followed by up to 10 recently active sessions, newest first. The picker shows each session’s custom name when available and its ID otherwise. Use the arrow keys and Enter to start a new session or resume the selected conversation.
+Launching `paper` with no arguments opens a session picker. **New session** appears first, followed by all top-level sessions, most recently updated first. Type to filter the list and scroll with the mouse wheel or Page Up and Page Down. The picker shows each session’s custom name when available and its ID otherwise. Use the arrow keys and Enter to start a new session or resume the selected conversation.
 
-Paper creates a session only when the user chooses **New session**. Press Esc to close the picker and leave the recent list intact. With no history, the picker shows **New session** on its own.
+Paper creates a session only when the user chooses **New session**. Esc clears the filter first and closes the picker when the filter is empty. With no history, the picker shows **New session** on its own.
 
 ## 29. Disable sheet link navigation
 

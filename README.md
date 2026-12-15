@@ -22,6 +22,8 @@ paper
 
 Run the last command in Veter, from the directory you want Paper to work in.
 Paper starts `paperd` automatically if needed.
+The startup picker and `/resume` list all top-level sessions. Type to search by name, ID, directory, or model. Scroll with the wheel, arrows, Page Up/Down, or Home/End. Enter opens the selection. Esc clears the search, then closes the picker.
+
 Type `/help` to read the [built-in manual](docs/help.md) and `/login` to choose
 ChatGPT plan sign-in or enter an OpenAI, DeepSeek, Kimi, or local server API key. Pick a model
 and review the billing mode before submitting your first prompt.

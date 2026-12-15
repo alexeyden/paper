@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 mod links;
+mod sessions;
 use links::{LinkMenu, Operation, Target};
 use paper_blocks::Transcript;
 use paper_core::{
@@ -33,6 +34,7 @@ use paper_ui::{
     wire::{command_batches, Caps, Draw, Packet, Rect},
 };
 use serde_json::{json, Value};
+use sessions::SessionPicker;
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -50,7 +52,6 @@ const FRAME_TIME: Duration = Duration::from_millis(25);
 const ESCAPE_TIME: Duration = Duration::from_millis(30);
 const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const DOUBLE_INTERRUPT: Duration = Duration::from_secs(1);
-const RECENT_SESSION_LIMIT: usize = 10;
 
 pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) -> Result<u8> {
     let mut terminate = signal(SignalKind::terminate())?;
@@ -75,11 +76,11 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
         created: None,
         resume: None,
     };
-    let mut recent = None;
+    let mut stored = None;
     let opened = tokio::select! {
         result = async {
             if show_picker {
-                recent = Some(live::recent_sessions(RECENT_SESSION_LIMIT).await?);
+                stored = Some(live::stored_sessions().await?);
                 Ok(None)
             } else if let Some(name) = name.as_deref() {
                 live::open(Some(name), false, &startup.selection).await.map(Some)
@@ -99,7 +100,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
         }
         Ok(None) => {
             let mut app = App::new(Transcript::new(SessionId::fresh()), config, caps);
-            app.picker = recent.map(|sessions| (sessions, 0));
+            app.picker = stored.map(|sessions| SessionPicker::new(sessions, true));
             app.setup = Some(startup);
             app.connected = false;
             (app, None)
@@ -672,7 +673,7 @@ struct App {
     agents: Option<(Vec<Value>, usize)>,
     send_pending: bool,
     sending: Option<(String, SessionId)>,
-    picker: Option<(Vec<SessionMeta>, usize)>,
+    picker: Option<SessionPicker>,
     picker_confirmation: Option<SessionMeta>,
     picker_deletion: Option<PickerDeletion>,
     picker_notice: Option<String>,
@@ -1043,7 +1044,7 @@ impl App {
                 self.picker_notice = None;
                 match result {
                     Ok(rows) if rows.is_empty() => self.notice = Some("No stored sessions".into()),
-                    Ok(rows) => self.picker = Some((rows, 0)),
+                    Ok(rows) => self.picker = Some(SessionPicker::new(rows, false)),
                     Err(error) => self.notice = Some(error.to_string()),
                 }
             }
@@ -1800,24 +1801,26 @@ impl App {
                 }
                 continue;
             }
-            let Some(live) = live else {
-                if let Some((sessions, selected)) = &mut self.picker {
-                    match key {
-                        Key::Up => *selected = selected.saturating_sub(1),
-                        Key::Down => *selected = (*selected + 1).min(sessions.len()),
-                        Key::Escape | Key::Ctrl('c') => return Ok(true),
-                        Key::Enter => {
-                            let startup = self.setup.as_mut().expect("startup picker");
-                            startup.resume = selected
-                                .checked_sub(1)
-                                .map(|index| sessions[index].id.clone());
-                            self.picker = None;
+            if let Some(picker) = &mut self.picker {
+                match picker.key(key) {
+                    sessions::Action::Stay => {}
+                    sessions::Action::Close if live.is_none() => return Ok(true),
+                    sessions::Action::Close => self.picker = None,
+                    sessions::Action::Open(id) => {
+                        self.picker = None;
+                        if let Some(live) = live {
+                            if let Some(id) = id {
+                                self.connecting = self.dispatch(live, Command::Resume(id.0));
+                            }
+                        } else {
+                            self.setup.as_mut().expect("startup picker").resume = id;
                             self.start_admission(admission);
                         }
-                        _ => {}
                     }
-                    continue;
                 }
+                continue;
+            }
+            let Some(live) = live else {
                 match key {
                     Key::Ctrl('c') if self.interrupt.is_some() => return Ok(true),
                     Key::Ctrl('c') => self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT),
@@ -1968,20 +1971,6 @@ impl App {
                     }
                     Key::PageUp | Key::PageDown => self.sheet_key(key),
                     _ => self.answer_key(key, live),
-                }
-                continue;
-            }
-            if let Some((sessions, selected)) = &mut self.picker {
-                match key {
-                    Key::Up => *selected = selected.saturating_sub(1),
-                    Key::Down => *selected = (*selected + 1).min(sessions.len().saturating_sub(1)),
-                    Key::Escape | Key::Ctrl('c') => self.picker = None,
-                    Key::Enter if !sessions.is_empty() => {
-                        let id = sessions[*selected].id.0.clone();
-                        self.picker = None;
-                        self.connecting = self.dispatch(live, Command::Resume(id));
-                    }
-                    _ => {}
                 }
                 continue;
             }
@@ -2312,9 +2301,8 @@ impl App {
                 Key::Escape | Key::Ctrl('c') => self.picker_confirmation = None,
                 Key::Enter => {
                     let id = session.id.clone();
-                    let limit = self.setup.is_some().then_some(RECENT_SESSION_LIMIT);
                     self.picker_deletion = Some(tokio::spawn(async move {
-                        let result = live::delete_session(&id, limit).await;
+                        let result = live::delete_session(&id).await;
                         (id, result)
                     }));
                 }
@@ -2326,33 +2314,27 @@ impl App {
             return false;
         }
         self.picker_notice = None;
-        let (sessions, selected) = self.picker.as_ref().expect("session picker");
-        let offset = usize::from(self.setup.is_some());
-        self.picker_confirmation = selected
-            .checked_sub(offset)
-            .and_then(|index| sessions.get(index))
-            .cloned();
+        let picker = self.picker.as_ref().expect("session picker");
+        self.picker_confirmation = picker.session(picker.selected).cloned();
         true
     }
 
     fn finish_picker_deletion(&mut self, id: SessionId, result: Result<Result<Vec<SessionMeta>>>) {
         self.picker_confirmation = None;
-        let (sessions, selected) = self.picker.as_mut().expect("session picker");
+        let picker = self.picker.as_mut().expect("session picker");
         self.picker_notice = match result {
             Ok(Ok(rows)) => {
-                *sessions = rows;
+                picker.replace(rows);
                 None
             }
             Ok(Err(error)) => {
-                sessions.retain(|session| session.id != id);
+                picker.remove(&id);
                 Some(format!(
                     "Session deleted. Could not refresh the list. {error}"
                 ))
             }
             Err(error) => Some(error.to_string()),
         };
-        *selected =
-            (*selected).min((sessions.len() + usize::from(self.setup.is_some())).saturating_sub(1));
         self.dirty = true;
     }
 
@@ -2881,6 +2863,7 @@ impl App {
                 "↑/↓ Select · Enter Inspect · Esc Close",
                 self.tasks.items().len(),
                 panel.selected,
+                false,
                 |i| {
                     let task = &self.tasks.items()[i];
                     PickerRow {
@@ -2971,6 +2954,7 @@ impl App {
                 "↑/↓ Select   Enter Apply   Esc Close",
                 models.len(),
                 *index,
+                false,
                 |i| {
                     let selection = &models[i];
                     PickerRow {
@@ -2992,6 +2976,7 @@ impl App {
                 "↑/↓ Select   Enter Address   Esc Cancel",
                 agents.len(),
                 *index,
+                false,
                 |i| {
                     let a = &agents[i];
                     let cwd = str_field(a, "cwd");
@@ -3047,9 +3032,10 @@ impl App {
                 footer,
             );
         }
-        if let Some((sessions, selected)) = &self.picker {
+        if let Some(picker) = &mut self.picker {
             let startup = self.setup.is_some();
-            return paint_picker(
+            picker.resize(page, rows);
+            let mut draws = paint_picker(
                 page,
                 rows,
                 self.theme,
@@ -3060,15 +3046,12 @@ impl App {
                 },
                 self.picker_notice
                     .as_deref()
-                    .unwrap_or(if !startup && sessions.is_empty() {
-                        "No stored sessions · Esc Close"
-                    } else {
-                        "↑/↓ Select   Enter Open   Del Delete   Esc Close"
-                    }),
-                sessions.len() + usize::from(startup),
-                *selected,
+                    .unwrap_or("↑/↓ Select  PgUp/PgDn  Enter Open  Del Delete  Esc Clear/close"),
+                picker.count() - picker.first,
+                picker.selected - picker.first,
+                true,
                 |i| {
-                    if startup && i == 0 {
+                    let Some(meta) = picker.session(i + picker.first) else {
                         return PickerRow {
                             name: "New session".into(),
                             right: String::new(),
@@ -3076,8 +3059,7 @@ impl App {
                             detail: String::new(),
                             compact: String::new(),
                         };
-                    }
-                    let meta = &sessions[i - usize::from(startup)];
+                    };
                     let status = commands::status(meta);
                     let model = meta.model.strip_prefix("deepseek/").unwrap_or(&meta.model);
                     let name = if !startup && meta.name == meta.id.0 {
@@ -3102,6 +3084,8 @@ impl App {
                     }
                 },
             );
+            picker.header(&mut draws, page, self.theme);
+            return draws;
         }
         if let Some((title, body, offset)) = &mut self.info {
             let footer = "↑/↓ Scroll · Esc Close";
@@ -3824,6 +3808,19 @@ struct PickerRow {
     compact: String,
 }
 
+// Shared by rendering, mouse hit testing and page navigation.
+fn picker_geometry(rows: u16, search: bool) -> (u16, u16, usize) {
+    let spacious = rows >= 6;
+    let top = if spacious { 2 } else { 1 } + u16::from(search && rows >= 3);
+    let height = if spacious { 2 } else { 1 };
+    let footer = if spacious { 2 - u16::from(search) } else { 0 };
+    (
+        top,
+        height,
+        usize::from(rows.saturating_sub(top + footer) / height),
+    )
+}
+
 fn paint_picker(
     page: Page,
     rows: u16,
@@ -3832,6 +3829,7 @@ fn paint_picker(
     footer_text: &str,
     count: usize,
     selected: usize,
+    search: bool,
     row: impl Fn(usize) -> PickerRow,
 ) -> Vec<Draw> {
     let card = page.sheet_bounds(f32::from(rows));
@@ -3846,25 +3844,22 @@ fn paint_picker(
             color: theme.paper,
         },
         paint::text(
-            [page.x, 0.25],
+            [page.x, if search { 0. } else { 0.25 }],
             layout::elide(title, page.width),
             theme.ink,
             false,
         ),
     ];
-    let spacious = rows >= 6;
-    let top = if spacious { 2 } else { 1 };
-    let row_height = if spacious { 2 } else { 1 };
-    let footer = if spacious { 2 } else { 0 };
+    let (top, row_height, visible) = picker_geometry(rows, search);
+    let spacious = row_height == 2;
     let rule = 1.0 / f32::from(page.cell[1]);
     if spacious {
         draws.push(Draw::Rect {
-            bounds: [page.x, 1.65, page.width as f32, rule],
+            bounds: [page.x, f32::from(top) - 0.35, page.width as f32, rule],
             color: theme.rule,
         });
     }
 
-    let visible = usize::from(rows.saturating_sub(top + footer) / row_height);
     let first = selected.saturating_sub(visible.saturating_sub(1));
     let right = page.x + page.width as f32;
     for index in (first..count).take(visible) {

@@ -2435,12 +2435,22 @@ async fn interactive_resume_picker_confirms_and_deletes_a_saved_session() {
         target_id
     );
 
+    terminal.send(target_id.as_bytes()).await;
+    terminal
+        .until("filter by id", |p| {
+            p.screen.text("chrome", "1 of 2") && !p.screen.text("chrome", "Keep this sheet")
+        })
+        .await;
     terminal.send(b"\x1b[3~\r").await;
     terminal
-        .until("picker refreshed after confirmed deletion", |pty| {
-            pty.screen.text("chrome", "Resume session")
-                && pty.screen.text("chrome", "Keep this sheet")
-                && !pty.screen.text("chrome", "Delete this sheet")
+        .until("filter retained after deletion", |p| {
+            p.screen.text("chrome", "No matching sessions") && p.screen.text("chrome", "0 of 1")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("remaining session visible after clearing", |p| {
+            p.screen.text("chrome", "Keep this sheet")
         })
         .await;
     assert!(!target_dir.exists());
@@ -2484,7 +2494,7 @@ async fn interactive_resume_picker_confirms_and_deletes_a_saved_session() {
 }
 
 #[tokio::test]
-async fn interactive_startup_lists_recent_sessions_and_resumes_without_creating() {
+async fn interactive_startup_scrolls_and_searches_all_sessions_without_creating() {
     let env = Env::new();
     let (url, fixture) = mock(vec![Response::Stream(
         choice(json!({"content":"Startup picker stored reply"}), None) + &done("stop"),
@@ -2538,14 +2548,61 @@ async fn interactive_startup_lists_recent_sessions_and_resumes_without_creating(
         })
         .await;
     assert!(terminal.screen.text("chrome", "New session"));
-    assert!(terminal.screen.text("chrome", "Older entry 2"));
-    assert!(!terminal.screen.text("chrome", "Older entry 1"));
-    assert!(!terminal.screen.text("chrome", "Older entry 0"));
+    assert!(terminal.screen.text("chrome", "12 sessions"));
+    assert!(terminal.screen.text("chrome", "Older entry 0"));
+    terminal.resize(80, 12);
+    terminal
+        .until("short session list viewport", |p| {
+            p.screen.element("chrome").unwrap().clip == [80., 12.]
+                && !p.screen.text("chrome", "Older entry 0")
+        })
+        .await;
+    terminal.send(b"\x1b[<65;10;5M").await;
+    terminal
+        .until("wheel scrolls past new session", |p| {
+            !p.screen.text("chrome", "New session") && p.screen.text("chrome", "Older entry 9")
+        })
+        .await;
+    terminal.send(b"\x1b[6~").await;
+    terminal
+        .until("page down", |p| p.screen.text("chrome", "Older entry 2"))
+        .await;
+    terminal.send(b"\x1b[F").await;
+    terminal
+        .until("end reaches oldest", |p| {
+            p.screen.text("chrome", "Older entry 0")
+        })
+        .await;
+    terminal.send(b"\x1b[H").await;
+    terminal
+        .until("home returns to new session", |p| {
+            p.screen.text("chrome", "New session")
+        })
+        .await;
+    terminal.send(b"OLDER entry 0").await;
+    terminal
+        .until("older session found", |p| {
+            p.screen.text("chrome", "1 of 12") && p.screen.text("chrome", "Older entry 0")
+        })
+        .await;
+    assert!(!terminal.screen.text("chrome", "New session"));
+    terminal.send(b"xyz\r").await;
+    terminal
+        .until("empty results ignore enter", |p| {
+            p.screen.text("chrome", "No matching sessions")
+        })
+        .await;
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("escape resets search", |p| {
+            p.screen.text("chrome", "New session")
+        })
+        .await;
     assert_eq!(
         rpc.call("session.list", json!({})).await["result"],
         before["result"]
     );
-    terminal.send(b"\x1b[B\r").await;
+    terminal.send(b"named LATEST\r").await;
     terminal
         .until("resumed latest session", |pty| {
             pty.screen.text("sheet", "Startup picker stored reply")

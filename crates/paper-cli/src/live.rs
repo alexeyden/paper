@@ -164,42 +164,37 @@ impl Startup {
     }
 }
 
-pub async fn recent_sessions(limit: usize) -> Result<Vec<SessionMeta>> {
+pub async fn stored_sessions() -> Result<Vec<SessionMeta>> {
     let mut client = connect().await?;
-    list_sessions(&mut client, Some(limit)).await
+    list_sessions(&mut client).await
 }
 
-async fn list_sessions(client: &mut Client, limit: Option<usize>) -> Result<Vec<SessionMeta>> {
+async fn list_sessions(client: &mut Client) -> Result<Vec<SessionMeta>> {
     let reply = timeout(
         Duration::from_secs(3),
         client.call("session.list", json!({})),
     )
     .await
-    .context("Timed out listing recent sessions")??;
-    Ok(picker_sessions(session_list(&reply)?, limit))
+    .context("Timed out listing sessions")??;
+    Ok(picker_sessions(session_list(&reply)?))
 }
 
-fn picker_sessions(mut sessions: Vec<SessionMeta>, limit: Option<usize>) -> Vec<SessionMeta> {
+fn picker_sessions(mut sessions: Vec<SessionMeta>) -> Vec<SessionMeta> {
     sessions.retain(|meta| {
         meta.policy
             .as_ref()
             .is_none_or(|policy| policy.parent.is_none())
     });
-    if let Some(limit) = limit {
-        sessions.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.id.0.cmp(&b.id.0))
-        });
-        sessions.truncate(limit);
-    }
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
+
     sessions
 }
 
-pub async fn delete_session(
-    id: &SessionId,
-    limit: Option<usize>,
-) -> Result<Result<Vec<SessionMeta>>> {
+pub async fn delete_session(id: &SessionId) -> Result<Result<Vec<SessionMeta>>> {
     let mut client = handshake().await?;
     timeout(
         Duration::from_secs(5),
@@ -207,7 +202,7 @@ pub async fn delete_session(
     )
     .await
     .context("Timed out deleting the session")??;
-    Ok(list_sessions(&mut client, limit).await)
+    Ok(list_sessions(&mut client).await)
 }
 
 async fn connect() -> Result<Client> {
@@ -669,7 +664,7 @@ async fn run(
                 Some(Command::List) => {
                     let list = timeout(Duration::from_secs(3), async {
                         let mut listing = Client::handshake().await?;
-                        list_sessions(&mut listing, None).await
+                        list_sessions(&mut listing).await
                     }).await.unwrap_or_else(|error| Err(error.into()));
                     Message::List(list)
                 }
@@ -840,7 +835,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pickers_hide_children_before_limiting_and_keep_independent_forks() {
+    fn pickers_sort_all_top_level_sessions_including_independent_forks() {
         let session = |id, updated_at, policy| {
             serde_json::from_value::<SessionMeta>(json!({
                 "id": id, "name": id, "cwd": "/", "model": "test", "provider": "test",
@@ -862,15 +857,13 @@ mod tests {
                 json!({"parent":null,"siblings":false,"tools":[]}),
             ),
         ];
-        for (limit, expected) in [(None, vec!["root", "fork"]), (Some(1), vec!["fork"])] {
-            let visible = picker_sessions(sessions.clone(), limit);
-            assert_eq!(
-                visible
-                    .iter()
-                    .map(|meta| meta.id.0.as_str())
-                    .collect::<Vec<_>>(),
-                expected
-            );
-        }
+        let visible = picker_sessions(sessions);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|meta| meta.id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["fork", "root"]
+        );
     }
 }

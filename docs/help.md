@@ -12,9 +12,12 @@ export PATH="$HOME/.local/bin:$PATH"
 
 In Veter, change to the directory you want to work in and run `paper`.
 Paper starts `paperd` automatically if needed.
-Choose **New session** or one of your 10 most recently active sessions with
-the arrow keys and Enter. Press Esc to exit the picker. To start a new session
-directly, run `paper --name NAME` or pass another session setting.
+Choose **New session** or any saved top-level session, newest first.
+Type to filter by name, session ID, directory, or model. The same search works
+in `/resume`. Use the wheel, arrows, Page Up/Down, or Home/End to navigate.
+Press Enter to open the selection. Esc clears the search, then closes the picker.
+
+To start a new session directly, run `paper --name NAME` or pass another session setting.
 Enter `/login` to continue with ChatGPT or enter an OpenAI, DeepSeek, Kimi, or local server
 API key. Choose a model and check its billing mode. Type a prompt and press Enter.
 For example, ask Paper to summarize the files in the current directory.

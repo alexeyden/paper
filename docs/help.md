@@ -44,6 +44,8 @@ For example, ask Paper to summarize the files in the current directory.
   copying the URL or path. Use arrows and Enter to choose, or Esc to close.
   Over SSH, files and pictures open the menu automatically. View Markdown
   in `vmd`, edit text in `nvim`, or send a copy to the desktop with `vsend`.
+  For pictures, diagrams, and video files, choose **View in vplay** (`v`).
+  Press `q` in the viewer to return to your draft.
 - Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
   renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
   source. If a diagram cannot render, its code stays visible.

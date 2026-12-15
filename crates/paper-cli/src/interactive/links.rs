@@ -20,6 +20,7 @@ pub(super) enum Operation {
     Desktop,
     Send,
     View,
+    Play,
     Edit,
     Copy,
     LocalFallback,
@@ -32,6 +33,7 @@ impl Operation {
             Desktop if web => ("Open in browser", 'o'),
             Desktop | Send => ("Open on desktop", 'o'),
             View => ("View in vmd", 'v'),
+            Play => ("View in vplay", 'v'),
             Edit => ("Edit in nvim", 'e'),
             Copy if web => ("Copy URL", 'c'),
             Copy => ("Copy path", 'c'),
@@ -68,23 +70,39 @@ impl LinkMenu {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(ext.as_str(), "md" | "markdown" | "mdown") {
-                    items.push(View);
-                }
-                if !picture
-                    && !matches!(
+                // Match vplay’s still and video playlists. Inline pictures
+                // can also be extensionless artifacts or diagram previews.
+                let media = picture
+                    || matches!(
                         ext.as_str(),
                         "png"
                             | "jpg"
                             | "jpeg"
-                            | "gif"
+                            | "jpe"
+                            | "jfif"
                             | "webp"
-                            | "pdf"
-                            | "zip"
                             | "mp4"
-                            | "mp3"
-                            | "gz"
-                    )
+                            | "mkv"
+                            | "webm"
+                            | "mov"
+                            | "avi"
+                            | "m4v"
+                            | "mpg"
+                            | "mpeg"
+                            | "wmv"
+                            | "flv"
+                            | "ts"
+                            | "gif"
+                            | "ogv"
+                            | "3gp"
+                    );
+                if media {
+                    items.push(Play);
+                } else if matches!(ext.as_str(), "md" | "markdown" | "mdown") {
+                    items.push(View);
+                }
+                // .ts can be either TypeScript or an MPEG transport stream.
+                if (!media || ext == "ts") && !matches!(ext.as_str(), "pdf" | "zip" | "mp3" | "gz")
                 {
                     items.push(Edit);
                 }
@@ -325,11 +343,16 @@ impl App {
                 }
                 result
             }
-            View | Edit => {
+            View | Play | Edit => {
                 let Resource::File(path) = &target.resource else {
                     return Ok(());
                 };
-                let tool = if matches!(op, View) { "vmd" } else { "nvim" };
+                let tool = match op {
+                    View => "vmd",
+                    Play => "vplay",
+                    Edit => "nvim",
+                    _ => unreachable!(),
+                };
                 terminal.suspend()?;
                 let outcome = tokio::process::Command::new(tool)
                     .arg(path)
@@ -339,7 +362,8 @@ impl App {
                 terminal.enter()?;
                 self.sheet = Default::default();
                 self.chrome = Default::default();
-                self.reset_images = true;
+                // suspend already removed every uploaded image by prefix.
+                self.images = Default::default();
                 self.input_pending = true;
                 match outcome {
                     Ok(s) if s.success() => Ok(()),

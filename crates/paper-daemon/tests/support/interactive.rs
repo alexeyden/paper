@@ -3207,3 +3207,81 @@ printf '%s' "$path" > sent
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
+
+#[tokio::test]
+async fn vplay_opens_original_picture_and_video_and_restores_draft() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let bin = env._root.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let viewer = bin.join("vplay");
+    fs::write(
+        &viewer,
+        r#"#!/bin/sh
+test -t 0 && test -t 1 && test "$#" -eq 1 || exit 1
+printf '%s' "$1" > viewed
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&viewer, fs::Permissions::from_mode(0o700)).unwrap();
+    image::RgbaImage::new(54, 40)
+        .save(env.cwd.join("still frame.png"))
+        .unwrap();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    notify_fixture(
+        &mut peer,
+        2,
+        "text.delta",
+        json!({
+            "text":"![still](still%20frame.png)\n\n[Movie](test%20clip.WeBM)"
+        }),
+    )
+    .await;
+    for (scheme, name) in [
+        ("paper://image/", "still frame.png"),
+        ("paper://file/", "test clip.WeBM"),
+    ] {
+        terminal
+            .until("media targets", |p| {
+                p.screen
+                    .element("sheet")
+                    .is_some_and(|s| s.jumps.len() == 2)
+            })
+            .await;
+        let sheet = terminal.screen.element("sheet").unwrap();
+        let url = sheet
+            .jumps
+            .iter()
+            .find(|(u, _)| u.starts_with(scheme))
+            .unwrap()
+            .0
+            .clone();
+        terminal.activate(sheet.revision, &url, true).await;
+        terminal
+            .until("media viewer action", |p| {
+                p.screen.text("chrome", "View in vplay")
+            })
+            .await;
+        assert!(!terminal.screen.text("chrome", "Edit in nvim"));
+        terminal.send(b"v").await;
+        terminal
+            .until("restored draft", |p| {
+                p.screen.text("chrome", "A")
+                    && !p.screen.text("chrome", "View in vplay")
+                    && p.screen.text("sheet", "Movie")
+            })
+            .await;
+        assert_eq!(
+            fs::read_to_string(env.cwd.join("viewed")).unwrap(),
+            env.cwd.join(name).to_str().unwrap()
+        );
+    }
+    terminal.send(b"resumed").await;
+    terminal
+        .until("typing after viewer", |p| {
+            p.screen.text("chrome", "Aresumed")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}

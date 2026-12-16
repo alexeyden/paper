@@ -233,3 +233,7 @@ See the [M3 validation notes](docs/m3-validation.md) for clock behavior, recover
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for dependency notices.
+
+## Standalone illustration tool
+
+[tools/vplot](tools/vplot) renders JavaScript illustrations as PNG, SVG, or VGE drawing commands. It builds independently of Paper.

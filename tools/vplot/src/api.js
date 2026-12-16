@@ -1,0 +1,138 @@
+"use strict";
+(() => {
+  const commands = [];
+  let width = 640, height = 400;
+  const tau = Math.PI * 2;
+  const rad = degrees => degrees * Math.PI / 180;
+  const polar = ([x,y], r, a) => [x + r*Math.cos(a), y + r*Math.sin(a)];
+  const range = (n, fn) => Array.from({length:n}, (_,i) => fn(i));
+  let seed = 1;
+  Math.random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296;
+
+  function emit(command) {
+    if (commands.length >= 2048) throw Error("command limit exceeded");
+    commands.push(command);
+  }
+  function path(points, color, stroke, alpha=1) {
+    if (!points.every(p => p.length===2 && p.every(Number.isFinite)))
+      throw Error("expected finite [x,y] points");
+    emit({kind:"Path", points:points.map(([x,y])=>[x,y]), color, stroke, alpha});
+  }
+  function label([x,y], value, {color="ink",size=15,align="center"}={}) {
+    const lines=String(value).split("\n");
+    lines.forEach((text,i)=>{
+      const w = Array.from(text).length*size*0.6;
+      const left = align==="left" ? x : align==="right" ? x-w : x-w/2;
+      emit({kind:"Text",at:[left,y+size*(i-lines.length/2)],text,size,color});
+    });
+  }
+  function canvas(w=640,h=400) {
+    if (commands.length) throw Error("set canvas before drawing");
+    width=w; height=h;
+    let points=[];
+    return {
+      canvas:{width,height},fillStyle:"ink",strokeStyle:"ink",lineWidth:2,
+      globalAlpha:1,font:"16px monospace",textAlign:"left",
+      beginPath(){points=[]},
+      moveTo(x,y){points=[[x,y]]},
+      lineTo(x,y){points.push([x,y])},
+      closePath(){if(points.length) points.push(points[0])},
+      arc(x,y,r,start,end){
+        points.push(...range(65,i=>polar([x,y],r,start+(end-start)*i/64)));
+      },
+      fill(){path(points,this.fillStyle,0,this.globalAlpha)},
+      stroke(){path(points,this.strokeStyle,this.lineWidth,this.globalAlpha)},
+      fillRect(x,y,w,h){path([[x,y],[x+w,y],[x+w,y+h],[x,y+h]],this.fillStyle,0,this.globalAlpha)},
+      strokeRect(x,y,w,h){path([[x,y],[x+w,y],[x+w,y+h],[x,y+h],[x,y]],this.strokeStyle,this.lineWidth,this.globalAlpha)},
+      fillText(text,x,y){
+        const size=parseFloat(this.font);
+        label([x,y-size*.32],text,{size,color:this.fillStyle,align:this.textAlign});
+      }
+    };
+  }
+  function rotate(points,degrees,[cx,cy]=[0,0]){
+    const a=rad(degrees),c=Math.cos(a),s=Math.sin(a);
+    const turn=([x,y])=>[cx+(x-cx)*c-(y-cy)*s,cy+(x-cx)*s+(y-cy)*c];
+    return Array.isArray(points[0]) ? points.map(turn) : turn(points);
+  }
+  function plot({width:w=640,height:h=420,x:[xmin,xmax]=[-5,5],y:[ymin,ymax]=[-3,3],equalAspect=true}={}){
+    canvas(w,h);
+    if(!(w>100 && h>100 && xmax>xmin && ymax>ymin)) throw Error("invalid plot dimensions or range");
+    let sx=(w-96)/(xmax-xmin),sy=(h-80)/(ymax-ymin);
+    if(equalAspect) sx=sy=Math.min(sx,sy);
+    const map=([x,y])=>[w/2+(x-(xmin+xmax)/2)*sx,h/2-(y-(ymin+ymax)/2)*sy];
+    const stroke=(pts,{color="ink",width=2,opacity=1}={})=>path(pts,color,width,opacity);
+    const ticks=(lo,hi,step,fn)=>{
+      if(!(step>0 && (hi-lo)/step<=128)) throw Error("invalid tick spacing");
+      for(let i=Math.ceil(lo/step);i<=Math.floor(hi/step);i++)fn(Number((i*step).toPrecision(10)));
+    };
+    const clamp=(n,lo,hi)=>Math.max(lo,Math.min(n,hi));
+    const x0=clamp(0,xmin,xmax),y0=clamp(0,ymin,ymax);
+    const p={
+      line(a,b,o){stroke([map(a),map(b)],o)},
+      polyline(pts,o){stroke(pts.map(map),o)},
+      text(at,value,o){label(map(at),value,o)},
+      grid(step=1){
+        const o={color:"muted",width:1,opacity:.22};
+        ticks(xmin,xmax,step,x=>p.line([x,ymin],[x,ymax],o));
+        ticks(ymin,ymax,step,y=>p.line([xmin,y],[xmax,y],o));
+      },
+      axes(step=1){
+        const o={color:"muted",width:1.5,size:12};
+        p.line([xmin,y0],[xmax,y0],o);p.line([x0,ymin],[x0,ymax],o);
+        ticks(xmin,xmax,step,x=>{
+          const [a,b]=map([x,y0]);stroke([[a,b-3],[a,b+3]],o);
+          label([a+(x===x0 ? -10 : 0),b+15],x,o);
+        });
+        ticks(ymin,ymax,step,y=>{
+          const [a,b]=map([x0,y]);stroke([[a-3,b],[a+3,b]],o);
+          if(y!==y0)label([a-8,b],y,{...o,align:"right"});
+        });
+      },
+      point(at,{color="ink",radius=4,label:name,offset=[0,-16]}={}){
+        const [x,y]=map(at);
+        path(range(24,i=>polar([x,y],radius,i*tau/24)),color,0);
+        if(name!=null)label([x+offset[0],y+offset[1]],name,{color});
+      },
+      polygon(pts,o={}){
+        const pixels=pts.map(map);
+        if(o.fill)path(pixels,o.color||"ink",0,o.fill);
+        stroke([...pixels,pixels[0]],o);
+        if(o.labels){
+          const avg=k=>pixels.reduce((n,q)=>n+q[k],0)/pixels.length;
+          const cx=avg(0),cy=avg(1);
+          pixels.forEach(([x,y],i)=>{
+            const a=Math.atan2(y-cy,x-cx);
+            p.point(pts[i],{color:o.color,label:o.labels[i],offset:polar([0,0],18,a)});
+          });
+        }
+      },
+      circle([x,y],r,o){p.polygon(range(64,i=>polar([x,y],r,i*tau/64)),o)},
+      arrow(a,b,o={}){
+        const start=map(a),end=map(b);
+        const angle=Math.atan2(start[1]-end[1],start[0]-end[0]);
+        stroke([start,end],o);
+        path([end,polar(end,10,angle-.42),polar(end,10,angle+.42)],o.color||"ink",0);
+      },
+      angle(center,a,b,{radius=32,color="orange",label:name}={}){
+        const c=map(center);
+        const heading=q=>Math.atan2(map(q)[1]-c[1],map(q)[0]-c[0]);
+        const start=heading(a),d=heading(b)-start;
+        const span=Math.atan2(Math.sin(d),Math.cos(d));
+        stroke(range(33,i=>polar(c,radius,start+span*i/32)),{color});
+        if(name!=null)label(polar(c,radius+20,start+span/2),name,{color});
+      },
+      function(fn,o={}){
+        let pts=[];
+        const flush=()=>{if(pts.length>1)p.polyline(pts,o);pts=[]};
+        for(let i=0;i<=512;i++){
+          const x=xmin+(xmax-xmin)*i/512,y=fn(x);
+          if(Number.isFinite(y)&&y>=ymin&&y<=ymax)pts.push([x,y]);else flush();
+        }
+        flush();
+      }
+    };
+    return p;
+  }
+  Object.assign(globalThis,{canvas,rotate,plot,__scene:()=>JSON.stringify({width,height,commands})});
+})();

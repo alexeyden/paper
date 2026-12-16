@@ -1,0 +1,10 @@
+const p = plot({width:640,height:520,x:[-2,5], y:[-1,5]});
+p.grid();
+p.axes();
+const triangle = [[3,1],[4,2],[1,2]];
+const turned = rotate(triangle,45);
+p.line([0,0],triangle[0],{color:"blue",width:1});
+p.line([0,0],turned[0],{color:"green",width:1});
+p.polygon(triangle,{color:"blue",fill:.2,labels:["A","B","C"]});
+p.polygon(turned,{color:"green",fill:.2,labels:["A′","B′","C′"]});
+p.angle([0,0],triangle[0],turned[0],{label:"45°",radius:46});

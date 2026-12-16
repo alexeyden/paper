@@ -3285,3 +3285,31 @@ printf '%s' "$1" > viewed
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
+
+#[tokio::test]
+async fn ascii_fence_streams_as_code_then_paints_native_shapes() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let diagram = "```ascii\n+-----+       +-----+\n| CPU |--->   | RAM |\n+-----+       +-----+\n";
+    notify_fixture(&mut peer, 2, "text.delta", json!({"text":diagram})).await;
+    terminal
+        .until("unfinished fence", |p| p.screen.text("sheet", "+-----+"))
+        .await;
+    notify_fixture(&mut peer, 3, "text.delta", json!({"text":"```\n"})).await;
+    terminal
+        .until("native drawing", |p| {
+            p.screen.text("sheet", "CPU")
+                && !p.screen.text("sheet", "+-----+")
+                && p.screen.element("sheet").is_some_and(|s| {
+                    s.commands
+                        .iter()
+                        .filter(|d| matches!(d, pty::Draw::Shape))
+                        .count()
+                        >= 4
+                })
+        })
+        .await;
+    assert_eq!(terminal.screen.total_uploads, 0);
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}

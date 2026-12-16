@@ -854,10 +854,6 @@ async fn goal_replacement_invalidates_wakes_and_summary_charges_usage_once() {
             .unwrap(),
     ));
     let move_clock = clock.clone();
-    let tools = serde_json::to_vec(&paper_tools::definitions())
-        .unwrap()
-        .len()
-        / 4;
     let server = Server::bind_with_context(
         &env.socket(),
         env.paper_state(),
@@ -865,12 +861,7 @@ async fn goal_replacement_invalidates_wakes_and_summary_charges_usage_once() {
         Arc::new(BudgetProvider(seen.clone())),
         5,
         vec![],
-        paper_core::config::ContextLimits {
-            context_window: tools + 2200,
-            compaction_threshold: (tools + 1200) as f64 / (tools + 2200) as f64,
-            idle_compaction: false,
-            ..Default::default()
-        },
+        compact_test_context(),
     )
     .unwrap()
     .with_clock(move || *move_clock.lock().unwrap());

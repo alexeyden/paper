@@ -45,11 +45,9 @@ pub fn parse(source: &str) -> Vec<Node> {
         // CommonMark closes unfinished fences at EOF. While a response is
         // streaming, keep those as ordinary code until the delimiter arrives.
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {
-            if info
-                .split_whitespace()
-                .next()
-                .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
-                && !closed_fence(&source[range])
+            if info.split_whitespace().next().is_some_and(|lang| {
+                lang.eq_ignore_ascii_case("ascii") || lang.eq_ignore_ascii_case("mermaid")
+            }) && !closed_fence(&source[range])
             {
                 return Event::Start(Tag::CodeBlock(CodeBlockKind::Indented));
             }

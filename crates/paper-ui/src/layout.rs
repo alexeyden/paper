@@ -46,6 +46,14 @@ pub enum Item {
 impl Item {
     pub fn vertical(&self) -> (f32, f32) {
         match self {
+            Self::Draw(Draw::Path { points, stroke, .. }) => {
+                let pad = stroke.unwrap_or_default();
+                points
+                    .iter()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                        (lo.min(p[1] - pad), hi.max(p[1] + pad))
+                    })
+            }
             Self::Draw(Draw::Text { at, scale, .. }) => (at[1], at[1] + scale),
             Self::Draw(
                 Draw::Rect { bounds, .. }
@@ -593,6 +601,19 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         self.search_wrapped(source, capacity, [text_x, top + 0.3], false);
         if self.mode == Mode::Index {
             return;
+        }
+
+        if self.mode == Mode::Draw
+            && language.is_some_and(|lang| lang.eq_ignore_ascii_case("ascii"))
+        {
+            if let Some((height, commands)) =
+                crate::ascii::render(source, [x, top], width, self.theme)
+            {
+                self.laid.items.extend(commands.into_iter().map(Item::Draw));
+                self.y += height;
+                self.laid.code.push(code);
+                return;
+            }
         }
 
         // The highlight pass keeps the searchable code rows and their exact

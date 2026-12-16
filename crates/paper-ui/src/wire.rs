@@ -135,6 +135,12 @@ pub fn unstuff_mark(mark: u8) -> Option<u8> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Draw {
+    /// A filled polygon, or an open line strip when a stroke width is set.
+    Path {
+        points: Vec<[f32; 2]>,
+        color: Color,
+        stroke: Option<f32>,
+    },
     Rect {
         bounds: Rect,
         color: Color,
@@ -311,6 +317,22 @@ fn encode_commands(encoded: &mut Vec<u8>, commands: &[Draw], caps: Caps) -> usiz
                     written += 1;
                 }
                 written
+            }
+            Draw::Path {
+                points,
+                color,
+                stroke,
+            } => {
+                encoded.push(if stroke.is_some() { 6 } else { 1 });
+                flat(encoded, *color);
+                if let Some(width) = stroke {
+                    units(encoded, &[*width]);
+                }
+                var(encoded, points.len());
+                for point in points {
+                    units(encoded, point);
+                }
+                1
             }
             Draw::Rect { bounds, color } => {
                 encoded.push(2);

@@ -300,6 +300,12 @@ fn shift([x, y, w, h]: Rect, dx: f32, dy: f32) -> Rect {
 
 pub fn translated(mut draw: Draw, x: f32, y: f32) -> Draw {
     match &mut draw {
+        Draw::Path { points, .. } => {
+            for p in points {
+                p[0] += x;
+                p[1] += y;
+            }
+        }
         Draw::Rect { bounds, .. } | Draw::Rounded { bounds, .. } | Draw::Image { bounds, .. } => {
             *bounds = shift(*bounds, x, y);
         }

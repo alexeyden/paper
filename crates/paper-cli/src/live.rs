@@ -273,7 +273,8 @@ async fn project(client: &mut Client, baseline: &mut Baseline) -> Result<Transcr
         // needed to paint even one screen. Grow backwards only while sparse.
         let mut span = baseline.watermark - baseline.after;
         while transcript.before > 0
-            && !fills_screen(&transcript, columns, rows, &baseline.preferences)
+            && (needs_reply_prefix(&transcript)
+                || !fills_screen(&transcript, columns, rows, &baseline.preferences))
         {
             span = span.saturating_mul(2).max(paper_core::rpc::HISTORY_WINDOW);
             let after = baseline.watermark.saturating_sub(span);
@@ -298,6 +299,17 @@ async fn project(client: &mut Client, baseline: &mut Baseline) -> Result<Transcr
         transcript.question.clone_from(&baseline.question);
     }
     Ok(transcript)
+}
+
+// A page of token-sized deltas can start inside a drawing. Measuring
+// that suffix as Markdown mistakes the closing fence for an opening one.
+// Recover the single reply's prefix before accepting it as the live tail,
+// bounding the extra work for very long generations.
+fn needs_reply_prefix(transcript: &Transcript) -> bool {
+    use paper_ui::sheet::{Block, Content};
+    matches!(transcript.blocks(), [Block { content: Content::Markdown(text), .. }]
+        if text.len() <= 32 * 1024
+            && transcript.sequence.saturating_sub(transcript.before) < 8 * paper_core::rpc::HISTORY_PAGE)
 }
 
 fn fills_screen(
@@ -833,6 +845,29 @@ async fn send_record(messages: &mpsc::Sender<Message>, record: Record) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawing_suffix_needs_earlier_history_even_if_it_fills_the_screen() {
+        let session = SessionId("ses_fixture".into());
+        let mut transcript = Transcript::starting_at(session.clone(), 100);
+        let mut append = |text: String| {
+            let record = Record {
+                v: 1,
+                session_id: session.clone(),
+                seq: transcript.sequence + 1,
+                at: "2026-11-28T12:00:00Z".parse().unwrap(),
+                turn_id: None,
+                event: Event::TextDelta { text },
+            };
+            transcript.apply(&record).unwrap();
+            needs_reply_prefix(&transcript)
+        };
+        assert!(append(format!(
+            "CPU ---> RAM\n```\n{}",
+            "row\n".repeat(100)
+        )));
+        assert!(!append("x".repeat(32 * 1024)));
+    }
 
     #[test]
     fn pickers_sort_all_top_level_sessions_including_independent_forks() {

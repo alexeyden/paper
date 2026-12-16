@@ -40,6 +40,8 @@ Right-click a link or picture to see its actions. From the keyboard press Ctrl+S
 
 Use matching Paper and Veter builds. Veter opens HTTP(S) links in your desktop browser. For local files and full-resolution pictures, Veter asks before opening a path on your computer. When Paper sees SSH environment variables, clicking a file or image brings up its menu. Choose **View in vplay** (`v`) for pictures, diagrams, and video files. View Markdown with `vmd`, edit text with `nvim`, or choose **Open on desktop** to send a copy using `vsend`. Install these tools on the machine running Paper. Exit the viewer or editor to return to the same draft. Edits to a transferred copy stay on the desktop.
 
+Ask for a fenced `ascii` block to trace aligned boxes, arrows, and timing diagrams. Paper paints these directly in Veter. See the [drawing syntax and example](docs/help.md#drawing-in-the-sheet).
+
 Paper renders fenced `mermaid` blocks in assistant replies locally with [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer). Click a diagram or use a Veter jump label to open its PNG. Ctrl+F searches the original source. Incomplete fences, diagrams over 16 KiB, and render failures stay visible as code. Some Mermaid syntax and styling can differ from the official renderer. Headless output and saved transcripts retain the original Markdown.
 
 Use `/theme` to switch between light and dark. `/theme dark` and `/theme light`

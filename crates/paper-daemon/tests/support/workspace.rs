@@ -331,6 +331,7 @@ async fn discovers_project_instructions_and_loads_skills_on_demand() {
     let instructions = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
     assert!(instructions(0).contains("ROOT_AGENT_SENTINEL"));
     assert!(instructions(0).contains("fenced `mermaid` block"));
+    assert!(instructions(0).contains("fenced `ascii` block"));
     assert!(!instructions(0).contains("NESTED_AGENT_SENTINEL"));
     let initial = instructions(1);
     for marker in [

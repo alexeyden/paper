@@ -483,11 +483,6 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
     let env = Env::new();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = Arc::new(SummarizingProvider { seen: seen.clone() });
-    let registry_tokens = serde_json::to_vec(&paper_tools::definitions())
-        .unwrap()
-        .len()
-        / 4;
-    let context_window = registry_tokens + 2200;
     let start = || {
         let server = Server::bind_with_context(
             &env.socket(),
@@ -496,14 +491,7 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
             provider.clone(),
             10,
             vec![],
-            paper_core::config::ContextLimits {
-                // Reserve room for the current registry while retaining the original
-                // fixture's compaction pressure from the two large exchanges.
-                context_window,
-                compaction_threshold: (registry_tokens + 1200) as f64 / context_window as f64,
-                idle_compaction: false,
-                ..Default::default()
-            },
+            compact_test_context(),
         )
         .unwrap();
         let stop = CancellationToken::new();

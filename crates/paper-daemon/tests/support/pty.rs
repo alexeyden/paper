@@ -490,20 +490,23 @@ impl Screen {
 
     fn draw(&self, body: &mut Reader<'_>) -> Draw {
         match body.u8() {
-            1 | 2 => {
+            2 => {
                 body.color();
-                let count = body.var();
-                // Paper uses polygons for rounded geometry and one rect per rectangle command.
-                match count {
-                    1 => Draw::Rect(body.floats()),
-                    16 => {
-                        for _ in 0..count {
-                            body.floats::<2>();
-                        }
-                        Draw::Shape
-                    }
-                    _ => panic!("unexpected number of shape vertices or rectangles"),
+                assert_eq!(body.var(), 1);
+                Draw::Rect(body.floats())
+            }
+            op @ (1 | 6) => {
+                body.color();
+                if op == 6 {
+                    let [stroke] = body.floats();
+                    assert!(stroke.is_finite() && stroke > 0.);
                 }
+                let count = body.var();
+                assert!((2 + usize::from(op == 1)..=128).contains(&count));
+                for _ in 0..count {
+                    assert!(body.floats::<2>().into_iter().all(f32::is_finite));
+                }
+                Draw::Shape
             }
             32 => {
                 let at = body.floats();

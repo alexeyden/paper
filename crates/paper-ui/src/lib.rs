@@ -1,3 +1,4 @@
+mod ascii;
 mod highlight;
 pub mod layout;
 mod markdown;

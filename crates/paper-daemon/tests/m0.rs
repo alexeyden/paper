@@ -76,6 +76,23 @@ fn cli_binary() -> &'static Path {
     })
 }
 
+// Allow one 3000-byte exchange before the soft limit and two before
+// the hard limit, independent of the tool registry and system prompt size.
+fn compact_test_context() -> paper_core::config::ContextLimits {
+    let fixed = (serde_json::to_vec(&paper_tools::definitions())
+        .unwrap()
+        .len()
+        + include_str!("../src/instructions.md").len())
+        / 4;
+    let context_window = fixed + 1975;
+    paper_core::config::ContextLimits {
+        context_window,
+        compaction_threshold: (fixed + 975) as f64 / context_window as f64,
+        idle_compaction: false,
+        ..Default::default()
+    }
+}
+
 struct Env {
     _root: tempfile::TempDir,
     cwd: PathBuf,

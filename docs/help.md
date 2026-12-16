@@ -46,6 +46,8 @@ For example, ask Paper to summarize the files in the current directory.
   in `vmd`, edit text in `nvim`, or send a copy to the desktop with `vsend`.
   For pictures, diagrams, and video files, choose **View in vplay** (`v`).
   Press `q` in the viewer to return to your draft.
+- Ask for a [`ascii` block](#drawing-in-the-sheet) for a memory layout, timing
+  trace, or other illustration where positions matter.
 - Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
   renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
   source. If a diagram cannot render, its code stays visible.
@@ -249,3 +251,29 @@ If startup fails, enter `/retry` to try the original session settings again.
 After an upgrade, restart with `paper daemon stop` and `paper daemon start`.
 Paper restores waiting questions on restart. Review any tool reported
 as having an unknown outcome before retrying it.
+
+## Drawing in the sheet
+
+### ASCII diagrams
+
+Ask for a fenced `ascii` block. Paper traces connected strokes directly in
+Veter and fills closed boxes. For example, try this request.
+
+> Show a producer, a queue and a consumer as an ASCII diagram with arrows.
+
+````markdown
+```ascii
++----------+      +-------+      +----------+
+| Producer |----->| Queue |----->| Consumer |
++----------+      +-------+      +----------+
+```
+````
+
+Use spaces for alignment. Both ASCII and Unicode box borders work. Keep
+arrowheads attached to their shafts. Paper can align an isolated border
+with nearby walls up to two columns away. Single-line traces like
+`__/‾‾\__` and `====XX====` also work. Other marks can remain as text.
+
+Ctrl+F searches the original source. Unfinished fences and blocks without
+recognized strokes stay as code. The preview limits are 16 KiB, 240 columns,
+96 lines and 256 commands. Untagged code blocks stay unchanged.

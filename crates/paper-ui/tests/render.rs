@@ -897,3 +897,119 @@ fn inline_question_scrolls_to_wrapped_choices_only_on_interaction() {
     viewport.measure(&blocks, 10.0, geometry, Theme::LIGHT, [], |_| None);
     assert_eq!(viewport.scroll(), 0.0);
 }
+
+fn ascii_layout(markdown_text: &str, width: usize) -> Layout {
+    Layout::build(
+        &markdown(1, markdown_text),
+        true,
+        Geometry {
+            width,
+            cell: [10, 22],
+        },
+        Theme::DARK,
+        &|_| panic!("ASCII diagram requested a bitmap"),
+    )
+}
+
+#[test]
+fn ascii_reconstructs_qwen_boxes_and_keeps_source_searchable() {
+    let source="+---------+   push    +--------------+    pop    +----------+\n| Producer |--------->|  Bounded      |--------->| Consumer |\n|          |          |  Buffer (N)   |          |          |\n+---------+          +--------------+          +----------+\n";
+    let body = format!("```ascii\n{source}```");
+    for width in [40, 110] {
+        let layout = ascii_layout(&body, width);
+        assert_eq!(layout.code, [source]);
+        assert_eq!(
+            layout
+                .items
+                .iter()
+                .filter(|i| matches!(i, Item::Draw(Draw::Rect { .. })))
+                .count(),
+            3
+        );
+        assert_eq!(
+            layout
+                .items
+                .iter()
+                .filter(|i| matches!(i, Item::Draw(Draw::Path { stroke: None, .. })))
+                .count(),
+            2
+        );
+        assert!(shape(&layout).iter().any(|(s, ..)| s == "Buffer (N)"));
+        let text = Layout::search_source(
+            &markdown(1, &body),
+            Geometry {
+                width,
+                cell: [10, 22],
+            },
+        );
+        assert!(text.contains("Producer"));
+        for item in &layout.items {
+            if let Item::Draw(Draw::Path { points, .. }) = item {
+                assert!(points.iter().all(|[x, y]| *x >= 0.
+                    && *x <= width as f32
+                    && *y >= 0.
+                    && *y <= layout.height));
+            }
+        }
+    }
+}
+
+#[test]
+fn ascii_connects_unicode_and_preserves_wide_labels_and_punctuation() {
+    let view = ascii_layout(
+        "```ASCII\n┌──────┐\n│ 東京 │──▶ (N)\n├──────┤\n│ A-B  │\n└──────┘\n```",
+        80,
+    );
+    assert_eq!(
+        view.items
+            .iter()
+            .filter(|i| matches!(i, Item::Draw(Draw::Rect { .. })))
+            .count(),
+        2
+    );
+    assert_eq!(
+        shape(&view)
+            .iter()
+            .map(|(s, ..)| s.as_str())
+            .collect::<Vec<_>>(),
+        ["東京", "(N)", "A-B"]
+    );
+    assert_eq!(
+        view.items
+            .iter()
+            .filter(|i| matches!(
+                i,
+                Item::Draw(Draw::Path {
+                    stroke: Some(_),
+                    ..
+                })
+            ))
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn ascii_traces_levels_and_leaves_incomplete_or_unmarked_source_alone() {
+    let body = r"clk  __/‾‾‾\______/‾‾‾\______
+data ====XXXX====XXXX========";
+    let view = ascii_layout(&format!("```ascii\n{body}\n```"), 80);
+    assert_eq!(
+        shape(&view)
+            .iter()
+            .map(|(s, ..)| s.as_str())
+            .collect::<Vec<_>>(),
+        ["clk", "data"]
+    );
+    for raw in [
+        format!("```ascii\n{body}\n"),
+        format!("```\n{body}\n```"),
+        "```ascii\nplain text\n```".into(),
+        format!("```ascii\n{}\n```", "-".repeat(241)),
+    ] {
+        assert!(!ascii_layout(&raw, 80)
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Draw(Draw::Path { .. }))));
+    }
+}

@@ -1,6 +1,7 @@
 use crate::{
     client::{rpc_failure, Baseline, Client, ConnectionError},
     commands::{session_list, start_daemon},
+    slash::Source,
     Selection,
 };
 use anyhow::{Context, Result};
@@ -24,6 +25,7 @@ use tokio::{
 };
 
 pub enum Command {
+    Suggest(Source),
     Prompt { text: String, submission: SessionId },
     Cancel(TurnId),
     Operation { method: &'static str, args: Value },
@@ -57,6 +59,7 @@ impl PromptReceipt {
 }
 
 pub enum Message {
+    Suggestions(SessionId, Source, Option<Vec<(String, String)>>),
     ActiveAgents(Vec<String>),
     Prompt(Result<PromptReceipt>),
     Cancel(Result<bool>),
@@ -169,6 +172,36 @@ impl Startup {
 pub async fn stored_sessions() -> Result<Vec<SessionMeta>> {
     let mut client = connect().await?;
     list_sessions(&mut client).await
+}
+
+async fn suggestions(session: &SessionId, source: Source) -> Result<Vec<(String, String)>> {
+    let mut client = Client::handshake().await?;
+    let (method, field) = match source {
+        Source::Sessions => {
+            return Ok(list_sessions(&mut client)
+                .await?
+                .into_iter()
+                .map(|s| (s.name, s.cwd))
+                .collect())
+        }
+        Source::Skills => ("skill.list", "skills"),
+        Source::Presets => ("session.preset", "presets"),
+    };
+    let value = client.call(method, json!({"session_id":session})).await?;
+    Ok(value[field]
+        .as_array()
+        .context("Missing completions")?
+        .iter()
+        .filter_map(|row| {
+            let name = row["name"].as_str()?;
+            let description = if source == Source::Skills {
+                &row["description"]
+            } else {
+                &row["main"]["selection"]["model"]
+            };
+            Some((name.into(), description.as_str().unwrap_or_default().into()))
+        })
+        .collect())
 }
 
 async fn list_sessions(client: &mut Client) -> Result<Vec<SessionMeta>> {
@@ -628,6 +661,15 @@ async fn run(
                 continue;
             }
             command = commands.recv() => match command {
+                Some(Command::Suggest(source)) => {
+                    let messages=messages.clone();
+                    let session=session.clone();
+                    tokio::spawn(async move {
+                        let result=timeout(Duration::from_secs(4), suggestions(&session,source)).await.ok().and_then(Result::ok);
+                        let _=messages.send(Message::Suggestions(session,source,result)).await;
+                    });
+                    continue;
+                }
                 Some(Command::Prompt { text, submission }) => {
                     let result = timeout(Duration::from_secs(3), client.start_call("session.prompt", json!({
                         "session_id":session,"text":text,"submission_id":submission,"queue_if_busy":true,

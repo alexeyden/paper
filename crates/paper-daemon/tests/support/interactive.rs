@@ -3403,3 +3403,132 @@ async fn ascii_fence_streams_as_code_then_paints_native_shapes() {
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;
 }
+#[tokio::test]
+async fn slash_palette_completes_commands_and_never_submits_typos() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let clip = terminal.screen.element("sheet").unwrap().clip;
+    terminal.send(b"\x7f/modle").await;
+    terminal
+        .until("fuzzy match", |p| {
+            p.screen.text("chrome", "Choose a model and billing")
+        })
+        .await;
+    assert_eq!(terminal.screen.element("sheet").unwrap().clip, clip);
+    terminal.send(b"\x1b").await;
+    terminal
+        .until("dismissed", |p| {
+            !p.screen.text("chrome", "Choose a model and billing")
+                && p.screen.text("chrome", "/modle")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("typo stays local", |p| {
+            p.screen.text("chrome", "Unknown command /modle")
+        })
+        .await;
+    terminal.send(b"\x15/eff\tm").await;
+    terminal
+        .until("argument menu", |p| {
+            p.screen.text("chrome", "Balanced reasoning")
+        })
+        .await;
+    terminal.send(b"\x1b[B\t").await;
+    terminal
+        .until("next argument", |p| p.screen.text("chrome", "/effort max"))
+        .await;
+    terminal.send(b"\r").await;
+    let req = expect_cli_request(&mut peer, "session.effort").await;
+    assert_eq!(req["params"]["effort"], "max");
+    reply_to_cli(&mut peer, &req, json!({"effort":"max"})).await;
+    terminal.send(b"//quit\r").await;
+    let req = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(req["params"]["text"], "/quit");
+    reply_to_cli(&mut peer, &req, json!({"turn_id":"turn_fixture"})).await;
+    terminal
+        .until("escaped command accepted", |p| {
+            p.screen.text("chrome", "Write a prompt")
+        })
+        .await;
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn slash_palette_loads_sessions_skills_and_presets_without_opening_pickers() {
+    let env = Env::new();
+    let skill = env.config.join("paper/skills/review");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: Check project changes\n---\nReview the current changes.",
+    )
+    .unwrap();
+    fs::write(
+        env.config.join("paper/config.toml"),
+        r#"
+[providers.deepseek]
+base_url = "http://127.0.0.1:1/v1/"
+api_key_env = "M0_FIXTURE_KEY"
+[presets.subscription]
+model = "openai/main"
+auth = "chatgpt_plan"
+subagents = "openai/helper"
+"#,
+    )
+    .unwrap();
+    let daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    for name in ["here", "weekly review"] {
+        rpc.call("session.create", json!({"cwd":env.cwd,"name":name}))
+            .await;
+    }
+    let mut command = env.command(cli_binary());
+    command.args(["attach", "here"]);
+    let mut terminal = pty::Pty::spawn(command, 100, 24);
+    terminal.probe(b"").await;
+    terminal
+        .until("ready", |p| p.screen.text("chrome", "Ready"))
+        .await;
+    terminal.send(b"/resume week").await;
+    terminal
+        .until("session suggestion", |p| {
+            p.screen.text("chrome", "ly review")
+        })
+        .await;
+    terminal.send(b"\t").await;
+    terminal
+        .until("session name filled", |p| {
+            p.screen.text("chrome", "/resume weekly review")
+        })
+        .await;
+    terminal.send(b"\x15/skill rev").await;
+    terminal
+        .until("skill suggestion", |p| {
+            p.screen.text("chrome", "Check project changes")
+        })
+        .await;
+    terminal.send(b"\t").await;
+    terminal
+        .until("skill name filled", |p| {
+            p.screen.text("chrome", "/skill review ")
+        })
+        .await;
+    terminal.send(b"\x15/preset sub").await;
+    terminal
+        .until("preset suggestion", |p| {
+            p.screen.text("chrome", "openai/main")
+        })
+        .await;
+    terminal.send(b"\t").await;
+    terminal
+        .until("preset name filled", |p| {
+            p.screen.text("chrome", "/preset subscription")
+        })
+        .await;
+    terminal.send(b"\x15/quit\r").await;
+    verify_pty_exit(terminal).await;
+    stop(daemon).await;
+}

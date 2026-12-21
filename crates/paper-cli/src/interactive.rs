@@ -8,6 +8,7 @@ use crate::{
     live::{self, Command, Live, Message, PromptReceipt, Startup},
     login::{self, Login},
     search::Search,
+    slash::{self, Palette, Screen},
     tasks::{self, Tasks},
     terminal::Terminal,
     toc::{Target as TocTarget, Toc},
@@ -641,6 +642,7 @@ struct App {
     overview_schedule_poll: Option<Instant>,
     history: History,
     composer: Composer,
+    palette: Palette,
     prompt_top: usize,
     answer: Option<AnswerEditor>,
     info: Option<(String, InfoBody, usize)>,
@@ -705,6 +707,7 @@ impl App {
             overview_schedule_poll: None,
             history: History::default(),
             composer: Composer::default(),
+            palette: Palette::default(),
             prompt_top: 0,
             answer: None,
             info: None,
@@ -892,6 +895,7 @@ impl App {
     }
 
     fn message(&mut self, message: Message, live: &Live) {
+        let dirty = self.dirty;
         self.dirty = true;
         match message {
             Message::Notice(value) => {
@@ -959,6 +963,13 @@ impl App {
                     }
                 }
             }
+            Message::Suggestions(session, source, rows) => {
+                self.dirty = dirty;
+                if session == self.transcript.session {
+                    self.palette.received(source, rows);
+                    self.input_pending = true;
+                }
+            }
             Message::ActiveAgents(agents) => self.active_agents = agents,
             Message::Operation("overview.schedules", result) => {
                 if let Ok(value) = result {
@@ -1024,6 +1035,7 @@ impl App {
                         self.viewport = Viewport::default();
                         self.reader = None;
                         self.search = None;
+                        self.palette.reset();
                         self.active_agents.clear();
                         self.overview_schedules.clear();
                         self.overview_schedule_poll = None;
@@ -1571,6 +1583,10 @@ impl App {
 
     fn submit(&mut self, live: &Live) -> bool {
         let draft = self.composer.draft.trim().to_owned();
+        if let Err(message) = slash::validate(&draft, Screen::Session) {
+            self.set_command_notice(Some(message));
+            return false;
+        }
         if self.local_command(&draft) {
             return false;
         }
@@ -1724,6 +1740,12 @@ impl App {
             }
             _ if !draft.is_empty() => {
                 let text = self.composer.draft.clone();
+                let Some(prompt) = slash::prompt(&text) else {
+                    self.set_command_notice(Some(
+                        "Invalid command. Use /help for commands.".into(),
+                    ));
+                    return false;
+                };
                 let submission = self
                     .retry
                     .take()
@@ -1732,7 +1754,7 @@ impl App {
                 if self.dispatch(
                     live,
                     Command::Prompt {
-                        text: text.clone(),
+                        text: prompt,
                         submission: submission.clone(),
                     },
                 ) {
@@ -1785,6 +1807,26 @@ impl App {
             (startup, result)
         }));
         self.connecting = true;
+    }
+
+    fn slash_screen(&self) -> Screen {
+        match &self.setup {
+            Some(startup) if startup.session().is_some() => Screen::Retry,
+            Some(_) => Screen::Welcome,
+            None => Screen::Session,
+        }
+    }
+
+    fn slash_key(&mut self, key: &Key) -> bool {
+        if self.sheet_focus
+            || self.toc_focus
+            || self.connecting
+            || self.turn.ack_deadline().is_some()
+        {
+            return false;
+        }
+        self.palette.update(&self.composer, self.slash_screen());
+        self.palette.key(key, &mut self.composer)
     }
 
     fn keys(
@@ -1853,11 +1895,18 @@ impl App {
                 continue;
             }
             let Some(live) = live else {
+                if self.slash_key(&key) {
+                    continue;
+                }
                 match key {
                     Key::Ctrl('c') if self.interrupt.is_some() => return Ok(true),
                     Key::Ctrl('c') => self.interrupt = Some(Instant::now() + DOUBLE_INTERRUPT),
                     Key::Enter if !self.connecting => {
                         let draft = self.composer.draft.trim().to_owned();
+                        if let Err(message) = slash::validate(&draft, self.slash_screen()) {
+                            self.notice = Some(message);
+                            continue;
+                        }
                         if draft == "/quit" {
                             return Ok(true);
                         }
@@ -2042,6 +2091,11 @@ impl App {
                 }
                 continue;
             }
+            if self.slash_key(&key) {
+                self.dirty = already_dirty;
+                self.command_notice = None;
+                continue;
+            }
             match key {
                 Key::Ctrl('t') => {
                     if self
@@ -2104,6 +2158,19 @@ impl App {
                     self.dirty = already_dirty;
                 }
                 _ => {}
+            }
+        }
+        if let Some(live) = live {
+            if self.connected
+                && self.sheet_visible()
+                && !self.sheet_focus
+                && !self.connecting
+                && self.search.is_none()
+                && self.answer.is_none()
+            {
+                self.palette.update(&self.composer, Screen::Session);
+                self.palette
+                    .request(|source| live.send.try_send(Command::Suggest(source)).is_ok());
             }
         }
         Ok(false)
@@ -3009,6 +3076,16 @@ impl App {
                     DIALOG_BODY_Y + (prompt_row + caret[1] - first) as f32,
                 ));
             }
+            if !self.connecting {
+                self.palette.update(&self.composer, self.slash_screen());
+                self.palette.draw(
+                    &mut draws,
+                    self.theme,
+                    page.x,
+                    page.width,
+                    f32::from(rows.saturating_sub(1)),
+                );
+            }
             return draws;
         }
         if let Some(search) = &self.search {
@@ -3379,6 +3456,12 @@ impl App {
                 _ => "Ready",
             }
         };
+        self.palette.update(&self.composer, Screen::Session);
+        let hint = if self.sheet_focus || self.toc_focus {
+            None
+        } else {
+            self.palette.hint()
+        };
         let details = if self.history.loading() {
             Some("Loading session history…")
         } else {
@@ -3389,6 +3472,8 @@ impl App {
             format!("{status}{separator}Press Ctrl+C again to exit")
         } else if let Some(details) = details {
             format!("{status}{separator}{details}")
+        } else if let Some(hint) = hint {
+            format!("{status}{separator}{hint}")
         } else if !self.transcript.model.is_empty() {
             let mut line = format!(
                 "{status}{separator}{} · effort {}",
@@ -3512,6 +3597,8 @@ impl App {
             && self.turn.ack_deadline().is_none()
             && !self.connecting
         {
+            self.palette
+                .draw(&mut commands, self.theme, edit_left, edit_width, panel_y);
             commands.push(paint_caret(
                 page,
                 self.theme,

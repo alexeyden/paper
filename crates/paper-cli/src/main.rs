@@ -9,6 +9,7 @@ mod interactive;
 mod live;
 mod login;
 mod search;
+mod slash;
 mod tasks;
 mod terminal;
 mod toc;

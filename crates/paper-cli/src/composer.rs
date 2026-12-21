@@ -12,6 +12,10 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub fn at_end(&self) -> bool {
+        self.cursor == self.draft.len()
+    }
+
     pub fn address(&mut self, id: &str, reply: Option<&str>) {
         let body = if self.draft.trim_start().starts_with("/agents") || self.draft == "@agent" {
             ""

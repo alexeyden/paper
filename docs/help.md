@@ -22,6 +22,19 @@ Enter `/login` to continue with ChatGPT or enter an OpenAI, DeepSeek, Kimi, or l
 API key. Choose a model and check its billing mode. Type a prompt and press Enter.
 For example, ask Paper to summarize the files in the current directory.
 
+## Slash commands
+
+Type `/` at the start of the prompt to browse commands. Type a few letters
+to filter them, then use Up and Down to select. Tab fills in the selection.
+Enter executes an exact command or fills in a suggestion for you to check.
+Type a space after a command to see argument choices or a usage hint.
+Esc closes the menu and keeps your draft.
+
+Paper keeps unknown commands in the editor even with the menu closed.
+Use `//example` to send `/example` as text. Paths like `/tmp/example.rs` go
+through as ordinary prompts. The `/skill NAME [TASK]` command intentionally
+sends your request to the model with the selected skill.
+
 ## Sheet keys
 
 - Enter submits. During a turn, Enter queues your message for the next turn.

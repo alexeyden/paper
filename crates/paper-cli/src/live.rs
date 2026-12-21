@@ -57,6 +57,7 @@ impl PromptReceipt {
 }
 
 pub enum Message {
+    ActiveAgents(Vec<String>),
     Prompt(Result<PromptReceipt>),
     Cancel(Result<bool>),
     Operation(&'static str, Result<Value>),
@@ -82,6 +83,7 @@ pub struct Opened {
 }
 
 enum Pending {
+    ActiveAgents,
     Prompt(SessionId, tokio::time::Instant),
     Cancel,
     Operation(&'static str),
@@ -570,6 +572,9 @@ async fn run(
 ) -> Result<()> {
     let mut pending = HashMap::new();
     let mut connection_error = None;
+    let mut agent_poll = tokio::time::interval(Duration::from_secs(2));
+    agent_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut agents = Vec::new();
     loop {
         if let Some(error) = connection_error.take() {
             if !client.paged {
@@ -589,6 +594,7 @@ async fn run(
             )
             .await?;
             pending.clear();
+            agent_poll.reset_immediately();
         }
         let prompt_deadline = client
             .paged
@@ -600,6 +606,15 @@ async fn run(
             })
             .flatten();
         let message = tokio::select! {
+            _ = agent_poll.tick(), if client.active_agents => {
+                if !pending.values().any(|op| matches!(op, Pending::ActiveAgents)) {
+                    match client.start_call("session.active_agents", json!({"session_id":session})).await {
+                        Ok(id) => { pending.insert(id, Pending::ActiveAgents); }
+                        Err(error) => connection_error = Some(error),
+                    }
+                }
+                continue;
+            }
             _ = async {
                 match prompt_deadline.as_ref() {
                     Some((_, deadline)) => tokio::time::sleep_until(*deadline).await,
@@ -694,6 +709,8 @@ async fn run(
                             sequence = opened.transcript.sequence;
                             cursor_token.clone_from(&opened.cursor_token);
                             pending.clear();
+                            agents.clear();
+                            agent_poll.reset_immediately();
                             Ok(opened)
                         }
                         Err(error) => Err(error),
@@ -740,6 +757,13 @@ async fn run(
                         Pending::Cancel => Message::Cancel(result.and_then(|value| {
                             value["cancelled"].as_bool().context("Missing cancellation result")
                         })),
+                        Pending::ActiveAgents => {
+                            let Ok(value) = result else { continue };
+                            let Ok(next) = serde_json::from_value::<Vec<String>>(value["agents"].clone()) else { continue };
+                            if agents == next { continue; }
+                            agents = next;
+                            Message::ActiveAgents(agents.clone())
+                        }
                         Pending::Operation(method) => Message::Operation(method, result.cloned()),
                     }
                 }

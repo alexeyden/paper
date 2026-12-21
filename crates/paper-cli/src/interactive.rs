@@ -636,6 +636,7 @@ struct App {
     transcript: Transcript,
     tasks: Tasks,
     schedule_count: usize,
+    active_agents: Vec<String>,
     overview_schedules: Vec<String>,
     overview_schedule_poll: Option<Instant>,
     history: History,
@@ -699,6 +700,7 @@ impl App {
             transcript,
             tasks: Tasks::default(),
             schedule_count: 0,
+            active_agents: Vec::new(),
             overview_schedules: Vec::new(),
             overview_schedule_poll: None,
             history: History::default(),
@@ -957,6 +959,7 @@ impl App {
                     }
                 }
             }
+            Message::ActiveAgents(agents) => self.active_agents = agents,
             Message::Operation("overview.schedules", result) => {
                 if let Ok(value) = result {
                     self.overview_schedules = value["schedules"]
@@ -1021,6 +1024,7 @@ impl App {
                         self.viewport = Viewport::default();
                         self.reader = None;
                         self.search = None;
+                        self.active_agents.clear();
                         self.overview_schedules.clear();
                         self.overview_schedule_poll = None;
                         self.command_notice = None;
@@ -2637,6 +2641,11 @@ impl App {
                 .filter(|task| task.status == paper_core::monitor::MonitorStatus::Running)
                 .map(|task| format!("{} · {}", task.name, tasks::label(task)))
                 .collect();
+            background.extend(
+                self.active_agents
+                    .iter()
+                    .map(|label| format!("Agent · {label}")),
+            );
             if self.schedule_count > 0 {
                 background.extend(self.overview_schedules.iter().cloned());
             }
@@ -3370,17 +3379,6 @@ impl App {
                 _ => "Ready",
             }
         };
-        let mut status = status.to_owned();
-        for (count, label) in [
-            (self.tasks.active_monitors(), "active monitor"),
-            (self.schedule_count, "scheduled action"),
-        ] {
-            if count > 0 {
-                let separator = if status.is_empty() { "" } else { " · " };
-                let suffix = if count == 1 { "" } else { "s" };
-                status.push_str(&format!("{separator}{count} {label}{suffix}"));
-            }
-        }
         let details = if self.history.loading() {
             Some("Loading session history…")
         } else {
@@ -3436,9 +3434,29 @@ impl App {
             }
             line
         } else {
-            status
+            status.to_owned()
         };
         if rows >= 2 {
+            let counters = activity_counters(
+                status_width,
+                [
+                    self.active_agents.len(),
+                    self.tasks.active_monitors(),
+                    self.schedule_count,
+                ],
+            );
+            let status_width = if counters.is_empty() {
+                status_width
+            } else {
+                let left = status_width - counters.len();
+                commands.push(paint::text(
+                    [status_x + status_width as f32, f32::from(rows - 1)],
+                    counters,
+                    self.theme.accent,
+                    true,
+                ));
+                left.saturating_sub(2)
+            };
             let status = if self.toc_shown {
                 format!("{status} · Tab Switch pane · Esc Close overview")
             } else {
@@ -3656,6 +3674,18 @@ mod effort_command_tests {
     use super::*;
 
     #[test]
+    fn activity_group_fits_without_crowding_status() {
+        assert_eq!(
+            activity_counters(100, [2, 1, 3]),
+            "2 agents | 1 monitor | 3 crons"
+        );
+        assert_eq!(activity_counters(80, [0, 1, 0]), "1 monitor");
+        assert_eq!(activity_counters(40, [2, 1, 3]), "2A 1M 3C");
+        assert_eq!(activity_counters(12, [2, 1, 3]), "");
+        assert_eq!(activity_counters(100, [0, 0, 0]), "");
+    }
+
+    #[test]
     fn effort_command_reads_sets_and_resets() {
         let (method, args) = background_command("/effort").unwrap().unwrap();
         assert_eq!(method, "session.effort");
@@ -3815,6 +3845,35 @@ fn prompt_box(page: Page) -> (f32, usize) {
     let columns = (page.columns as usize).max(1);
     let margin = usize::from(columns >= 3);
     (margin as f32, columns - 2 * margin)
+}
+
+// Counter text is ASCII so its byte length is also its width in cells.
+fn activity_counters(width: usize, counts: [usize; 3]) -> String {
+    if counts == [0; 3] {
+        return String::new();
+    }
+    let full = counts
+        .into_iter()
+        .zip(["agent", "monitor", "cron"])
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}{}", if count == 1 { "" } else { "s" }))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if width >= full.len() + 26 {
+        return full;
+    }
+    let compact = counts
+        .into_iter()
+        .zip(["A", "M", "C"])
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count}{label}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if width >= compact.len() + 8 {
+        compact
+    } else {
+        String::new()
+    }
 }
 
 fn prompt_column(page: Page) -> (f32, usize) {

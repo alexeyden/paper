@@ -1557,6 +1557,77 @@ async fn interactive_probe_timeout_and_signal_restore_terminal() {
 }
 
 #[tokio::test]
+async fn active_agents_share_the_counter_group_and_overview() {
+    let env = Env::new();
+    let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon = env
+        .daemon(&format!("http://{}/v1/", sink.local_addr().unwrap()))
+        .await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let id = rpc
+        .call("session.create", json!({"cwd":env.cwd,"name":"work"}))
+        .await["result"]["session_id"]
+        .clone();
+    let mut command = env.command(cli_binary());
+    command.args(["attach", "work"]);
+    let mut terminal = pty::Pty::spawn(command, 120, 30);
+    terminal.probe(b"").await;
+    terminal
+        .until("initial sheet", |pty| pty.screen.text("chrome", "Ready"))
+        .await;
+    let child = rpc
+        .call(
+            "agent.spawn",
+            json!({"session_id":id,"operation_id":"review","prompt":"Review changes","tools":[]}),
+        )
+        .await;
+    assert!(child["result"]["session_id"].is_string(), "{child}");
+    rpc.call(
+        "shell.monitor",
+        json!({"session_id":id,"action":"start","name":"watch","command":"exec sleep 60"}),
+    )
+    .await;
+    rpc.call(
+        "schedule.create",
+        json!({"session_id":id,"kind":"cron","cron":"0 0 1 1 *","timezone":"UTC","prompt":"Check"}),
+    )
+    .await;
+    terminal
+        .until("activity group", |pty| {
+            pty.screen.text("chrome", "1 agent | 1 monitor | 1 cron")
+        })
+        .await;
+    assert!(terminal
+        .screen
+        .element("chrome")
+        .unwrap()
+        .commands
+        .iter()
+        .any(
+            |draw| matches!(draw, pty::Draw::Text { at, align: 2, text, .. }
+            if text == "1 agent | 1 monitor | 1 cron" && *at == [118.0, 29.0])
+        ));
+    terminal.send(b"\x14").await;
+    terminal
+        .until("agent in Overview", |pty| {
+            pty.screen.text("chrome", "Agent · Review changes")
+        })
+        .await;
+    terminal.send(b"\x14").await;
+    terminal.send(b"/new empty\r").await;
+    terminal
+        .until("clear activity on switch", |pty| {
+            pty.screen.text("chrome", "Ready")
+                && !pty.screen.text("chrome", "1 agent")
+                && !pty.screen.text("chrome", "1 monitor")
+        })
+        .await;
+    terminal.send(b"/quit\r").await;
+    verify_pty_exit(terminal).await;
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn active_monitor_count_survives_reopen_and_clears_after_the_last_monitor() {
     let cli = cli_binary();
     let env = Env::new();
@@ -1590,7 +1661,7 @@ async fn active_monitor_count_survives_reopen_and_clears_after_the_last_monitor(
     }
     first
         .until("two active monitors on idle sheet", |pty| {
-            pty.screen.text("chrome", "Ready · 2 active monitors")
+            pty.screen.text("chrome", "2 monitors")
         })
         .await;
     first.send(b"/quit\r").await;
@@ -1599,13 +1670,13 @@ async fn active_monitor_count_survives_reopen_and_clears_after_the_last_monitor(
     resumed.probe(b"").await;
     resumed
         .until("two active monitors on reopened sheet", |pty| {
-            pty.screen.text("chrome", "2 active monitors")
+            pty.screen.text("chrome", "2 monitors")
         })
         .await;
     fs::write(env.cwd.join("done"), "").unwrap();
     resumed
         .until("one remaining active monitor", |pty| {
-            pty.screen.text("chrome", "1 active monitor")
+            pty.screen.text("chrome", "1 monitor")
         })
         .await;
     let list = rpc
@@ -1630,7 +1701,7 @@ async fn active_monitor_count_survives_reopen_and_clears_after_the_last_monitor(
     resumed
         .until("no active monitor count", |pty| {
             pty.screen.text("sheet", "second · Cancelled")
-                && !pty.screen.text("chrome", "active monitor")
+                && !pty.screen.text("chrome", "1 monitor")
         })
         .await;
     resumed.send(b"/quit\r").await;
@@ -2959,10 +3030,7 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
     })).await;
     let once = once["result"]["id"].as_str().unwrap();
     let cron = cron["result"]["id"].as_str().unwrap();
-    let both = |pty: &pty::Pty| {
-        pty.screen
-            .text("chrome", "1 active monitor · 2 scheduled actions")
-    };
+    let both = |pty: &pty::Pty| pty.screen.text("chrome", "1 monitor | 2 crons");
     first.until("both pending schedules", both).await;
     let sheet = first.screen.element("sheet").unwrap();
     for title in ["unrelated monitor · Running", "Schedule created"] {
@@ -3007,9 +3075,7 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
         .await;
         resumed
             .until("one recurring schedule remains", |pty| {
-                pty.screen
-                    .text("chrome", "Ready · 1 active monitor · 1 scheduled action")
-                    && pty.screen.text("sheet", prompt)
+                pty.screen.text("chrome", "1 monitor | 1 cron") && pty.screen.text("sheet", prompt)
             })
             .await;
     }
@@ -3020,8 +3086,7 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
     assert_eq!(deleted["result"]["deleted"], true);
     resumed
         .until("only the monitor count remains", |pty| {
-            pty.screen.text("chrome", "Ready · 1 active monitor")
-                && !pty.screen.text("chrome", "scheduled action")
+            pty.screen.text("chrome", "1 monitor") && !pty.screen.text("chrome", "1 cron")
         })
         .await;
     resumed.send(b"/quit\r").await;

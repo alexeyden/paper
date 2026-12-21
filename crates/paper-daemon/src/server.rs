@@ -712,7 +712,7 @@ impl Connection {
                 }
                 self.handshake = Handshake::AwaitingInitialized;
                 return Ok(
-                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true,"accountStatus":true,"modelPresets":true}),
+                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true,"accountStatus":true,"modelPresets":true,"activeAgents":true}),
                 );
             }
             "initialized" if self.handshake == Handshake::AwaitingInitialized && !has_id => {
@@ -1135,6 +1135,27 @@ impl Connection {
                     reply,
                 })
                 .await
+            }
+            "session.active_agents" => {
+                let id: SessionId = params(request.params["session_id"].clone())?;
+                let labels = state
+                    .catalog
+                    .lock()
+                    .expect("catalog")
+                    .active_agent_labels(&id)
+                    .map_err(storage_error)?;
+                let agents: Vec<_> = labels
+                    .iter()
+                    .map(|label| {
+                        let line = label
+                            .lines()
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("Working");
+                        state.settings.redactor.text(line)
+                    })
+                    .collect();
+                Ok(json!({"agents":agents}))
             }
             "session.preference" => {
                 let Preference {

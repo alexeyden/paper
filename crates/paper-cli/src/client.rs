@@ -388,6 +388,7 @@ pub(crate) struct Client {
     pub(crate) history_windows: bool,
     pub(crate) account_status: bool,
     model_presets: bool,
+    pub(crate) active_agents: bool,
     generations: HashMap<SessionId, u64>,
     next_id: u64,
 }
@@ -416,6 +417,7 @@ impl Client {
             .as_array()
             .is_some_and(|formats| formats.contains(&json!(1)));
         client.history_windows = client.paged && hello["historyWindows"] == true;
+        client.active_agents = hello["activeAgents"] == true;
         client.model_presets = hello["modelPresets"] == true;
         client.account_status = hello["accountStatus"] == true;
         Ok(client)
@@ -672,6 +674,7 @@ impl Client {
             history_windows: false,
             account_status: false,
             model_presets: false,
+            active_agents: false,
             generations: HashMap::new(),
         })
     }
@@ -790,6 +793,7 @@ mod tests {
             history_windows: true,
             account_status: false,
             model_presets: false,
+            active_agents: false,
             generations: HashMap::from([(SessionId("ses_live".into()), 1)]),
         }
     }

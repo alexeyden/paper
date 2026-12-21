@@ -613,6 +613,17 @@ impl Catalog {
         )
     }
 
+    pub fn active_agent_labels(&self, parent: &SessionId) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.0.prepare_cached(&format!(
+            "SELECT CASE WHEN c.name != s.child THEN c.name
+             ELSE substr(trim(json_extract(s.payload, '$.prompt')),1,120) END
+             {} ORDER BY s.rowid",
+            Self::ACTIVE_CHILDREN
+        ))?;
+        let rows = stmt.query_map([&parent.0], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Returns a rejection message when a spawn would exceed the configured
     /// child, concurrency or depth limits.
     pub fn spawn_admission(

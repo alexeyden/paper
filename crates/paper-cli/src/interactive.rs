@@ -690,6 +690,7 @@ struct App {
     notice: Option<String>,
     command_notice: Option<(String, Instant)>,
     models: Option<(Vec<paper_core::route::Selection>, usize)>,
+    presets: Option<(Vec<paper_core::preset::Preset>, usize)>,
 }
 
 impl App {
@@ -755,6 +756,7 @@ impl App {
             notice: None,
             command_notice: None,
             models: None,
+            presets: None,
         }
     }
 
@@ -1307,7 +1309,30 @@ impl App {
             };
             return;
         }
-        if method == "model.list" {
+        if method == "session.preset" {
+            if let Some(name) = value["name"].as_str() {
+                self.notice = Some(if name == "off" {
+                    "Preset off · default subagent routing restored".into()
+                } else {
+                    format!("Applied preset {name}")
+                });
+            } else if let Ok(presets) =
+                serde_json::from_value::<Vec<paper_core::preset::Preset>>(value["presets"].clone())
+            {
+                if presets.is_empty() && self.transcript.preset.is_none() {
+                    self.notice =
+                        Some("No presets configured. Add [presets.NAME] to config.toml.".into());
+                } else {
+                    let selected = self
+                        .transcript
+                        .preset
+                        .as_ref()
+                        .and_then(|current| presets.iter().position(|p| p.name == current.name))
+                        .unwrap_or(0);
+                    self.presets = Some((presets, selected));
+                }
+            }
+        } else if method == "model.list" {
             match serde_json::from_value::<Vec<paper_core::route::Selection>>(
                 value["models"].clone(),
             ) {
@@ -1656,6 +1681,9 @@ impl App {
                         route: self.transcript.route.clone(),
                     });
                 }
+                if self.transcript.preset.is_some() {
+                    selection.preset_from = Some(self.transcript.session.clone());
+                }
                 self.connecting = self.dispatch(live, Command::New(selection));
             }
             "/resume"
@@ -1892,11 +1920,47 @@ impl App {
                 }
                 continue;
             }
+            if let Some((presets, index)) = &mut self.presets {
+                match key {
+                    Key::Escape | Key::Ctrl('c') => self.presets = None,
+                    Key::Up => *index = index.saturating_sub(1),
+                    Key::Down => *index = (*index + 1).min(presets.len()),
+                    Key::Enter => {
+                        let name = presets
+                            .get(*index)
+                            .map_or("off", |p| p.name.as_str())
+                            .to_owned();
+                        self.presets = None;
+                        self.dispatch(
+                            live,
+                            Command::Operation {
+                                method: "session.preset",
+                                args: json!({"name":name}),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let Some((models, index)) = &mut self.models {
+                if matches!(&key, Key::Text(s) if s.eq_ignore_ascii_case("p"))
+                    || (matches!(key, Key::Enter) && *index == models.len())
+                {
+                    self.models = None;
+                    self.dispatch(
+                        live,
+                        Command::Operation {
+                            method: "session.preset",
+                            args: json!({}),
+                        },
+                    );
+                    continue;
+                }
                 match key {
                     Key::Escape | Key::Ctrl('c') => self.models = None,
                     Key::Up => *index = index.saturating_sub(1),
-                    Key::Down => *index = (*index + 1).min(models.len() - 1),
+                    Key::Down => *index = (*index + 1).min(models.len()),
                     Key::Enter => {
                         let selection = models[*index].clone();
                         self.models = None;
@@ -2287,6 +2351,7 @@ impl App {
             && self.login.is_none()
             && self.setup.is_none()
             && self.models.is_none()
+            && self.presets.is_none()
             && self.agents.is_none()
             && self.picker.is_none()
             && self.info.is_none()
@@ -2940,6 +3005,58 @@ impl App {
         if let Some(search) = &self.search {
             return paint_search(page, rows, self.theme, search, self.history.loading());
         }
+        if let Some((presets, index)) = &self.presets {
+            return paint_picker(
+                page,
+                rows,
+                self.theme,
+                "Model presets",
+                "↑/↓ Select   Enter Apply   Esc Close",
+                presets.len() + 1,
+                *index,
+                false,
+                |i| {
+                    let Some(preset) = presets.get(i) else {
+                        return PickerRow {
+                            name: "Off · default subagent routing".into(),
+                            right: String::new(),
+                            path: "Keep the main model and effort. Restore global billing rules."
+                                .into(),
+                            detail: String::new(),
+                            compact: String::new(),
+                        };
+                    };
+                    let active = self
+                        .transcript
+                        .preset
+                        .as_ref()
+                        .is_some_and(|p| p.name == preset.name);
+                    let label = if preset.plan_only() {
+                        "ChatGPT only"
+                    } else {
+                        preset.main.selection.route.auth.label()
+                    };
+                    let summary = format!(
+                        "Main {} · {}   Agents {} · {}",
+                        preset.main.selection.slug(),
+                        preset.main.effort.name(),
+                        preset.subagents.selection.model,
+                        preset.subagents.effort.name()
+                    );
+                    PickerRow {
+                        name: format!("{}{}", if active { "✓ " } else { "" }, preset.name),
+                        right: label.into(),
+                        path: summary.clone(),
+                        compact: summary,
+                        detail: if preset.routes.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} routes", preset.routes.len())
+                        },
+                    }
+                },
+            );
+        }
         if let Some((models, index)) = &self.models {
             let title = format!(
                 "Model · {} · {}",
@@ -2951,11 +3068,20 @@ impl App {
                 rows,
                 self.theme,
                 &title,
-                "↑/↓ Select   Enter Apply   Esc Close",
-                models.len(),
+                "↑/↓ Select   Enter Apply   P Presets   Esc Close",
+                models.len() + 1,
                 *index,
                 false,
                 |i| {
+                    if i == models.len() {
+                        return PickerRow {
+                            name: "Model presets…".into(),
+                            right: "P".into(),
+                            path: "Choose main and subagent models together".into(),
+                            detail: String::new(),
+                            compact: String::new(),
+                        };
+                    }
                     let selection = &models[i];
                     PickerRow {
                         name: selection.model.clone(),
@@ -3271,6 +3397,16 @@ impl App {
                 self.transcript.model,
                 self.transcript.effort.name(),
             );
+            if let Some(preset) = &self.transcript.preset {
+                let changed = self.transcript.model != preset.main.selection.model
+                    || self.transcript.route != preset.main.selection.route
+                    || self.transcript.effort != preset.main.effort;
+                line.push_str(&format!(
+                    " · {}{}",
+                    preset.name,
+                    if changed { "*" } else { "" }
+                ));
+            }
             if let Some((route, summary)) = self
                 .account_status
                 .as_ref()
@@ -3433,6 +3569,8 @@ fn background_command(draft: &str) -> Option<Result<(&'static str, Value), &'sta
             .filter(|days| (1..=90).contains(days))
             .map(|days| ("account.usage", json!({"days":days})))
             .ok_or("Use /usage [DAYS] with a number from 1 to 90"),
+        "/preset" | "/model-preset" if tail.is_empty()=>Ok(("session.preset",json!({}))),
+        "/preset" | "/model-preset" => Ok(("session.preset",json!({"name":tail}))),
         "/effort" if tail.is_empty() => Ok(("session.effort", json!({}))),
         "/effort" => paper_core::route::Effort::parse(tail)
             .map(|effort| ("session.effort", json!({"effort":effort})))

@@ -131,6 +131,42 @@ Use `/effort` to inspect the session's reasoning effort. Set `/effort low`,
 the model default. The setting persists across daemon restarts. Kimi maps
 `medium` to `high`.
 
+### Model presets
+
+Define presets in `~/.config/paper/config.toml` and restart paperd. For example,
+this preset uses a single ChatGPT subscription for the main session and every
+subagent. Choose model IDs available on your account.
+
+```toml
+[presets.subscription]
+model = "openai/gpt-6.3-astra"
+auth = "chatgpt_plan"
+effort = "medium"
+subagents = "openai/gpt-6.2-sol"
+subagent_effort = "medium"
+
+[presets.subscription.routes]
+bulk = { effort = "medium" }
+low_cost = { model = "openai/gpt-6-luna", effort = "low" }
+reasoning = { model = "inherit", effort = "high" }
+planning_review = { model = "inherit", effort = "high" }
+long_context = { model = "inherit", effort = "medium" }
+```
+
+Use `paper --preset subscription` or switch an idle session with `/preset`.
+The session saves the resolved models, efforts and account. Reapply the preset
+to pick up config edits. Use `/preset off` to return to global child routing
+while keeping the current main model and effort.
+
+Each route accepts a model string or a table with a model, effort or both.
+Missing fields use the subagent defaults. Use `"inherit"` for the main model
+at the time the preset is applied. Same-provider routes share the main
+authentication mode (default `api_key`). Other providers use their own API
+billing. With all routes on the ChatGPT plan, Paper requires the pinned
+account and never falls back to API billing.
+
+### Kimi
+
 For Kimi K3.1 Pro through a Kimi Pro/Coding subscription, expose
 `KIMI_API_KEY` to `paperd` and select the `kimi` provider. Paper uses
 `kimi/k3.1-pro` when no model is specified:

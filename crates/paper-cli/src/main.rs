@@ -42,6 +42,13 @@ enum Output {
 
 #[derive(Clone, Default, ClapArgs, serde::Serialize)]
 struct Selection {
+    /// Start a session with a named model preset
+    #[arg(long, conflicts_with_all=["resume","model","provider","auth","task_class"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset_from: Option<paper_core::ids::SessionId>,
     #[arg(long)]
     cwd: Option<PathBuf>,
     #[arg(long)]
@@ -60,6 +67,7 @@ struct Selection {
 
 impl Selection {
     fn select_model(&mut self, model: paper_core::route::Selection) {
+        self.preset = None;
         self.provider = Some(model.route.provider.name().into());
         self.model = Some(model.model);
         self.auth = Some(match model.route.auth {
@@ -184,6 +192,7 @@ async fn main() -> ExitCode {
     }
     if args.command.is_some()
         && (args.selection.cwd.is_some()
+            || args.selection.preset.is_some()
             || args.selection.model.is_some()
             || args.selection.provider.is_some()
             || args.selection.name.is_some()

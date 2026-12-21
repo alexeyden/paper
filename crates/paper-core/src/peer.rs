@@ -48,6 +48,8 @@ pub struct Spawn {
     // Older receipts and standalone RPC spawns have no parent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Box<crate::preset::Preset>>,
     pub child: SessionId,
     pub cwd: String,
     pub model: String,

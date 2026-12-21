@@ -47,6 +47,7 @@ pub struct Config {
     pub defaults: Defaults,
     pub providers: Providers,
     pub routes: HashMap<TaskClass, String>,
+    pub presets: std::collections::BTreeMap<String, crate::preset::PresetConfig>,
     pub pricing: HashMap<String, ModelPrice>,
     pub ui: UiConfig,
     pub web: WebConfig,
@@ -473,6 +474,11 @@ impl Config {
                 .all(|rate| rate.is_finite() && (0.0..=1_000_000.0).contains(&rate)),
                 "Invalid token pricing"
             );
+        }
+        for (name, preset) in &config.presets {
+            preset
+                .resolve(name, None)
+                .with_context(|| format!("Invalid preset {name}"))?;
         }
         config.task_routes()?;
         config.agent_child_selection()?;

@@ -273,6 +273,7 @@ impl Stored {
                             .into(),
                         route: route.clone().unwrap_or_default(),
                         effort: Default::default(),
+                        preset: None,
                         status: Status::Idle,
                         archived: false,
                         created_at: record.at,
@@ -783,7 +784,7 @@ impl Recovery {
                     });
                 }
             }
-            Event::SessionSelection(_) => self.prompt_ratio = None,
+            Event::SessionSelection(_) | Event::SessionPreset(_) => self.prompt_ratio = None,
             Event::ContextCalibrated { tokens_per_byte }
                 if (0.05..=2.0).contains(tokens_per_byte) =>
             {
@@ -826,6 +827,16 @@ fn project(meta: &mut SessionMeta, record: &Record) {
             meta.model.clone_from(&selection.model);
             meta.route.clone_from(&selection.route);
             meta.provider = selection.route.provider.name().into();
+        }
+        Event::SessionPreset(preset) => {
+            meta.preset.clone_from(preset);
+            if let Some(preset) = preset {
+                let main = &preset.main;
+                meta.model.clone_from(&main.selection.model);
+                meta.route.clone_from(&main.selection.route);
+                meta.provider = meta.route.provider.name().into();
+                meta.effort = main.effort;
+            }
         }
         Event::SessionEffort(effort) => meta.effort = *effort,
         Event::SessionArchive { archived } => meta.archived = *archived,

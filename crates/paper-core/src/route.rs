@@ -105,7 +105,7 @@ impl Route {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialOrd, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskClass {
     Bulk,

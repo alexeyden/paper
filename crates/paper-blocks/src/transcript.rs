@@ -67,6 +67,7 @@ pub struct Transcript {
     pub model: String,
     pub route: paper_core::route::Route,
     pub effort: paper_core::route::Effort,
+    pub preset: Option<Box<paper_core::preset::Preset>>,
     pub status: Status,
     pub archived: bool,
     pub active: Option<TurnId>,
@@ -104,6 +105,7 @@ impl Transcript {
             model: String::new(),
             route: Default::default(),
             effort: Default::default(),
+            preset: None,
             status: Status::Idle,
             archived: false,
             active: None,
@@ -291,6 +293,7 @@ impl Transcript {
         self.model.clone_from(&meta.model);
         self.route.clone_from(&meta.route);
         self.effort = meta.effort;
+        self.preset.clone_from(&meta.preset);
         self.archived = meta.archived;
     }
 
@@ -422,6 +425,14 @@ impl Transcript {
                 self.route.clone_from(&selection.route);
             }
             Event::SessionStatus { status } => self.status = *status,
+            Event::SessionPreset(preset) => {
+                self.preset.clone_from(preset);
+                if let Some(preset) = preset {
+                    self.model.clone_from(&preset.main.selection.model);
+                    self.route.clone_from(&preset.main.selection.route);
+                    self.effort = preset.main.effort;
+                }
+            }
             Event::SessionEffort(effort) => self.effort = *effort,
             Event::PeerReceived(msg) => {
                 if !self.received.insert(msg.id.clone()) {

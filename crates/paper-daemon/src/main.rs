@@ -103,6 +103,7 @@ async fn run() -> Result<()> {
         config.defaults.context,
     )?
     .with_web_tools(web)
+    .with_presets(config.presets)
     .with_task_routes(task_routes)
     .with_agents(agents, child_route)
     .with_limits(limits)

@@ -95,6 +95,13 @@ the model's default. The setting is saved with the session and changes require
 an idle session. Kimi maps `medium` to its supported `high` level. Other models
 may reject levels they do not support.
 
+Use `/preset` or press P in the session's `/model` picker to choose main and
+subagent models together. Apply a preset by name with `/preset NAME` while
+idle. The status panel adds a star when you override the main model or
+effort. Child routes retain their own models and effort levels. Resuming the
+session or using `/new` keeps those choices. Use `/preset off` to return to
+global child routing and keep the current main model and effort.
+
 ## Sessions and agents
 
 Use `/new` to start another session with the current model and account.

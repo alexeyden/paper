@@ -403,60 +403,78 @@ impl Session {
             .filter(|value| !value.is_null())
             .map(serde_json::from_value::<paper_core::route::TaskClass>)
             .transpose()
-            .map_err(invalid)?
-            .unwrap_or(paper_core::route::TaskClass::Bulk);
-        let model = args["model"].as_str();
-        // Keep local work on the same endpoint even when a global task route is paid.
-        let local = meta.route.provider == paper_core::route::ProviderId::Local;
-        let mut selection = self
-            .settings
-            .select(
-                &meta.selection(),
-                None,
-                model,
-                (!local).then_some(task_class),
-                None,
-                None,
-            )
             .map_err(invalid)?;
-        if local && selection.route.provider != meta.route.provider {
-            return Err(invalid("Local sessions require local subagents"));
-        }
-        if seq.is_some()
-            && model.is_some()
-            && selection.route != meta.route
-            && !self
+        let model = args["model"].as_str();
+        let mut preset = meta.preset.clone();
+        let selection = if let Some(preset) = &mut preset {
+            let target = preset.child(task_class).clone();
+            if model.is_some_and(|model| {
+                model != target.selection.model && model != target.selection.slug()
+            }) {
+                return Err(invalid(
+                    "The active preset selects the child model. Choose a task_class instead.",
+                ));
+            }
+            self.settings
+                .provider(&target.selection.route)
+                .map_err(invalid)?;
+            preset.main = target.clone();
+            target.selection
+        } else {
+            let task_class = task_class.unwrap_or(paper_core::route::TaskClass::Bulk);
+            // Keep local work on the same endpoint even when a global task route is paid.
+            let local = meta.route.provider == paper_core::route::ProviderId::Local;
+            let mut selection = self
                 .settings
-                .task_routes
-                .values()
-                .any(|allowed| allowed == &selection)
-        {
-            return Err(invalid(
-                "Child model route requires explicit user selection",
-            ));
-        }
-        if selection.route.is_plan() {
-            match self.settings.agents.plan_auth_children {
-                paper_core::config::PlanAuthChildren::Inherit => {}
-                paper_core::config::PlanAuthChildren::Deny => {
-                    return Err(invalid(
+                .select(
+                    &meta.selection(),
+                    None,
+                    model,
+                    (!local).then_some(task_class),
+                    None,
+                    None,
+                )
+                .map_err(invalid)?;
+            if local && selection.route.provider != meta.route.provider {
+                return Err(invalid("Local sessions require local subagents"));
+            }
+            if seq.is_some()
+                && model.is_some()
+                && selection.route != meta.route
+                && !self
+                    .settings
+                    .task_routes
+                    .values()
+                    .any(|allowed| allowed == &selection)
+            {
+                return Err(invalid(
+                    "Child model route requires explicit user selection",
+                ));
+            }
+            if selection.route.is_plan() {
+                match self.settings.agents.plan_auth_children {
+                    paper_core::config::PlanAuthChildren::Inherit => {}
+                    paper_core::config::PlanAuthChildren::Deny => {
+                        return Err(invalid(
                         "Subagents cannot use ChatGPT plan billing; pass an API-key model or task_class",
                     ));
-                }
-                paper_core::config::PlanAuthChildren::ApiKey => {
-                    selection = self.settings.child_route.clone().ok_or_else(|| {
+                    }
+                    paper_core::config::PlanAuthChildren::ApiKey => {
+                        selection = self.settings.child_route.clone().ok_or_else(|| {
                         invalid(
                             "Subagents cannot use ChatGPT plan billing; configure [agents] child_route with an API-key route",
                         )
                     })?;
-                    if let Err(error) = self.settings.provider(&selection.route) {
-                        return Err(invalid(format!(
-                            "The configured [agents] child_route is unavailable: {error}"
-                        )));
+                        if let Err(error) = self.settings.provider(&selection.route) {
+                            return Err(invalid(format!(
+                                "The configured [agents] child_route is unavailable: {error}"
+                            )));
+                        }
                     }
                 }
             }
-        }
+            selection
+        };
         // Only explicit RPC callers can override the configured budget.
         // Old model calls may still supply a budget from their history.
         let token_budget = match args
@@ -507,6 +525,7 @@ impl Session {
         };
         let spawn = Spawn {
             parent_turn: self.active_id().cloned(),
+            preset,
             child: SessionId::fresh(),
             cwd: canonical.into(),
             model: selection.model,

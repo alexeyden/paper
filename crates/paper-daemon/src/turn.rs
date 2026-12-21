@@ -40,6 +40,7 @@ pub(crate) struct Worker {
     pub goal: Option<GoalId>,
     pub token_budget: Option<u64>,
     pub prior_tokens: u64,
+    pub spawn_guidance: Option<String>,
     pub limits: paper_core::config::LimitsConfig,
     pub plan_turns: Arc<tokio::sync::Semaphore>,
     pub cache_key: String,
@@ -1166,6 +1167,18 @@ impl Worker {
                             }),
                     )
                     .filter(|t| self.permits(t.name))
+                    .map(|mut tool| {
+                        if tool.name == "agent.spawn" {
+                            if let Some(guidance) = &self.spawn_guidance {
+                                let props = &mut tool.parameters["properties"];
+                                if let Some(fields) = props.as_object_mut() {
+                                    fields.remove("model");
+                                }
+                                props["task_class"]["description"] = serde_json::json!(guidance);
+                            }
+                        }
+                        tool
+                    })
                     .collect(),
                 model: self.model.clone(),
                 effort: self.effort,

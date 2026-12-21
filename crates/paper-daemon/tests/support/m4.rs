@@ -402,6 +402,7 @@ async fn reservation_and_published_journal_recover_one_child_and_task() {
         let parent = SessionId(parent.as_str().unwrap().into());
         let spawn = Spawn {
             parent_turn: None,
+            preset: None,
             child: SessionId::fresh(),
             cwd: env.cwd.display().to_string(),
             model: "deepseek-flash".into(),
@@ -1091,6 +1092,7 @@ async fn child_acceptance_and_terminal_journal_reconcile_before_sqlite_ack() {
         let caller = SessionId(parent.as_str().unwrap().into());
         let spawn = Spawn {
             parent_turn: None,
+            preset: None,
             child: SessionId::fresh(),
             cwd: env.cwd.display().to_string(),
             model: "deepseek-flash".into(),

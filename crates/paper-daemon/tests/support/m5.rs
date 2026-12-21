@@ -472,18 +472,9 @@ async fn a_saved_openai_key_takes_effect_in_a_running_daemon_and_is_redacted() {
     stop(process).await;
 }
 
-#[tokio::test]
-async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children() {
+fn write_plan_accounts(env: &Env) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-
-    let env = Env::new();
-    fs::create_dir_all(env.config.join("paper")).unwrap();
-    fs::write(
-        env.config.join("paper/config.toml"),
-        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'openai/gpt-fixture'\n\n[providers.openai]\nauth = 'chatgpt_plan'\n\n[agents]\nplan_auth_children = 'inherit'\n",
-    )
-    .unwrap();
 
     let account = |label: &str| {
         json!({
@@ -510,6 +501,117 @@ async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children(
     )
     .unwrap();
     drop(credentials);
+}
+
+#[tokio::test]
+async fn subscription_preset_pins_children_and_preserves_route_effort() {
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    write_plan_accounts(&env);
+    fs::write(
+        env.config.join("paper/config.toml"),
+        r#"
+[presets.subscription]
+model = "openai/main"
+effort = "medium"
+auth = "chatgpt_plan"
+subagents = "openai/helper"
+subagent_effort = "low"
+[presets.subscription.routes]
+bulk = { effort = "medium" }
+planning_review = { model = "inherit", effort = "high" }
+"#,
+    )
+    .unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon = env
+        .command(daemon_binary())
+        .env(
+            "HTTPS_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let created = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"account":"account-a","preset":"subscription"}),
+        )
+        .await;
+    let id = &created["result"]["session_id"];
+    assert!(id.is_string(), "{created}");
+    let list = client
+        .call("session.preset", json!({"session_id":id}))
+        .await;
+    assert_eq!(
+        list["result"]["presets"][0]["name"], "subscription",
+        "{list}"
+    );
+    let blocked = client.call("agent.spawn",json!({"session_id":id,"operation_id":"escape","prompt":"Child fixture","tools":[],"model":"deepseek/other"})).await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("preset"),
+        "{blocked}"
+    );
+    for (class, model, effort) in [
+        ("bulk", "openai/helper", "medium"),
+        ("planning_review", "openai/main", "high"),
+    ] {
+        let child = client.call("agent.spawn",json!({"session_id":id,"operation_id":class,"prompt":"Child fixture","tools":[],"task_class":class})).await;
+        let child_id = &child["result"]["session_id"];
+        assert!(child_id.is_string(), "{child}");
+        let resolved = client
+            .call("session.resolve", json!({"session_id":child_id}))
+            .await;
+        let meta = &resolved["result"];
+        assert_eq!(meta["model"], model, "{resolved}");
+        assert_eq!(meta["effort"], effort, "{resolved}");
+        assert_eq!(meta["route"]["auth"], "chatgpt_plan");
+        assert_eq!(meta["route"]["account"], "account-a");
+    }
+    client
+        .call("session.effort", json!({"session_id":id,"effort":"high"}))
+        .await;
+    let new = client
+        .call("session.create", json!({"cwd":env.cwd,"preset_from":id}))
+        .await;
+    let args = json!({"session_id":new["result"]["session_id"]});
+    let res = client.call("session.resolve", args.clone()).await;
+    assert_eq!(res["result"]["effort"], "high", "{res}");
+    assert_eq!(res["result"]["preset"]["subagents"]["effort"], "low");
+    for name in ["off", "subscription"] {
+        let op = client
+            .call(
+                "session.preset",
+                json!({"session_id":args["session_id"],"name":name}),
+            )
+            .await;
+        assert_eq!(op["result"]["name"], name, "{op}");
+        let res = client.call("session.resolve", args.clone()).await;
+        assert_eq!(res["result"]["preset"].is_null(), name == "off");
+        assert_eq!(
+            res["result"]["effort"],
+            if name == "off" { "high" } else { "medium" }
+        );
+    }
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children() {
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(
+        env.config.join("paper/config.toml"),
+        "[defaults]\nprovider = 'openai'\nmodel = 'openai/gpt-fixture'\n\n[routes]\nbulk = 'openai/gpt-fixture'\n\n[providers.openai]\nauth = 'chatgpt_plan'\n\n[agents]\nplan_auth_children = 'inherit'\n",
+    )
+    .unwrap();
+
+    write_plan_accounts(&env);
 
     // Child dispatch may begin immediately. Sink its HTTPS CONNECT on loopback.
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();

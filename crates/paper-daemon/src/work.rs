@@ -107,6 +107,37 @@ impl Session {
                 self.append(turn, Event::TodoChanged { version: 1, items })?;
                 Ok(json!({"items":self.stored.todos()}))
             }
+            "session.preset" => {
+                if start_seq.is_some() {
+                    return Err(invalid("Only the user can change presets"));
+                }
+                let account = self.stored.meta.route.account.clone();
+                let Some(name) = args.get("name") else {
+                    let presets = self
+                        .settings
+                        .presets
+                        .keys()
+                        .map(|name| self.settings.preset(name, account.clone()))
+                        .collect::<anyhow::Result<Vec<_>>>()
+                        .map_err(invalid)?;
+                    return Ok(json!({"presets":presets}));
+                };
+                if self.active_id().is_some() || self.stored.waiting().is_some() {
+                    return Err(invalid("Preset changes require an idle session"));
+                }
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| invalid("Expected preset name"))?;
+                let preset = if name == "off" {
+                    None
+                } else {
+                    let preset = self.settings.preset(name, account).map_err(invalid)?;
+                    self.settings.validate_preset(&preset).map_err(invalid)?;
+                    Some(Box::new(preset))
+                };
+                self.append(None, Event::SessionPreset(preset))?;
+                Ok(json!({"name":name}))
+            }
             "session.effort" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -159,6 +190,18 @@ impl Session {
                     .map_err(invalid)?;
                 if self.settings.redactor.text(&selection.model) != selection.model {
                     return Err(invalid("Model contains credentials"));
+                }
+                if let Some(preset) = &self.stored.meta.preset {
+                    if preset.plan_only() && selection.route != preset.main.selection.route {
+                        return Err(invalid("This preset pins the ChatGPT account. Use /preset off before changing billing or account."));
+                    }
+                    if selection.route.provider == paper_core::route::ProviderId::Local
+                        && preset.targets().any(|t| {
+                            t.selection.route.provider != paper_core::route::ProviderId::Local
+                        })
+                    {
+                        return Err(invalid("Use /preset off before switching to a local model"));
+                    }
                 }
                 if selection != base {
                     self.append(None, Event::SessionSelection(selection.clone()))?;

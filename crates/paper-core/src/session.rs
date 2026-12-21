@@ -12,6 +12,8 @@ pub struct SessionMeta {
     pub route: crate::route::Route,
     #[serde(default)]
     pub effort: crate::route::Effort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Box<crate::preset::Preset>>,
     pub provider: String,
     pub status: Status,
     pub archived: bool,

@@ -223,6 +223,7 @@ impl Server {
                     provider_configs: Arc::default(),
                     pricing: Arc::default(),
                     task_routes: HashMap::new(),
+                    presets: Arc::default(),
                     agents: paper_core::config::AgentsConfig::default(),
                     child_route: None,
                     limits: paper_core::config::LimitsConfig::default(),
@@ -294,6 +295,17 @@ impl Server {
             .expect("server has not started")
             .settings
             .pricing = Arc::new(pricing);
+        self
+    }
+
+    pub fn with_presets(
+        mut self,
+        presets: std::collections::BTreeMap<String, paper_core::preset::PresetConfig>,
+    ) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("server has not started")
+            .settings
+            .presets = Arc::new(presets);
         self
     }
 
@@ -700,7 +712,7 @@ impl Connection {
                 }
                 self.handshake = Handshake::AwaitingInitialized;
                 return Ok(
-                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true,"accountStatus":true}),
+                    json!({"serverInfo":{"name":"paperd","version":env!("CARGO_PKG_VERSION")},"protocolVersion":PROTOCOL_VERSION,"attachFormats":[1],"historyWindows":true,"accountStatus":true,"modelPresets":true}),
                 );
             }
             "initialized" if self.handshake == Handshake::AwaitingInitialized && !has_id => {
@@ -1146,6 +1158,8 @@ impl Connection {
             }
             "session.create" => {
                 let Create {
+                    preset_from,
+                    preset,
                     cwd,
                     model,
                     name,
@@ -1172,7 +1186,24 @@ impl Connection {
                 }
                 let cwd = fs::canonicalize(cwd)
                     .map_err(|error| RpcError::new(-32602, format!("Invalid cwd: {error}")))?;
-                let saved: Option<Selection> = (reuse_last_model
+                let inherited = preset_from.map(|id| state.resolve(&id.0)).transpose()?;
+                let (preset, initial_effort) = if let Some(source) = &inherited {
+                    let preset = source.preset.clone().ok_or_else(|| {
+                        RpcError::new(-32602, "Source preset is no longer active")
+                    })?;
+                    (Some(preset), source.effort)
+                } else if let Some(name) = preset {
+                    let preset = state
+                        .settings
+                        .preset(&name, account.clone())
+                        .map_err(selection_error)?;
+                    let effort = preset.main.effort;
+                    (Some(Box::new(preset)), effort)
+                } else {
+                    (None, Default::default())
+                };
+                let saved: Option<Selection> = (preset.is_none()
+                    && reuse_last_model
                     && provider.is_none()
                     && model.is_none()
                     && task_class.is_none()
@@ -1181,7 +1212,15 @@ impl Connection {
                 .then(|| fs::read(state.state_dir.join("last-model.json")).ok())
                 .flatten()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-                let selection = if let Some(saved) = saved {
+                let selection = if let Some(source) = inherited {
+                    source.selection()
+                } else if let Some(preset) = &preset {
+                    state
+                        .settings
+                        .validate_preset(preset)
+                        .map_err(selection_error)?;
+                    preset.main.selection.clone()
+                } else if let Some(saved) = saved {
                     let unavailable = || {
                         RpcError::new(-32602, "The last-used model is no longer available")
                             .with_data(json!({"kind":"last_model_unavailable"}))
@@ -1223,6 +1262,8 @@ impl Connection {
                     &selection,
                     name,
                     None,
+                    preset,
+                    initial_effort,
                     state.settings.clone(),
                     state.catalog.clone(),
                 )?;
@@ -1399,7 +1440,8 @@ impl Connection {
             "agent.list" | "agent.send" | "agent.claim" | "agent.release" | "agent.spawn"
             | "agent.wait" | "schedule.list" | "schedule.create" | "schedule.delete"
             | "schedule.wake" | "session.info" | "session.model" | "session.effort"
-            | "session.goal" | "session.rename" | "shell.monitor" | "skill.list" => {
+            | "session.preset" | "session.goal" | "session.rename" | "shell.monitor"
+            | "skill.list" => {
                 let mut args = request.params;
                 let id = args
                     .as_object_mut()
@@ -1738,6 +1780,8 @@ struct ClientInfo {
 
 #[derive(Deserialize)]
 struct Create {
+    preset_from: Option<SessionId>,
+    preset: Option<String>,
     #[serde(default)]
     reuse_last_model: bool,
     cwd: PathBuf,
@@ -1851,6 +1895,12 @@ impl State {
                 },
                 None,
                 Some(spawn.policy.clone()),
+                spawn.preset.clone(),
+                spawn
+                    .preset
+                    .as_ref()
+                    .map(|p| p.main.effort)
+                    .unwrap_or_default(),
                 self.settings.clone(),
                 self.catalog.clone(),
             )?;

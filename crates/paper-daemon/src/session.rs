@@ -150,6 +150,7 @@ pub(crate) struct Settings {
     pub provider_configs: Arc<paper_core::config::Providers>,
     pub pricing: Arc<HashMap<String, paper_core::config::ModelPrice>>,
     pub task_routes: HashMap<TaskClass, Selection>,
+    pub presets: Arc<std::collections::BTreeMap<String, paper_core::preset::PresetConfig>>,
     pub agents: paper_core::config::AgentsConfig,
     pub child_route: Option<Selection>,
     pub limits: paper_core::config::LimitsConfig,
@@ -178,6 +179,43 @@ impl std::fmt::Display for MissingCredential {
 impl std::error::Error for MissingCredential {}
 
 impl Settings {
+    pub(crate) fn preset(
+        &self,
+        name: &str,
+        account: Option<String>,
+    ) -> anyhow::Result<paper_core::preset::Preset> {
+        let config = self.presets.get(name).ok_or_else(|| {
+            anyhow::anyhow!("Unknown preset. Use /preset to list configured presets.")
+        })?;
+        let preset = config.resolve(
+            name,
+            account.or_else(|| self.auth.as_ref().and_then(|a| a.active())),
+        )?;
+        anyhow::ensure!(
+            self.redactor.text(name) == name
+                && preset
+                    .targets()
+                    .all(|t| self.redactor.text(&t.selection.model) == t.selection.model),
+            "Preset contains credentials"
+        );
+        Ok(preset)
+    }
+
+    pub(crate) fn validate_preset(
+        &self,
+        preset: &paper_core::preset::Preset,
+    ) -> anyhow::Result<()> {
+        for target in preset.targets() {
+            if target.selection.route.provider == ProviderId::Local {
+                self.provider_configs
+                    .local
+                    .model_id(target.selection.slug())?;
+            }
+            self.provider(&target.selection.route)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn shell_path(&self) -> Option<OsString> {
         self.shell_path
             .as_ref()
@@ -327,6 +365,8 @@ impl Session {
         selection: &Selection,
         name: Option<String>,
         policy: Option<paper_core::peer::ChildPolicy>,
+        preset: Option<Box<paper_core::preset::Preset>>,
+        effort: paper_core::route::Effort,
         settings: Settings,
         catalog: Arc<Mutex<Catalog>>,
     ) -> Result<(), RpcError> {
@@ -362,6 +402,23 @@ impl Session {
             },
         };
         journal.append(None, event).map_err(storage_error)?;
+        if let Some(preset) = preset {
+            let model_changed = preset.main.selection != *selection;
+            let effort_changed = preset.main.effort != effort;
+            journal
+                .append(None, Event::SessionPreset(Some(preset)))
+                .map_err(storage_error)?;
+            if model_changed {
+                journal
+                    .append(None, Event::SessionSelection(selection.clone()))
+                    .map_err(storage_error)?;
+            }
+            if effort_changed {
+                journal
+                    .append(None, Event::SessionEffort(effort))
+                    .map_err(storage_error)?;
+            }
+        }
         if let Some(policy) = policy {
             journal
                 .append(None, Event::ChildPolicy(policy))
@@ -1462,6 +1519,7 @@ impl Session {
                 .as_ref()
                 .and_then(|policy| policy.token_budget),
             prior_tokens: self.stored.usage().child_budget_tokens(),
+            spawn_guidance: self.stored.meta.preset.as_ref().map(|p| p.guidance()),
             cache_key: self.stored.meta.id.0.clone(),
             limits: self.settings.limits.clone(),
             plan_turns: self.settings.plan_turns.clone(),
@@ -1631,7 +1689,9 @@ impl Session {
         }
         if matches!(
             event,
-            Event::SessionSelection(_) | Event::SessionArchive { archived: true }
+            Event::SessionSelection(_)
+                | Event::SessionPreset(_)
+                | Event::SessionArchive { archived: true }
         ) {
             self.cancel_idle_compaction();
         }
@@ -1661,6 +1721,7 @@ impl Session {
                 | Event::TurnCompleted(_)
                 | Event::TurnFailed(_)
                 | Event::SessionSelection(_)
+                | Event::SessionPreset(_)
                 | Event::SessionEffort(_)
                 | Event::SessionMetadata { .. }
                 | Event::SessionArchive { .. }
@@ -1685,6 +1746,7 @@ impl Session {
                 | Event::QuestionContinued {}
                 | Event::TurnFailed(_)
                 | Event::SessionSelection(_)
+                | Event::SessionPreset(_)
                 | Event::SessionEffort(_)
                 | Event::SessionMetadata { .. }
                 | Event::SessionArchive { .. }

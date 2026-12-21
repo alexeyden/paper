@@ -128,6 +128,14 @@ pub struct CostEstimate {
 }
 
 impl Usage {
+    /// Child budgets count fresh input plus output. Missing cache data
+    /// means all reported input is charged.
+    pub fn child_budget_tokens(&self) -> u64 {
+        self.prompt_tokens
+            .saturating_sub(self.cached_input_tokens.unwrap_or(0))
+            .saturating_add(self.completion_tokens)
+    }
+
     pub fn add(&mut self, request: &Usage) {
         let first =
             self.total_tokens == 0 && self.prompt_tokens == 0 && self.completion_tokens == 0;

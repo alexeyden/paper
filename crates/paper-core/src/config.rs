@@ -67,7 +67,8 @@ pub enum PlanAuthChildren {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct AgentsConfig {
-    pub max_children: usize,
+    #[serde(alias = "max_children")]
+    pub max_children_per_turn: usize,
     pub max_concurrent_children: usize,
     pub max_depth: usize,
     pub plan_auth_children: PlanAuthChildren,
@@ -79,8 +80,8 @@ pub struct AgentsConfig {
 impl Default for AgentsConfig {
     fn default() -> Self {
         Self {
-            max_children: 8,
-            max_concurrent_children: 4,
+            max_children_per_turn: 16,
+            max_concurrent_children: 8,
             max_depth: 1,
             plan_auth_children: PlanAuthChildren::ApiKey,
             child_route: Some("deepseek/deepseek-flash".into()),
@@ -477,7 +478,7 @@ impl Config {
         config.agent_child_selection()?;
         config.defaults.context.validate()?;
         ensure!(
-            config.agents.max_children > 0
+            config.agents.max_children_per_turn > 0
                 && config.agents.max_concurrent_children > 0
                 && config.agents.max_depth > 0
                 && config.agents.max_concurrent_plan_turns > 0,

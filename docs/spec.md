@@ -364,7 +364,7 @@ No MCP. A static registry with hand-written, simple schemas.
 | `schedule.list` | List schedules. |
 | `schedule.delete` | Delete a schedule. |
 | `schedule.wake` | Schedule the next self-paced wakeup. |
-| `agent.spawn` | Create a child session with an optional token budget. |
+| `agent.spawn` | Delegate a task using the configured child budget. |
 | `agent.list` | Discover sessions and claims. |
 | `agent.send` | Send a message to another session. |
 | `agent.wait` | Wait for a child or peer to go idle. |
@@ -536,7 +536,14 @@ Filters: `cwd`, `repo`, `parent`, `status`, `name`.
 
 - `agent.spawn` creates a child session with a prompt, model, cwd, and optional tool subset.
 - The child runs independently; the parent can continue or `agent.wait`.
-- The child’s final result is delivered as a message and an event.
+- The child’s final result is delivered as a message and an event. A direct
+  message from the parent that starts another child turn also receives a
+  threaded result. A manual prompt in the child or an automatic completion
+  notice triggers no such reply.
+- For a final report at the budget or round limit, Paper provides the task,
+  progress and tool evidence as a transcript without callable tools. An empty
+  child report or a bare tool invocation in the response text counts as a
+  failed report. Paper never executes tool markup from ordinary text.
 - Children can message their parent and, if enabled, siblings.
 - A group of children is a **quire**; a group of sessions is a **ream**.
 
@@ -795,7 +802,7 @@ Shadows:
 | `session.fork` | Fork from an event. |
 | `agent.list` | Discover sessions and claims. |
 | `agent.send` | Send a message. |
-| `agent.spawn` | Create a child session with an optional token budget. |
+| `agent.spawn` | Delegate a task using the configured child budget. |
 | `agent.wait` | Wait for idle/completion. |
 | `agent.claim` / `agent.release` | Advisory claims. |
 | `schedule.create` / `list` / `delete` | Scheduling. |
@@ -883,8 +890,8 @@ content_width = 100
 # Children of a ChatGPT-plan session go to an API-key route by default.
 plan_auth_children = "api_key" # inherit | api_key | deny
 child_route = "deepseek/deepseek-flash"
-max_children = 8
-max_concurrent_children = 4
+max_children_per_turn = 16
+max_concurrent_children = 8
 max_depth = 1
 default_child_token_budget = 1000000
 max_concurrent_plan_turns = 3
@@ -915,10 +922,17 @@ fail or overspend:
 - Plan-billed child sessions are rerouted to `[agents] child_route` by default
   (`plan_auth_children = "api_key"`). `inherit` restores route inheritance;
   `deny` rejects plan-billed children outright.
-- Spawn fan-out is capped by `max_children`, `max_concurrent_children` and
-  `max_depth`. Each child gets `default_child_token_budget` unless
-  `agent.spawn` overrides it; the child stops with `budget_exhausted` when its
-  cumulative usage reaches the budget.
+- Each parent turn can spawn up to `max_children_per_turn` children. The
+  legacy `max_children` key is an alias for this setting. A new turn starts
+  with a fresh allowance. Waiting and resuming preserve the original turn.
+  `max_concurrent_children` limits running children across the parent session.
+  Standalone RPCs outside a turn still obey the concurrency and depth caps.
+- Model-initiated children use `default_child_token_budget`. Direct RPC
+  callers can set `token_budget` explicitly. The budget counts uncached input
+  and output across the child session. Missing cache counts are treated as zero.
+  Once a round reaches 90% of the budget, the child gets one tool-free request
+  for a final report. This can exceed the budget. A new turn in an exhausted
+  child returns `budget_exhausted`.
 - At most `max_concurrent_plan_turns` plan-billed requests run concurrently
   across all sessions.
 - Before a plan-billed request, Paper checks the ledger: an exhausted account

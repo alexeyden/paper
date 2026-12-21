@@ -392,11 +392,24 @@ impl Catalog {
             outcome.as_str().unwrap_or("finished"),
             task.at
         );
-        if task.submission == Some(format!("input_task_{}", source.0)) {
+        // A parent can request a follow-up with agent.send. Only its direct
+        // messages get a threaded result. A wait, completion, unrelated peer
+        // or manual child prompt must never cause an automatic reply.
+        let initial = task.submission == Some(format!("input_task_{}", source.0));
+        let follow_up = task
+            .submission
+            .as_deref()
+            .and_then(|id| id.strip_prefix("input_"))
+            .filter(|id| id.starts_with("msg_"));
+        if initial || follow_up.is_some() {
             let payload: Option<String> = tx
                 .query_row(
-                    "SELECT payload FROM spawns WHERE child=?",
-                    [&source.0],
+                    "SELECT s.payload FROM spawns s WHERE s.child=?1 AND
+                     (?2 IS NULL OR EXISTS (
+                        SELECT 1 FROM messages m WHERE m.id=?2 AND m.sender=s.parent
+                        AND m.recipient=s.child AND json_extract(m.envelope,'$.origin') IN ('model','user')
+                     ))",
+                    params![source.0, follow_up],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -427,10 +440,11 @@ impl Catalog {
                     origin: "result".into(),
                     summary: format!("Child task {}", outcome.as_str().unwrap_or("finished")),
                     body,
-                    reply_to: None,
+                    reply_to: follow_up.map(|id| MessageId(id.into())),
                     at: task.at,
                 };
-                obligation(&tx, &msg, spawn.goal.as_ref())?;
+                let goal = if initial { spawn.goal.as_ref() } else { None };
+                obligation(&tx, &msg, goal)?;
             }
         }
         // Older catalogs can contain distinct subscription IDs for the same observed turn.

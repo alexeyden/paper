@@ -231,6 +231,13 @@ provider reset time (or `exhaustion_cooldown_secs`) instead of retrying into
 the wall. `[limits] plan_weekly_fresh_tokens` can cap Paper's own weekly
 share; it cannot see traffic from other clients.
 
+Each parent can run eight children concurrently and spawn 16 per turn by
+default. Set `max_concurrent_children` and `max_children_per_turn` in
+`[agents]` to change those limits. Each child has a `default_child_token_budget`
+of 1,000,000 uncached input and output tokens. After reaching 90%, a child
+can make one more request without tools to report its findings, even when
+the last round took it over budget.
+
 ## Headless use and recovery
 
 ```sh

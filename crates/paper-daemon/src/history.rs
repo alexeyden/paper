@@ -12,7 +12,7 @@ pub(crate) struct Memory {
     pub summary: String,
 }
 
-const UNUSABLE_SUMMARY_MARKERS: &[&str] = &[
+const TOOL_MARKUP: &[&str] = &[
     "<｜｜DSML｜｜",
     "</｜｜DSML｜｜",
     "<|tool_calls|>",
@@ -22,12 +22,66 @@ const UNUSABLE_SUMMARY_MARKERS: &[&str] = &[
     "<|python_tag|>",
 ];
 
+pub(crate) fn usable_report(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && !TOOL_MARKUP.iter().any(|marker| text.starts_with(marker))
+}
+
 pub(crate) fn usable_summary(summary: &str) -> bool {
     let summary = summary.trim();
-    !summary.is_empty()
-        && !UNUSABLE_SUMMARY_MARKERS
-            .iter()
-            .any(|marker| summary.contains(marker))
+    !summary.is_empty() && !TOOL_MARKUP.iter().any(|marker| summary.contains(marker))
+}
+
+/// Keep draining the stream for usage and completion after reaching the cap.
+pub(crate) struct SummaryBuffer {
+    limit: usize,
+    text: String,
+    truncated: bool,
+}
+
+impl SummaryBuffer {
+    pub fn new(max_tokens: usize) -> Self {
+        Self {
+            limit: max_tokens * 4,
+            text: String::new(),
+            truncated: false,
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    pub fn push(&mut self, delta: &str) {
+        if self.truncated {
+            return;
+        }
+        let remaining = self.limit - self.text.len();
+        if delta.len() <= remaining {
+            self.text.push_str(delta);
+            return;
+        }
+        self.text
+            .push_str(&delta[..delta.floor_char_boundary(remaining)]);
+        self.truncated = true;
+    }
+
+    pub fn finish(mut self, fallback: String) -> String {
+        let limit = self.limit;
+        if !usable_summary(&self.text) {
+            self.text = fallback;
+            self.truncated = self.text.len() > limit;
+        }
+        if self.truncated {
+            const NOTICE: &str = "\n[Summary truncated]";
+            self.text.truncate(
+                self.text
+                    .floor_char_boundary(limit.saturating_sub(NOTICE.len())),
+            );
+            self.text.push_str(NOTICE);
+        }
+        self.text
+    }
 }
 
 /// Build a bounded memory from conversation text when the model returns

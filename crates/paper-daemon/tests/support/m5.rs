@@ -406,7 +406,7 @@ async fn configured_child_route_pins_grants_and_reports_to_openai_parent() {
     assert!(child_requests[0]["messages"][0]["content"]
         .as_str()
         .unwrap()
-        .contains("rounds remaining"));
+        .contains("Finish within"));
     let requests = parent_requests.await.unwrap();
     assert_eq!(requests[0]["model"], "gpt-fixture");
     assert!(requests[0]["input"].to_string().contains("Child report"));
@@ -577,7 +577,7 @@ async fn plan_task_routes_preserve_the_pinned_account_for_sessions_and_children(
 }
 
 #[tokio::test]
-async fn default_plan_parent_spawns_api_key_children_with_a_budget_and_a_cap() {
+async fn default_plan_parent_spawns_api_key_children_without_a_lifetime_cap() {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -674,13 +674,9 @@ async fn default_plan_parent_spawns_api_key_children_with_a_budget_and_a_cap() {
             }),
         )
         .await;
-    assert!(
-        second["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Spawn limit"),
-        "{second}"
-    );
+    // Two independent RPCs outside a turn do not share the legacy
+    // max_children = 1 cap, which now applies per turn.
+    assert!(second["result"]["session_id"].is_string(), "{second}");
     let db = rusqlite::Connection::open(env.paper_state().join("paper.db")).unwrap();
     db.execute(
         "INSERT INTO quota_state(account, exhausted_until) VALUES (?1, ?2)

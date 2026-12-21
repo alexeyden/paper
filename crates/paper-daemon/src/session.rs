@@ -1037,7 +1037,7 @@ impl Session {
                 Ok(stream) => stream,
                 Err(_) => return,
             };
-            let mut summary = String::new();
+            let mut summary = crate::history::SummaryBuffer::new(max_tokens);
             let mut usage = None;
             loop {
                 let event = tokio::select! {
@@ -1047,14 +1047,12 @@ impl Session {
                 };
                 match event {
                     Some(Ok(ProviderEvent::TextDelta(text))) => {
-                        if summary.len().saturating_add(text.len()) > max_tokens * 4 {
+                        summary.push(&text);
+                    }
+                    Some(Ok(ProviderEvent::Done(StopReason::Stop))) => {
+                        if summary.is_blank() {
                             return;
                         }
-                        summary.push_str(&text);
-                    }
-                    Some(Ok(ProviderEvent::Done(StopReason::Stop)))
-                        if !summary.trim().is_empty() =>
-                    {
                         break;
                     }
                     Some(Ok(ProviderEvent::Usage(reported))) => usage = Some(reported),
@@ -1062,11 +1060,7 @@ impl Session {
                     _ => return,
                 }
             }
-            let summary = if crate::history::usable_summary(&summary) {
-                redactor.text(&summary)
-            } else {
-                redactor.text(&fallback)
-            };
+            let summary = redactor.text(&summary.finish(fallback));
             let mut usage = usage;
             if let Some(usage) = &mut usage {
                 usage.selection = Some(selection);
@@ -1467,7 +1461,7 @@ impl Session {
                 .policy
                 .as_ref()
                 .and_then(|policy| policy.token_budget),
-            prior_tokens: self.stored.usage().total_tokens,
+            prior_tokens: self.stored.usage().child_budget_tokens(),
             cache_key: self.stored.meta.id.0.clone(),
             limits: self.settings.limits.clone(),
             plan_turns: self.settings.plan_turns.clone(),

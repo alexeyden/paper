@@ -400,6 +400,7 @@ impl Session {
         let task_class = args
             .get("task_class")
             .cloned()
+            .filter(|value| !value.is_null())
             .map(serde_json::from_value::<paper_core::route::TaskClass>)
             .transpose()
             .map_err(invalid)?
@@ -456,7 +457,12 @@ impl Session {
                 }
             }
         }
-        let token_budget = match args.get("token_budget").filter(|value| !value.is_null()) {
+        // Only explicit RPC callers can override the configured budget.
+        // Old model calls may still supply a budget from their history.
+        let token_budget = match args
+            .get("token_budget")
+            .filter(|value| seq.is_none() && !value.is_null())
+        {
             Some(value) => Some(
                 value
                     .as_u64()
@@ -500,6 +506,7 @@ impl Session {
             grants
         };
         let spawn = Spawn {
+            parent_turn: self.active_id().cloned(),
             child: SessionId::fresh(),
             cwd: canonical.into(),
             model: selection.model,
@@ -523,7 +530,8 @@ impl Session {
         if let Some(reason) = catalog
             .spawn_admission(
                 &meta.id,
-                self.settings.agents.max_children,
+                spawn.parent_turn.as_ref(),
+                self.settings.agents.max_children_per_turn,
                 self.settings.agents.max_concurrent_children,
                 self.settings.agents.max_depth,
             )

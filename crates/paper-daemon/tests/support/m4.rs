@@ -111,14 +111,11 @@ async fn child_grants_claims_wait_and_goal_survive_detach_and_restart() {
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["fs_read", "fs_write"]);
-    for (index, request) in requests[..2].iter().enumerate() {
-        let instructions = request["messages"][0]["content"].as_str().unwrap();
-        let remaining = 50 - index;
-        assert!(
-            instructions.contains(&format!("{remaining} rounds remaining")),
-            "{instructions}"
-        );
-    }
+    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
+    assert!(requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("50 rounds"));
     assert_eq!(
         result(&requests[1], "forbidden")["error"]["code"],
         "permission_denied"
@@ -404,6 +401,7 @@ async fn reservation_and_published_journal_recover_one_child_and_task() {
         stop(daemon).await;
         let parent = SessionId(parent.as_str().unwrap().into());
         let spawn = Spawn {
+            parent_turn: None,
             child: SessionId::fresh(),
             cwd: env.cwd.display().to_string(),
             model: "deepseek-flash".into(),
@@ -1092,6 +1090,7 @@ async fn child_acceptance_and_terminal_journal_reconcile_before_sqlite_ack() {
         stop(daemon).await;
         let caller = SessionId(parent.as_str().unwrap().into());
         let spawn = Spawn {
+            parent_turn: None,
             child: SessionId::fresh(),
             cwd: env.cwd.display().to_string(),
             model: "deepseek-flash".into(),
@@ -1200,85 +1199,201 @@ async fn child_acceptance_and_terminal_journal_reconcile_before_sqlite_ack() {
 }
 
 #[tokio::test]
-async fn spawn_budget_stops_a_child_mid_turn() {
-    let (url, requests) = mock(vec![
+async fn child_budget_excludes_cached_input_and_reserves_one_report() {
+    // A cached review request used 8,247 total tokens but spent only 439.
+    let read = |id, prompt: u64, cached, output| {
+        let usage = json!({"prompt_tokens":prompt,"prompt_cache_hit_tokens":cached,
+            "completion_tokens":output,"total_tokens":prompt + output});
         Response::Stream(
-            choice(json!({"content":"Working."}), None)
-                + &multi(&[(
-                    "write",
-                    "fs_write",
-                    json!({"path":"note.txt","content":"changed"}),
-                )]),
-        ),
-        final_text("Budget should stop this round."),
-    ])
-    .await;
-    let env = Env::new();
-    let provider = Arc::new(
-        paper_providers::DeepSeek::new(
-            &paper_core::config::DeepSeekConfig {
-                base_url: url,
-                ..Default::default()
-            },
-            Some(TEST_KEY.into()),
+            multi(&[(id, "fs_read", json!({"path":"note.txt"}))]).replace(
+                &done("tool_calls"),
+                &(frame(json!({
+                    "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+                    "usage":usage
+                })) + "data: [DONE]\r\n\r\n"),
+            ),
         )
-        .unwrap(),
-    );
-    let server = Server::bind(
-        &env.socket(),
-        env.paper_state(),
-        "deepseek-flash".into(),
-        provider,
-        5,
-        vec![],
-    )
-    .unwrap();
-    let shutdown = CancellationToken::new();
-    let serve = tokio::spawn(server.serve(shutdown.clone()));
+    };
+    // Cross 90% in one case and go over the full budget in the other.
+    for prompt in [9_u64, 100] {
+        let (url, requests) = mock(vec![
+            read("read", 8037, 7808, 210_u64),
+            read("again", prompt, 0, 3),
+            final_text("Review complete."),
+        ])
+        .await;
+        let env = Env::new();
+        fs::write(env.cwd.join("note.txt"), "test").unwrap();
+        let daemon = env.daemon(&url).await;
+        let parent = create(&env).await;
+        let mut client = RpcClient::connect(&env.socket()).await;
+        let child = client
+            .call(
+                "agent.spawn",
+                json!({
+                    "session_id":parent,"operation_id":"budget","prompt":"Budget child",
+                    "tools":["fs.read"],"token_budget":500
+                }),
+            )
+            .await;
+        let id = &child["result"]["session_id"];
+        assert!(id.is_string(), "{child}");
+        let record = wait_for(&env, id, |record| {
+            matches!(record.event, Event::TurnFailed(_) | Event::TurnCompleted(_))
+        })
+        .await;
+        assert!(
+            matches!(record.event, Event::TurnCompleted(_)),
+            "{record:?}"
+        );
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(requests[2]["tools"], json!([]));
+        let messages = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["role"], "user");
+        let transcript = messages[1]["content"].as_str().unwrap();
+        assert!(
+            transcript.contains("note.txt") && transcript.contains("test"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("Check the repository."));
+        assert!(requests[2]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Final round"));
+        let info = client.call("session.info", json!({"session_id":id})).await;
+        assert_eq!(
+            info["result"]["usage"]["total_tokens"],
+            8247 + prompt + 3 + 12
+        );
+        stop(daemon).await;
+    }
+}
+
+#[tokio::test]
+async fn model_spawns_use_configured_budget_and_obey_turn_limit() {
+    let spawn = Response::Stream(multi(&[
+        (
+            "first",
+            "agent_spawn",
+            json!({"prompt":"Review","token_budget":4200}),
+        ),
+        ("second", "agent_spawn", json!({"prompt":"Review again"})),
+    ]));
+    let (url, requests) = mock(vec![spawn, final_text("Done"), final_text("Done")]).await;
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    fs::write(env.config.join("paper/config.toml"), format!(
+        "[providers.deepseek]\nbase_url={url:?}\napi_key_env='M0_FIXTURE_KEY'\n[agents]\nmax_children_per_turn=1\ndefault_child_token_budget=50000\n"
+    )).unwrap();
+    let daemon = env.command(daemon_binary()).spawn().unwrap();
     env.handshake().await;
     let parent = create(&env).await;
     let mut client = RpcClient::connect(&env.socket()).await;
-    let child = client
+    let reply = client
+        .call(
+            "session.prompt",
+            json!({"session_id":parent,"text":"Review"}),
+        )
+        .await;
+    let turn = &reply["result"]["turn_id"];
+    wait_for(&env, &parent, |r| {
+        json!(r.turn_id) == *turn && matches!(r.event, Event::TurnCompleted(_))
+    })
+    .await;
+    let results: Vec<_> = records(&env, &parent)
+        .into_iter()
+        .filter(|r| json!(r.turn_id) == *turn)
+        .filter_map(|r| match r.event {
+            Event::ToolCompleted { result, .. } => Some(json!(result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    let child = &results[0]["data"]["session_id"];
+    assert!(child.is_string(), "{results:?}");
+    assert!(results[1]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("this turn"));
+    let info = client
+        .call("session.info", json!({"session_id":child}))
+        .await;
+    assert_eq!(info["result"]["spawn_budget"], 50000);
+    wait_for(&env, child, |r| matches!(r.event, Event::TurnCompleted(_))).await;
+    let requests = requests.await.unwrap();
+    let tool = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "agent_spawn")
+        .unwrap();
+    assert!(tool["function"]["parameters"]["properties"]
+        .get("token_budget")
+        .is_none());
+    stop(daemon).await;
+}
+
+#[tokio::test]
+async fn child_rejects_literal_invocations_and_returns_follow_up_to_parent() {
+    let (url, requests) = mock(vec![
+        final_text("\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"shell_run\">"),
+        final_text("Request a report."),
+        final_text("Verified the duplicate check in parking.rs."),
+        final_text("Received follow-up."),
+    ])
+    .await;
+    let env = Env::new();
+    let daemon = env.daemon(&url).await;
+    let parent = create(&env).await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let spawn = client
         .call(
             "agent.spawn",
             json!({
-                "session_id":parent,"operation_id":"budget","prompt":"Budget child","tools":["fs.write"],"token_budget":12
+                "session_id":parent, "prompt":"Review parking", "operation_id":"review"
             }),
         )
         .await;
-    let child_id = child["result"]["session_id"].clone();
-    assert!(child_id.is_string(), "{child}");
-    let info = client
-        .call("session.info", json!({"session_id":child_id}))
-        .await;
-    assert_eq!(info["result"]["spawn_budget"], json!(12), "{info}");
-    let record = wait_for(&env, &child_id, |record| {
-        matches!(record.event, Event::TurnFailed(_) | Event::TurnCompleted(_))
+    let child = &spawn["result"]["session_id"];
+    wait_for(&env, &parent, |r| {
+        matches!(r.event, Event::TurnCompleted(_))
     })
     .await;
-    match record.event {
-        Event::TurnFailed(terminal) | Event::TurnCompleted(terminal) => {
-            assert_eq!(terminal.outcome, Outcome::BudgetExhausted, "{terminal:?}");
-            assert!(
-                terminal
-                    .message
-                    .clone()
-                    .unwrap_or_default()
-                    .contains("token budget"),
-                "{terminal:?}"
-            );
-        }
-        other => panic!("unexpected event: {other:?}"),
-    }
-    let usage_events = records(&env, &child_id)
-        .iter()
-        .filter(|record| matches!(record.event, Event::Usage(_)))
-        .count();
+    let initial = records(&env, &parent)
+        .into_iter()
+        .find_map(|r| match r.event {
+            Event::PeerReceived(msg) => Some(msg),
+            _ => None,
+        })
+        .unwrap();
+    assert!(initial.body.contains("unexecuted tool markup"));
+    assert!(!initial.body.contains("shell_run"));
     assert_eq!(
-        usage_events, 1,
-        "child should make one provider request before its budget stops it"
+        initial.completion.unwrap().outcome,
+        Some(Outcome::ProviderFailure)
     );
-    let _ = requests.await;
-    shutdown.cancel();
-    let _ = serve.await;
+    let sent = client
+        .call(
+            "agent.send",
+            json!({
+                "session_id":parent,"to":child,"summary":"Finish review",
+                "body":"Report only what you verified.","operation_id":"followup"
+            }),
+        )
+        .await;
+    let message = &sent["result"]["id"];
+    assert!(message.is_string(), "{sent}");
+    wait_for(&env, &parent, |r| {
+        matches!(&r.event, Event::PeerReceived(m)
+        if json!(m.reply_to) == *message && m.body.contains("Verified the duplicate check"))
+    })
+    .await;
+    let requests = requests.await.unwrap();
+    assert!(requests[3]["messages"]
+        .to_string()
+        .contains("Verified the duplicate check"));
+    stop(daemon).await;
 }

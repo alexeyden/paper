@@ -1,5 +1,8 @@
 use crate::{atomic_write, Journal, JournalIndex};
-use paper_core::{ids::SessionId, session::SessionMeta};
+use paper_core::{
+    ids::{SessionId, TurnId},
+    session::SessionMeta,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::HashMap, fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::Path};
 
@@ -585,20 +588,29 @@ impl Catalog {
         rows.collect()
     }
 
-    /// Lifetime children of `parent` and how many are currently running.
+    /// Lifetime child count for display, and currently occupied slots.
     pub fn spawn_counts(&self, parent: &SessionId) -> rusqlite::Result<(usize, usize)> {
-        let total: i64 = self.0.query_row(
+        let total = self.0.query_row(
             "SELECT COUNT(*) FROM spawns WHERE parent=?1 AND failure IS NULL",
             [&parent.0],
             |row| row.get(0),
         )?;
-        let running: i64 = self.0.query_row(
-            "SELECT COUNT(*) FROM spawns s JOIN sessions c ON c.id=s.child
-             WHERE s.parent=?1 AND s.failure IS NULL AND c.status='busy'",
+        Ok((total, self.active_children(parent)?))
+    }
+
+    // A task can be queued before the dispatcher marks its session busy.
+    // Share the predicate between admission and the status panel.
+    const ACTIVE_CHILDREN: &'static str = "FROM spawns s LEFT JOIN sessions c ON c.id=s.child
+             WHERE s.parent=?1 AND s.failure IS NULL AND (c.status='busy' OR EXISTS (
+                 SELECT 1 FROM pending_inputs WHERE id='input_task_'||s.child AND state='queued'
+             ))";
+
+    fn active_children(&self, parent: &SessionId) -> rusqlite::Result<usize> {
+        self.0.query_row(
+            &format!("SELECT COUNT(*) {}", Self::ACTIVE_CHILDREN),
             [&parent.0],
             |row| row.get(0),
-        )?;
-        Ok((total.max(0) as usize, running.max(0) as usize))
+        )
     }
 
     /// Returns a rejection message when a spawn would exceed the configured
@@ -606,7 +618,8 @@ impl Catalog {
     pub fn spawn_admission(
         &self,
         parent: &SessionId,
-        max_children: usize,
+        turn: Option<&TurnId>,
+        max_children_per_turn: usize,
         max_concurrent: usize,
         max_depth: usize,
     ) -> rusqlite::Result<Option<String>> {
@@ -634,13 +647,22 @@ impl Catalog {
                 "Spawn depth limit of {max_depth} reached; this session cannot spawn children"
             )));
         }
-        let (children, running) = self.spawn_counts(parent)?;
-        if children >= max_children {
-            return Ok(Some(format!(
-                "Spawn limit of {max_children} children reached for this session"
-            )));
+        // The reservation survives waits and restarts. Completed children still
+        // count in their originating turn, never against a later prompt.
+        if let Some(turn) = turn {
+            let count: usize = self.0.query_row(
+                "SELECT COUNT(*) FROM spawns WHERE parent=?1 AND failure IS NULL
+                 AND json_extract(payload,'$.parent_turn')=?2",
+                params![parent.0, turn.0],
+                |row| row.get(0),
+            )?;
+            if count >= max_children_per_turn {
+                return Ok(Some(format!(
+                    "Spawn limit of {max_children_per_turn} children reached for this turn"
+                )));
+            }
         }
-        if running >= max_concurrent {
+        if self.active_children(parent)? >= max_concurrent {
             return Ok(Some(format!(
                 "Concurrent child limit of {max_concurrent} reached for this session"
             )));
@@ -886,22 +908,52 @@ mod tests {
         catalog
             .0
             .execute(
-                "INSERT INTO spawns(child,parent,operation,payload) VALUES(?1,?2,'op','{}')",
+                "INSERT INTO spawns(child,parent,operation,payload) VALUES(?1,?2,'op','{\"parent_turn\":\"first\"}')",
                 params![child.0, root.0],
             )
             .unwrap();
         assert!(catalog
-            .spawn_admission(&root, 1, 4, 1)
+            .spawn_admission(&root, Some(&TurnId("first".into())), 1, 4, 1)
             .unwrap()
             .unwrap()
             .contains("Spawn limit"));
-        assert!(catalog.spawn_admission(&root, 8, 4, 1).unwrap().is_none());
         assert!(catalog
-            .spawn_admission(&child, 8, 4, 1)
+            .spawn_admission(&root, Some(&TurnId("second".into())), 1, 4, 1)
+            .unwrap()
+            .is_none());
+        assert!(catalog
+            .spawn_admission(&child, None, 8, 4, 1)
             .unwrap()
             .unwrap()
             .contains("depth"));
-        assert!(catalog.spawn_admission(&root, 8, 4, 2).unwrap().is_none());
+        assert!(catalog
+            .spawn_admission(&root, None, 1, 4, 2)
+            .unwrap()
+            .is_none());
         assert_eq!(catalog.spawn_counts(&root).unwrap(), (1, 0));
+        catalog
+            .0
+            .execute(
+                "INSERT INTO pending_inputs(id,session_id,intended_at,payload)
+             VALUES('input_task_child','child',0,'{}')",
+                [],
+            )
+            .unwrap();
+        assert!(catalog
+            .spawn_admission(&root, Some(&TurnId("second".into())), 1, 1, 1)
+            .unwrap()
+            .unwrap()
+            .contains("Concurrent child limit"));
+        catalog
+            .0
+            .execute(
+                "UPDATE pending_inputs SET state='settled' WHERE id='input_task_child'",
+                [],
+            )
+            .unwrap();
+        assert!(catalog
+            .spawn_admission(&root, Some(&TurnId("second".into())), 1, 1, 1)
+            .unwrap()
+            .is_none());
     }
 }

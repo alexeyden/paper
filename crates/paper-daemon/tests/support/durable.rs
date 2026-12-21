@@ -575,7 +575,7 @@ async fn compacted_memory_and_complete_boundaries_survive_restart_and_fork() {
 struct RoundProvider {
     rounds: usize,
     fail: bool,
-    summary: &'static str,
+    summary: String,
     calls: std::sync::atomic::AtomicUsize,
     seen: Arc<std::sync::Mutex<Vec<(bool, Value)>>>,
 }
@@ -594,7 +594,7 @@ impl Provider for RoundProvider {
             .push((summarize, serde_json::to_value(&request.history)?));
         if summarize {
             return Ok(Box::pin(futures_util::stream::iter([
-                Ok(ProviderEvent::TextDelta(self.summary.into())),
+                Ok(ProviderEvent::TextDelta(self.summary.clone())),
                 Ok(ProviderEvent::Done(StopReason::Stop)),
             ])));
         }
@@ -641,13 +641,22 @@ fn round_notes(env: &Env) {
 
 #[tokio::test]
 async fn live_turn_compacts_committed_rounds_and_replays_its_memory() {
+    check_live_compaction("summary marker".into(), "summary marker").await;
+}
+
+#[tokio::test]
+async fn oversized_summary_compacts_and_replays_after_restart() {
+    check_live_compaction("📝".repeat(5000), "[Summary truncated]").await;
+}
+
+async fn check_live_compaction(summary: String, expected: &str) {
     let env = Env::new();
     round_notes(&env);
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let provider = Arc::new(RoundProvider {
         rounds: 2,
         fail: false,
-        summary: "summary marker",
+        summary,
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: seen.clone(),
     });
@@ -704,7 +713,7 @@ async fn live_turn_compacts_committed_rounds_and_replays_its_memory() {
         .find(|(summary, _)| !summary)
         .expect("final regular request");
     let history = final_request.1.to_string();
-    assert!(history.contains("summary marker"), "{history}");
+    assert!(history.contains(expected), "{history}");
     assert!(history.contains("round-2-marker"), "{history}");
     assert!(!history.contains("round-1-marker"), "{history}");
     shutdown.cancel();
@@ -714,7 +723,7 @@ async fn live_turn_compacts_committed_rounds_and_replays_its_memory() {
     let provider = Arc::new(RoundProvider {
         rounds: 0,
         fail: false,
-        summary: "summary marker",
+        summary: "summary marker".into(),
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: seen.clone(),
     });
@@ -745,8 +754,9 @@ async fn live_turn_compacts_committed_rounds_and_replays_its_memory() {
     })
     .await;
     let requests = seen.lock().unwrap().clone();
-    let history = requests.last().unwrap().1.to_string();
-    assert!(history.contains("summary marker"), "{history}");
+    // A large saved summary may trigger another compaction on resume.
+    let history = requests.first().unwrap().1.to_string();
+    assert!(history.contains(expected), "{history}");
     assert!(history.contains("round-2-marker"), "{history}");
     assert!(!history.contains("round-1-marker"), "{history}");
     shutdown.cancel();
@@ -760,7 +770,7 @@ async fn unusable_model_summary_uses_fallback_memory() {
     let provider = Arc::new(RoundProvider {
         rounds: 2,
         fail: false,
-        summary: "I'll inspect the model.\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"shell.run\">",
+        summary: "I'll inspect the model.\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"shell.run\">".into(),
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: Arc::new(std::sync::Mutex::new(Vec::new())),
     });
@@ -824,7 +834,7 @@ async fn poisoned_context_summary_is_ignored_on_reload() {
     let provider = Arc::new(RoundProvider {
         rounds: 0,
         fail: false,
-        summary: "summary marker",
+        summary: "summary marker".into(),
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: Arc::new(std::sync::Mutex::new(Vec::new())),
     });
@@ -896,7 +906,7 @@ async fn poisoned_context_summary_is_ignored_on_reload() {
     let provider = Arc::new(RoundProvider {
         rounds: 0,
         fail: false,
-        summary: "summary marker",
+        summary: "summary marker".into(),
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: seen.clone(),
     });
@@ -942,7 +952,7 @@ async fn failed_oversized_turn_compacts_before_the_next_prompt() {
     let provider = Arc::new(RoundProvider {
         rounds: 3,
         fail: true,
-        summary: "summary marker",
+        summary: "summary marker".into(),
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: Arc::new(std::sync::Mutex::new(Vec::new())),
     });
@@ -991,7 +1001,7 @@ async fn failed_oversized_turn_compacts_before_the_next_prompt() {
     let provider = Arc::new(RoundProvider {
         rounds: 0,
         fail: false,
-        summary: "summary marker",
+        summary: "summary marker".into(),
         calls: std::sync::atomic::AtomicUsize::new(0),
         seen: seen.clone(),
     });

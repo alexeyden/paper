@@ -11,7 +11,7 @@ fn rgb(color: &str, theme: Theme) -> Result<u32> {
         return Ok(u32::from_str_radix(hex, 16)?);
     }
     let (light, dark) = match color {
-        "paper" => (0xfaf8f3, 0x222326),
+        "paper" => (0xfaf5e8, 0x262421),
         "ink" => (0x282c34, 0xf2eee6),
         "muted" => (0x757983, 0xa9abb2),
         "blue" => (0x2167ba, 0x82bdff),
@@ -148,42 +148,17 @@ impl Scene {
         s
     }
 
-    pub fn png(&self, theme: Theme, width: Option<u32>) -> Result<Vec<u8>> {
+    pub fn png(
+        &self,
+        theme: Theme,
+        width: Option<u32>,
+        opts: &usvg::Options<'_>,
+    ) -> Result<Vec<u8>> {
         let w = width.unwrap_or(self.width);
         let scale = w as f32 / self.width as f32;
         let h = (self.height as f32 * scale).round().max(1.) as u32;
         ensure!(h <= 4096, "scaled PNG exceeds 4096 pixels high");
-        let mut opts = usvg::Options::default();
-        // Avoid indexing an entire workstation's font collection for a single plot.
-        if self
-            .commands
-            .iter()
-            .any(|c| matches!(c, Command::Text { .. }))
-        {
-            let db = opts.fontdb_mut();
-            for font in [
-                "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-                "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
-            ] {
-                if db.load_font_file(font).is_ok() && !db.is_empty() {
-                    break;
-                }
-            }
-            if db.is_empty() {
-                db.load_system_fonts();
-            }
-            let family = db
-                .faces()
-                .find(|f| f.monospaced)
-                .or_else(|| db.faces().next())
-                .context("PNG labels require a system font")?
-                .families[0]
-                .0
-                .clone();
-            db.set_monospace_family(family);
-        }
-        let tree = usvg::Tree::from_str(&self.svg(theme), &opts)?;
+        let tree = usvg::Tree::from_str(&self.svg(theme), opts)?;
         let mut image = tiny_skia::Pixmap::new(w, h).context("PNG allocation failed")?;
         resvg::render(
             &tree,
@@ -252,4 +227,41 @@ impl Scene {
         }
         out
     }
+}
+
+// Load bytes eagerly because the preview sandbox cannot open font files.
+pub fn load_font(opts: &mut usvg::Options<'_>) -> Result<()> {
+    let db = opts.fontdb_mut();
+    for font in [
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(font) {
+            db.load_font_data(bytes);
+            if !db.is_empty() {
+                break;
+            }
+        }
+    }
+    if db.is_empty() {
+        let mut system = usvg::fontdb::Database::new();
+        system.load_system_fonts();
+        let face = system
+            .faces()
+            .find(|f| f.monospaced)
+            .or_else(|| system.faces().next())
+            .context("PNG labels require a system font")?;
+        system.with_face_data(face.id, |bytes, _| db.load_font_data(bytes.to_vec()));
+    }
+    let family = db
+        .faces()
+        .find(|f| f.monospaced)
+        .or_else(|| db.faces().next())
+        .context("PNG labels require a system font")?
+        .families[0]
+        .0
+        .clone();
+    db.set_monospace_family(family);
+    Ok(())
 }

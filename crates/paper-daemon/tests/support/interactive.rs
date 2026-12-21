@@ -3032,13 +3032,38 @@ async fn scheduled_action_count_tracks_firing_deletion_and_resume() {
 
 #[tokio::test]
 async fn mermaid_sheet_renders_once_and_publishes_the_uploaded_image() {
+    check_diagram("mermaid", "flowchart LR\nA-->B", "A-->B").await;
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn vplot_sheet_renders_once_and_publishes_the_uploaded_image() {
+    if installed_bin_dir().is_none() {
+        let target = cli_binary().parent().unwrap();
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/vplot"))
+            .args(["build", "--locked", "--quiet", "--target-dir"])
+            .arg(target.parent().unwrap());
+        if target.ends_with("release") {
+            build.arg("--release");
+        }
+        assert!(build.status().unwrap().success());
+    }
+    check_diagram("vplot", "canvas(200,40).fillRect(0,0,20,20)", "fillRect").await;
+}
+
+async fn check_diagram(lang: &str, body: &str, needle: &str) {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
-    let diagram = "```mermaid\nflowchart LR\nA-->B\n";
+    let diagram = format!("```{lang}\n{body}\n");
     notify_fixture(&mut peer, 2, "text.delta", json!({"text":diagram})).await;
     terminal
         .until("streaming diagram source", |pty| {
-            pty.screen.text("sheet", "A-->B")
+            pty.screen.text("sheet", needle)
         })
         .await;
     assert_eq!(terminal.screen.total_uploads, 0);
@@ -3047,7 +3072,7 @@ async fn mermaid_sheet_renders_once_and_publishes_the_uploaded_image() {
         3,
         "text.delta",
         json!({
-            "text":format!("```\n\n{diagram}```\n\n```mermaid\ninvalid diagram\n```")
+            "text":format!("```\n\n{diagram}```\n\n```{lang}\ninvalid diagram\n```")
         }),
     )
     .await;

@@ -38,7 +38,7 @@ For example, ask Paper to summarize the files in the current directory.
 - The wheel and Page Up or Page Down scroll. With the transcript focused,
   Up/Down or `j`/`k` scroll one line, Ctrl+U/D scroll half a page, and `g`/`G`
   jump to the first or latest entries.
-- Click a link, picture, or Mermaid diagram to open it. In Veter, press
+- Click a link, picture, or diagram to open it. In Veter, press
   Ctrl+Shift+F and type its jump label to open it from the keyboard.
   Right-click or hold Alt while typing the label for more actions, including
   copying the URL or path. Use arrows and Enter to choose, or Esc to close.
@@ -51,6 +51,9 @@ For example, ask Paper to summarize the files in the current directory.
 - Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
   renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
   source. If a diagram cannot render, its code stays visible.
+- Ask for a `vplot` block for a graph, geometric construction, or transformation.
+  Paper renders the JavaScript as a local PNG. Ctrl+F searches the source.
+  Run `vplot --reference` for the plot and canvas APIs.
 - Long sessions open at the latest entries. Scroll up to load earlier history.
   Paper prepares two screens beyond each viewport edge and fetches the next
   history window before the boundary. With the transcript focused, Home jumps

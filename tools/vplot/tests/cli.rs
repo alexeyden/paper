@@ -60,3 +60,22 @@ fn diagnostics() {
     let js = "const p=plot();p.text([0,0],'A');p.text([0,0],'B');p.line([0,0],[10,10]);";
     assert_eq!(validate(js, true)["warnings"].as_array().unwrap().len(), 2);
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn sandboxed_previews() {
+    let source = "canvas(200,40).fillRect(0,0,20,20)";
+    for theme in ["light", "dark"] {
+        let png = run(source, &["--sandbox", "--theme", theme]);
+        assert!(png.status.success(), "{:?}", png.stderr);
+        assert_eq!(png.stdout, run(source, &["--theme", theme]).stdout);
+    }
+    for js in ["require('fs')", "while(true){}"] {
+        let result = run(js, &["--sandbox"]);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+}

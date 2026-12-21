@@ -11,15 +11,45 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(crate) const DISCLOSURE_ICON_SCALE: f32 = 2.0;
 const DISCLOSURE_HEIGHT: f32 = DISCLOSURE_ICON_SCALE;
 pub const MERMAID_LIMIT: usize = 16 * 1024;
-// A NUL cannot occur in a filesystem path. Key diagrams by their complete
-// bounded source and palette so identical diagrams share a session cache entry.
-const MERMAID_LIGHT: &str = "\0mermaid:light:";
-const MERMAID_DARK: &str = "\0mermaid:dark:";
+pub const VPLOT_LIMIT: usize = 64 * 1024;
 
-pub fn diagram_source(key: &str) -> Option<(&str, bool)> {
-    key.strip_prefix(MERMAID_LIGHT)
-        .map(|s| (s, false))
-        .or_else(|| key.strip_prefix(MERMAID_DARK).map(|s| (s, true)))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Diagram {
+    Mermaid,
+    Vplot,
+}
+
+impl Diagram {
+    pub(crate) fn language(lang: &str) -> Option<Self> {
+        if lang.eq_ignore_ascii_case("mermaid") {
+            Some(Self::Mermaid)
+        } else if lang.eq_ignore_ascii_case("vplot") {
+            Some(Self::Vplot)
+        } else {
+            None
+        }
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Mermaid => MERMAID_LIMIT,
+            Self::Vplot => VPLOT_LIMIT,
+        }
+    }
+}
+
+// A NUL cannot occur in a filesystem path. Key previews by renderer, palette
+// and complete bounded source so identical diagrams share a session cache entry.
+pub fn diagram_source(key: &str) -> Option<(Diagram, &str, bool)> {
+    let (lang, rest) = key.strip_prefix('\0')?.split_once(':')?;
+    let kind = Diagram::language(lang)?;
+    let (palette, source) = rest.split_once(':')?;
+    let dark = match palette {
+        "light" => false,
+        "dark" => true,
+        _ => return None,
+    };
+    (source.len() <= kind.limit()).then_some((kind, source, dark))
 }
 
 pub const BLOCK_GAP: f32 = 0.75;
@@ -618,22 +648,24 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
 
         // The highlight pass keeps the searchable code rows and their exact
         // offsets. Normal layout replaces them once a preview is available.
-        if self.mode == Mode::Draw
-            && language.is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
-            && !source.trim().is_empty()
-            && code.len() <= MERMAID_LIMIT
-        {
-            let prefix = if self.theme.paper == Theme::DARK.paper {
-                MERMAID_DARK
+        if let Some(kind) = language.and_then(Diagram::language).filter(|kind| {
+            self.mode == Mode::Draw && !source.trim().is_empty() && code.len() <= kind.limit()
+        }) {
+            let palette = if self.theme.paper == Theme::DARK.paper {
+                "dark"
             } else {
-                MERMAID_LIGHT
+                "light"
             };
-            let path = format!("{prefix}{code}");
+            let (lang, alt) = match kind {
+                Diagram::Mermaid => ("mermaid", "Mermaid diagram"),
+                Diagram::Vplot => ("vplot", "vplot illustration"),
+            };
+            let path = format!("\0{lang}:{palette}:{code}");
             if (self.image)(&path).is_some() {
                 self.inlines(
                     vec![Inline::Image {
                         path,
-                        alt: "Mermaid diagram".into(),
+                        alt: alt.into(),
                         link: false,
                     }],
                     x,

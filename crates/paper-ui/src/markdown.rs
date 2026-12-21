@@ -46,7 +46,8 @@ pub fn parse(source: &str) -> Vec<Node> {
         // streaming, keep those as ordinary code until the delimiter arrives.
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {
             if info.split_whitespace().next().is_some_and(|lang| {
-                lang.eq_ignore_ascii_case("ascii") || lang.eq_ignore_ascii_case("mermaid")
+                lang.eq_ignore_ascii_case("ascii")
+                    || crate::layout::Diagram::language(lang).is_some()
             }) && !closed_fence(&source[range])
             {
                 return Event::Start(Tag::CodeBlock(CodeBlockKind::Indented));

@@ -29,9 +29,15 @@ Each invocation creates a fresh QuickJS runtime with no host callbacks,
 module loader or OS APIs. The renderer limits input to 64 KiB, QuickJS
 heap to 24 MiB, stack to 512 KiB and uses a 500 ms interrupt deadline.
 These limits apply to evaluation. They do not bound font loading or
-rasterization. The CLI has no OS sandbox. Treat scripts as code and run
-untrusted input only under separate OS isolation with process limits.
-Paper does not execute Markdown as JavaScript.
+rasterization. The standalone CLI runs without OS isolation by default.
+
+Paper renders visible, completed `vplot` fences using `vplot --sandbox` with
+stdin and stdout, a cleared environment, and an eight-second timeout. This
+mode loads font data before evaluation and applies process limits and a
+seccomp allowlist on Linux x86-64 and arm64. It blocks opening files, network
+access, and process creation. If setup fails, Paper shows the source and
+never retries without the filter. To reproduce a preview, run
+`vplot --sandbox --theme dark < examples/rotation.js > rotation.png`.
 
 ## VGE output
 

@@ -1,13 +1,13 @@
 mod client;
 mod commands;
 mod composer;
+mod diagrams;
 mod history;
 mod images;
 mod input;
 mod interactive;
 mod live;
 mod login;
-mod mermaid;
 mod search;
 mod tasks;
 mod terminal;
@@ -169,8 +169,8 @@ enum Daemon {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    if std::env::args_os().nth(1).as_deref() == Some(mermaid::WORKER.as_ref()) {
-        return mermaid::worker();
+    if std::env::args_os().nth(1).as_deref() == Some(diagrams::WORKER.as_ref()) {
+        return diagrams::worker();
     }
     let args = Args::parse();
     use clap::CommandFactory as _;

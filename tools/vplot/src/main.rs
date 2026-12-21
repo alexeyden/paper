@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod output;
+mod sandbox;
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Format {
@@ -28,6 +29,9 @@ enum Theme {
 )]
 struct Args {
     input: Option<PathBuf>,
+    /// Restrict system calls before evaluating stdin (Linux x86_64 and arm64)
+    #[arg(long, conflicts_with_all = ["input", "output"])]
+    sandbox: bool,
     #[arg(short, long)]
     output: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "png")]
@@ -103,7 +107,22 @@ fn run(args: &Args) -> Result<()> {
     let mut source = String::new();
     input.take(65537).read_to_string(&mut source)?;
     ensure!(source.len() <= 65536, "source exceeds 64 KiB");
+    let mut opts = resvg::usvg::Options::default();
+    let png = matches!(args.format, Format::Png) && !args.validate;
+    // Preload in sandbox mode, but fontless hosts can still draw geometry.
+    let font = (png && args.sandbox).then(|| output::load_font(&mut opts));
+    if args.sandbox {
+        sandbox::enter()?;
+    }
     let scene = evaluate(&source)?;
+    if png
+        && scene
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::Text { .. }))
+    {
+        font.unwrap_or_else(|| output::load_font(&mut opts))?;
+    }
     let warnings = scene.validate()?;
     if args.validate {
         if args.json {
@@ -124,7 +143,7 @@ fn run(args: &Args) -> Result<()> {
     }
     let bytes = match args.format {
         Format::Svg => scene.svg(args.theme).into_bytes(),
-        Format::Png => scene.png(args.theme, args.width)?,
+        Format::Png => scene.png(args.theme, args.width, &opts)?,
         Format::Vge => scene.vge(args.theme),
     };
     if let Some(p) = &args.output {

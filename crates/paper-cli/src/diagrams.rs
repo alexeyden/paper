@@ -1,6 +1,7 @@
-//! Run layout and SVG rasterization outside the interactive process. Mermaid
+//! Run layout and SVG rasterization outside the interactive process. Diagram
 //! input comes from model output and may be malformed or expensive to lay out.
 use anyhow::{ensure, Result};
+use paper_ui::layout::Diagram;
 use resvg::{tiny_skia, usvg};
 use std::{
     io::{Read, Write},
@@ -11,13 +12,28 @@ use tokio::io::AsyncWriteExt;
 
 pub const WORKER: &str = "--paper-render-mermaid";
 
-pub async fn render(source: &str, dark: bool) -> Result<tempfile::TempPath> {
+pub async fn render(kind: Diagram, source: &str, dark: bool) -> Result<tempfile::TempPath> {
     let output = tempfile::Builder::new()
         .prefix("paper-")
         .suffix(".png")
         .tempfile()?;
-    let mut child = tokio::process::Command::new(std::env::current_exe()?)
-        .arg(WORKER)
+    let exe = std::env::current_exe()?;
+    let mut command = match kind {
+        Diagram::Mermaid => {
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.arg(WORKER);
+            cmd
+        }
+        Diagram::Vplot => {
+            // Never resolve an automatic renderer from a project's PATH.
+            let mut cmd = tokio::process::Command::new(exe.with_file_name("vplot"));
+            cmd.env_clear()
+                .current_dir("/")
+                .args(["--sandbox", "--theme"]);
+            cmd
+        }
+    };
+    let mut child = command
         .arg(if dark { "dark" } else { "light" })
         .stdin(Stdio::piped())
         .stdout(output.reopen()?)
@@ -34,7 +50,7 @@ pub async fn render(source: &str, dark: bool) -> Result<tempfile::TempPath> {
         child.wait().await
     })
     .await??;
-    ensure!(status.success(), "Mermaid rendering failed");
+    ensure!(status.success(), "diagram rendering failed");
     Ok(output.into_temp_path())
 }
 

@@ -10,7 +10,7 @@ Paper is an open-source, local-first AI agent harness for [Veter](https://github
 
 Install a stable Rust toolchain with Cargo, GNU Make, and a C compiler and
 linker (on Debian or Ubuntu, install `build-essential` and `ca-certificates`).
-Paper builds SQLite from source and uses rustls for TLS.
+Paper builds SQLite and QuickJS from source and uses rustls for TLS.
 
 ```sh
 git clone https://github.com/alexeyden/paper.git
@@ -28,7 +28,7 @@ Type `/help` to read the [built-in manual](docs/help.md) and `/login` to choose
 ChatGPT plan sign-in or enter an OpenAI, DeepSeek, Kimi, or local server API key. Pick a model
 and review the billing mode before submitting your first prompt.
 
-`make install PREFIX="$HOME/my tools"` installs both executables in
+`make install PREFIX="$HOME/my tools"` installs `paper`, `paperd`, and `vplot` in
 `$HOME/my tools/bin`. You can override `BINDIR`, stage under `DESTDIR`, or
 choose a build directory with `CARGO_TARGET_DIR`. Reinstalling replaces the
 executable files. A running daemon keeps serving from its existing executable
@@ -41,6 +41,14 @@ Right-click a link or picture to see its actions. From the keyboard press Ctrl+S
 Use matching Paper and Veter builds. Veter opens HTTP(S) links in your desktop browser. For local files and full-resolution pictures, Veter asks before opening a path on your computer. When Paper sees SSH environment variables, clicking a file or image brings up its menu. Choose **View in vplay** (`v`) for pictures, diagrams, and video files. View Markdown with `vmd`, edit text with `nvim`, or choose **Open on desktop** to send a copy using `vsend`. Install these tools on the machine running Paper. Exit the viewer or editor to return to the same draft. Edits to a transferred copy stay on the desktop.
 
 Ask for a fenced `ascii` block to trace aligned boxes, arrows, and timing diagrams. Paper paints these directly in Veter. See the [drawing syntax and example](docs/help.md#drawing-in-the-sheet).
+
+For graphs, geometry, and transformations, ask for a fenced `vplot` block.
+Paper automatically renders completed scripts that come into view, including
+in saved sessions. The installed [vplot](tools/vplot) helper runs in a separate
+process with a Linux seccomp filter on x86-64 and arm64. Paper looks beside
+its own executable for the helper. Scripts over 64 KiB, failed renders, and
+systems without the helper or sandbox show the source. Click the PNG to open
+it or use Ctrl+F to search its JavaScript. See the [drawing API](tools/vplot/REFERENCE.md).
 
 Paper renders fenced `mermaid` blocks in assistant replies locally with [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer). Click a diagram or use a Veter jump label to open its PNG. Ctrl+F searches the original source. Incomplete fences, diagrams over 16 KiB, and render failures stay visible as code. Some Mermaid syntax and styling can differ from the official renderer. Headless output and saved transcripts retain the original Markdown.
 

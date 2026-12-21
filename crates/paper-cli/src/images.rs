@@ -138,8 +138,8 @@ impl Images {
             self.pending.insert(path.into());
             let key = path.to_owned();
             self.jobs.spawn(async move {
-                let (source, dark) = diagram_source(&key).unwrap();
-                let Ok(preview) = crate::mermaid::render(source, dark).await else {
+                let (kind, source, dark) = diagram_source(&key).unwrap();
+                let Ok(preview) = crate::diagrams::render(kind, source, dark).await else {
                     return (key, ReadResult::Loaded(None, None), None);
                 };
                 tokio::task::spawn_blocking(move || {

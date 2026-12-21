@@ -22,11 +22,18 @@ p.angle([0,0],t[0],r[0],{label:"45°"});
   independently. Leave room inside the domain for labels.
 - rotate(pointOrPoints,degrees,center=[0,0]) returns new coordinates.
   Positive angles turn counterclockwise.
-- p.grid(step=1), p.axes(step=1). Choose a positive step with at most 128 intervals.
+- p.grid(), p.axes() choose tick spacing independently for each axis.
+  Pass a positive numeric step to use the same spacing on both axes,
+  with at most 128 intervals per axis.
 - p.line(a,b,style), p.arrow(a,b,style), p.polyline(points,style).
   Optional style defaults to {color:"ink",width:2,opacity:1}.
-- p.polygon(points,style), p.circle(center,radius,style). Add fill from 0
-  to 1 for interior opacity. Polygon labels are an array of vertex names.
+- p.polygon(points,style), p.circle(center,radius,style). Set fill to a color
+  string or use a numeric opacity from 0 to 1 with color. Set stroke to a
+  color string to override the outline color. Polygon labels are an array
+  of vertex names.
+- p.bars(values,{start:0,step:1,baseline:0,barWidth:0.75,fill:"blue"})
+  draws values at successive x positions. The default bar width is 75% of
+  step. Use equalAspect:false for charts with different x and y units.
 - p.point(at,{color,radius:4,label,offset:[0,-16]}) places a marker.
 - p.text(at,value,{color,size:15,align:"center"}) also accepts "left"
   or "right" and newline escapes.

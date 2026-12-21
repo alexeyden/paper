@@ -67,6 +67,7 @@ struct Entry {
 
 enum ReadResult {
     Unchanged,
+    DiagramFailed(String),
     Loaded(Option<FileVersion>, Option<Encoded>),
 }
 
@@ -139,8 +140,9 @@ impl Images {
             let key = path.to_owned();
             self.jobs.spawn(async move {
                 let (kind, source, dark) = diagram_source(&key).unwrap();
-                let Ok(preview) = crate::diagrams::render(kind, source, dark).await else {
-                    return (key, ReadResult::Loaded(None, None), None);
+                let preview = match crate::diagrams::render(kind, source, dark).await {
+                    Ok(preview) => preview,
+                    Err(error) => return (key, ReadResult::DiagramFailed(error.to_string()), None),
                 };
                 tokio::task::spawn_blocking(move || {
                     let result = read(&preview, caps, None);
@@ -161,22 +163,24 @@ impl Images {
         true
     }
 
-    pub async fn complete(&mut self) -> bool {
+    pub async fn complete(&mut self) -> (bool, Option<String>) {
         if self.jobs.is_empty() {
             return std::future::pending().await;
         }
         let Some(Ok((path, result, preview))) = self.jobs.join_next().await else {
-            return false;
+            return (false, None);
         };
         self.pending.remove(&path);
         if let ReadResult::Unchanged = result {
             if let Some(entry) = self.entries.get_mut(&path) {
                 entry.checked = Instant::now();
             }
-            return true;
+            return (true, None);
         }
-        let ReadResult::Loaded(version, image) = result else {
-            unreachable!()
+        let (version, image, error) = match result {
+            ReadResult::Loaded(version, image) => (version, image, None),
+            ReadResult::DiagramFailed(error) => (None, None, Some(error)),
+            ReadResult::Unchanged => unreachable!(),
         };
         let asset = version.zip(image).map(|(version, image)| {
             if let Some(asset) = self.assets.get(&version).and_then(Weak::upgrade) {
@@ -200,7 +204,7 @@ impl Images {
                 asset,
             },
         );
-        true
+        (true, error)
     }
 
     pub fn upload(&mut self, path: &str, prefix: &str) -> Option<Packet> {

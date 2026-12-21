@@ -79,3 +79,20 @@ fn sandboxed_previews() {
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn charts_with_different_axis_scales_and_color_styles() {
+    let source = r##"
+const p = plot({x:[-0.6,23.6],y:[0,380],equalAspect:false});
+p.grid();
+p.axes();
+p.polygon([[0,0],[0,64],[1,64],[1,0]],{fill:"#478bc9",stroke:"#123456"});
+p.bars([0,40,31,24],{start:2,fill:"#abc123"});
+"##;
+    let svg = run(source, &["--format", "svg"]);
+    assert!(svg.status.success(), "{:?}", svg.stderr);
+    let svg = String::from_utf8(svg.stdout).unwrap();
+    for color in ["#478bc9", "#123456", "#abc123"] {
+        assert!(svg.contains(color), "{color}");
+    }
+}

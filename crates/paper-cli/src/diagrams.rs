@@ -8,7 +8,7 @@ use std::{
     process::{ExitCode, Stdio},
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const WORKER: &str = "--paper-render-mermaid";
 
@@ -37,20 +37,36 @@ pub async fn render(kind: Diagram, source: &str, dark: bool) -> Result<tempfile:
         .arg(if dark { "dark" } else { "light" })
         .stdin(Stdio::piped())
         .stdout(output.reopen()?)
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let status = tokio::time::timeout(Duration::from_secs(8), async {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(source.as_bytes())
-            .await?;
-        child.wait().await
+    let mut input = child.stdin.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (status, diagnostic) = tokio::time::timeout(Duration::from_secs(8), async {
+        let read = async {
+            let mut diagnostic = Vec::new();
+            stderr.take(4096).read_to_end(&mut diagnostic).await?;
+            Ok::<_, std::io::Error>(diagnostic)
+        };
+        let write = async {
+            let _ = input.write_all(source.as_bytes()).await;
+            drop(input);
+            child.wait().await
+        };
+        tokio::try_join!(write, read)
     })
-    .await??;
-    ensure!(status.success(), "diagram rendering failed");
+    .await
+    .map_err(|_| anyhow::anyhow!("render timed out"))??;
+    let diagnostic = String::from_utf8_lossy(&diagnostic);
+    let diagnostic = diagnostic
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("renderer exited unsuccessfully");
+    ensure!(
+        status.success(),
+        "{}",
+        diagnostic.chars().take(240).collect::<String>()
+    );
     Ok(output.into_temp_path())
 }
 

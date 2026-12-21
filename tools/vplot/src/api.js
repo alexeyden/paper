@@ -61,10 +61,20 @@
     let sx=(w-96)/(xmax-xmin),sy=(h-80)/(ymax-ymin);
     if(equalAspect) sx=sy=Math.min(sx,sy);
     const map=([x,y])=>[w/2+(x-(xmin+xmax)/2)*sx,h/2-(y-(ymin+ymax)/2)*sy];
-    const stroke=(pts,{color="ink",width=2,opacity=1}={})=>path(pts,color,width,opacity);
+    const stroke=(pts,{color="ink",stroke=color,width=2,opacity=1}={})=>path(pts,stroke,width,opacity);
+    const autoStep=(lo,hi)=>{
+      const target=(hi-lo)/8;
+      const unit=10**Math.floor(Math.log10(target));
+      const ratio=target/unit;
+      return unit*(ratio<=1 ? 1 : ratio<=2 ? 2 : ratio<=5 ? 5 : 10);
+    };
+    const xStep=autoStep(xmin,xmax),yStep=autoStep(ymin,ymax);
     const ticks=(lo,hi,step,fn)=>{
       if(!(step>0 && (hi-lo)/step<=128)) throw Error("invalid tick spacing");
-      for(let i=Math.ceil(lo/step);i<=Math.floor(hi/step);i++)fn(Number((i*step).toPrecision(10)));
+      const first=Math.ceil(lo/step),last=Math.floor(hi/step);
+      if(!Number.isFinite(first) || !Number.isFinite(last)) throw Error("invalid tick spacing");
+      const count=Math.min(129,last-first+1);
+      for(let i=0;i<count;i++) fn(Number(((first+i)*step).toPrecision(10)));
     };
     const clamp=(n,lo,hi)=>Math.max(lo,Math.min(n,hi));
     const x0=clamp(0,xmin,xmax),y0=clamp(0,ymin,ymax);
@@ -72,19 +82,19 @@
       line(a,b,o){stroke([map(a),map(b)],o)},
       polyline(pts,o){stroke(pts.map(map),o)},
       text(at,value,o){label(map(at),value,o)},
-      grid(step=1){
+      grid(step){
         const o={color:"muted",width:1,opacity:.22};
-        ticks(xmin,xmax,step,x=>p.line([x,ymin],[x,ymax],o));
-        ticks(ymin,ymax,step,y=>p.line([xmin,y],[xmax,y],o));
+        ticks(xmin,xmax,step ?? xStep,x=>p.line([x,ymin],[x,ymax],o));
+        ticks(ymin,ymax,step ?? yStep,y=>p.line([xmin,y],[xmax,y],o));
       },
-      axes(step=1){
+      axes(step){
         const o={color:"muted",width:1.5,size:12};
         p.line([xmin,y0],[xmax,y0],o);p.line([x0,ymin],[x0,ymax],o);
-        ticks(xmin,xmax,step,x=>{
+        ticks(xmin,xmax,step ?? xStep,x=>{
           const [a,b]=map([x,y0]);stroke([[a,b-3],[a,b+3]],o);
           label([a+(x===x0 ? -10 : 0),b+15],x,o);
         });
-        ticks(ymin,ymax,step,y=>{
+        ticks(ymin,ymax,step ?? yStep,y=>{
           const [a,b]=map([x0,y]);stroke([[a-3,b],[a+3,b]],o);
           if(y!==y0)label([a-8,b],y,{...o,align:"right"});
         });
@@ -96,7 +106,8 @@
       },
       polygon(pts,o={}){
         const pixels=pts.map(map);
-        if(o.fill)path(pixels,o.color||"ink",0,o.fill);
+        if (typeof o.fill==="string") path(pixels,o.fill,0,o.opacity ?? 1);
+        else if (o.fill) path(pixels,o.color||"ink",0,o.fill);
         stroke([...pixels,pixels[0]],o);
         if(o.labels){
           const avg=k=>pixels.reduce((n,q)=>n+q[k],0)/pixels.length;
@@ -107,12 +118,21 @@
           });
         }
       },
+      bars(values,{start=0,step=1,baseline=0,barWidth=step*.75,...style}={}){
+        if(!Array.isArray(values) || !values.every(Number.isFinite) || !(step>0 && barWidth>0))
+          throw Error("bars expects finite values and positive step and barWidth");
+        values.forEach((value,i)=>{
+          if(value===baseline) return;
+          const left=start+i*step-barWidth/2,right=left+barWidth;
+          p.polygon([[left,baseline],[left,value],[right,value],[right,baseline]],{fill:1,...style});
+        });
+      },
       circle([x,y],r,o){p.polygon(range(64,i=>polar([x,y],r,i*tau/64)),o)},
       arrow(a,b,o={}){
         const start=map(a),end=map(b);
         const angle=Math.atan2(start[1]-end[1],start[0]-end[0]);
         stroke([start,end],o);
-        path([end,polar(end,10,angle-.42),polar(end,10,angle+.42)],o.color||"ink",0);
+        path([end,polar(end,10,angle-.42),polar(end,10,angle+.42)],o.stroke||o.color||"ink",0);
       },
       angle(center,a,b,{radius=32,color="orange",label:name}={}){
         const c=map(center);

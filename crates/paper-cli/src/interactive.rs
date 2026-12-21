@@ -314,7 +314,12 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     app.dirty = true;
                 }
             }
-            changed = app.images.complete() => app.dirty |= changed,
+            (changed, error) = app.images.complete() => {
+                app.dirty |= changed;
+                if let Some(error) = error {
+                    app.set_command_notice(Some(format!("Diagram failed · {error}")));
+                }
+            },
             _ = async {
                 if let Some(toc) = &mut app.toc {
                     toc.complete().await;

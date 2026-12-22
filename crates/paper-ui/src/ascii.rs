@@ -322,7 +322,7 @@ pub fn render(
         let start = r * stride + 1;
         grid.align_borders(start, start + cols);
     }
-    let connections = |i: usize| {
+    let connections = |grid: &Grid, i: usize| {
         if matches!(grid.chars[i], 'v' | 'V')
             && (grid.chars[i - 1].is_alphanumeric() || grid.chars[i + 1].is_alphanumeric())
         {
@@ -332,10 +332,10 @@ pub fn render(
         }
     };
     for i in stride + 1..(rows + 1) * stride {
-        let here = connections(i);
+        let here = connections(&grid, i);
         for (step, out, back) in [(1, R, L), (stride, D, U)] {
             let j = i + step;
-            if here & out != 0 && connections(j) & back != 0 {
+            if here & out != 0 && connections(&grid, j) & back != 0 {
                 grid.edges[i] |= out;
                 grid.edges[j] |= back;
             }
@@ -357,6 +357,34 @@ pub fn render(
         }
         if grid.draws.len() > 256 {
             return None;
+        }
+    }
+    // A label can occupy the row between a stem and its arrowhead.
+    // Draw the head separately so the stroke never crosses the label.
+    for r in 3..=rows {
+        for col in 1..=cols {
+            let i = r * stride + col;
+            if grid.edges[i] == 0
+                && connections(&grid, i) == U
+                && matches!(grid.chars[i - 2 * stride], '|' | '│' | '┃' | '║')
+                && grid.chars[i - stride].is_alphanumeric()
+                && grid.chars[i - 1] == ' '
+                && grid.chars[i + 1] == ' '
+            {
+                grid.path(
+                    vec![
+                        grid.point(i, 0., 0.31),
+                        grid.point(i, -0.52, -0.31),
+                        grid.point(i, 0.52, -0.31),
+                    ],
+                    theme.visited_link,
+                    true,
+                );
+                grid.edges[i] = U;
+                if grid.draws.len() > 256 {
+                    return None;
+                }
+            }
         }
     }
     if grid.draws.is_empty() {

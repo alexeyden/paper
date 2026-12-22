@@ -1020,3 +1020,16 @@ data ====XXXX====XXXX========";
             .any(|i| matches!(i, Item::Draw(Draw::Path { .. }))));
     }
 }
+
+#[test]
+fn ascii_traces_arrowhead_below_a_label() {
+    let view = ascii_layout(
+        "```ascii\n       |\n       |\nindex selects SET 3\n       v\n```",
+        80,
+    );
+    let labels = shape(&view);
+    assert!(labels
+        .iter()
+        .any(|(text, ..)| text == "index selects SET 3"));
+    assert!(!labels.iter().any(|(text, ..)| text == "v"));
+}

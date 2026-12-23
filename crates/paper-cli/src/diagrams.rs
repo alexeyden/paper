@@ -112,7 +112,17 @@ fn render_png() -> Result<()> {
         .theme
         .edge_label_background
         .clone_from(&options.theme.background);
-    let svg = mermaid_rs_renderer::render_strict(&source, options)?;
+    let parsed = mermaid_rs_renderer::parse_mermaid_strict(&source)?;
+    if parsed.graph.kind == mermaid_rs_renderer::DiagramKind::Flowchart
+        && parsed.graph.edges.iter().any(|edge| edge.label.is_some())
+    {
+        // Leave extra space for branch labels without enlarging unlabeled diagrams.
+        options.layout.node_spacing = 70.0;
+        options.layout.rank_spacing = 80.0;
+    }
+    let layout =
+        mermaid_rs_renderer::compute_layout(&parsed.graph, &options.theme, &options.layout);
+    let svg = mermaid_rs_renderer::render_svg(&layout, &options.theme, &options.layout);
     let mut opts = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),

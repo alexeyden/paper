@@ -434,7 +434,10 @@ async fn read_request_or_balance(
 ) -> Option<Value> {
     let mut line = String::new();
     socket.read_line(&mut line).await.unwrap();
-    let balance = line == "GET /v1/user/balance HTTP/1.1\r\n";
+    let balance = matches!(
+        line.as_str(),
+        "GET /v1/user/balance HTTP/1.1\r\n" | "GET /user/balance HTTP/1.1\r\n"
+    );
     if !balance {
         assert_eq!(line, request_line);
     }

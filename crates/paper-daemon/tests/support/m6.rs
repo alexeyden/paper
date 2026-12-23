@@ -127,9 +127,16 @@ async fn interactive_fresh_sheet_api_sign_in() {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
             ).as_bytes()).await.unwrap();
 
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let prompt = read_request(&mut socket, &format!("POST {inference} HTTP/1.1\r\n")).await;
+            // The status panel can refresh the DeepSeek balance before the first prompt.
+            let request_line = format!("POST {inference} HTTP/1.1\r\n");
+            let (mut socket, prompt) = loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                if let Some(prompt) = read_request_or_balance(&mut socket, &request_line).await {
+                    break (socket, prompt);
+                }
+                assert_eq!(provider, "deepseek");
+            };
             assert_eq!(prompt["model"], model);
             assert!(prompt.to_string().contains("first prompt"));
             if provider == "openai" {

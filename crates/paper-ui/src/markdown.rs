@@ -12,6 +12,7 @@ pub struct Style {
 #[derive(Debug, Clone)]
 pub enum Inline {
     Text(String, Style),
+    Math(String, Style),
     Break,
     Link(String),
     Image {
@@ -35,35 +36,150 @@ pub enum Node {
     Rule,
 }
 
-pub fn parse(source: &str) -> Vec<Node> {
-    let mut chart_paragraph = false;
-    let mut events = Parser::new_ext(
-        source,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    )
-    .into_offset_iter()
-    .map(|(event, range)| {
-        match &event {
-            Event::Start(Tag::Paragraph) => {
-                chart_paragraph = crate::ascii::is_chart(&source[range.clone()])
+/// Recognize display delimiters before Markdown consumes TeX backslashes.
+/// Only inspect paragraph lines, so examples inside code stay literal.
+fn display_blocks(source: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !source.contains(r"\[") && !source.contains("$$") {
+        return Cow::Borrowed(source);
+    }
+    let mut output = String::new();
+    let mut copied = 0;
+    for (event, range) in Parser::new_ext(source, OPTIONS).into_offset_iter() {
+        if !matches!(event, Event::Start(Tag::Paragraph)) {
+            continue;
+        }
+        let mut offset = range.start;
+        let mut pending = None;
+        for line in source[range].split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            let trimmed = line.trim();
+            let (begin, close) = match pending {
+                Some(pair) => pair,
+                None if trimmed.starts_with(r"\[") => (start, r"\]"),
+                None if trimmed.starts_with("$$") => (start, "$$"),
+                None => continue,
+            };
+            if !trimmed.ends_with(close) || (start == begin && trimmed.len() < 4) {
+                pending = Some((begin, close));
+                continue;
             }
-            Event::End(TagEnd::Paragraph) => chart_paragraph = false,
-            Event::SoftBreak if chart_paragraph => return Event::HardBreak,
+            pending = None;
+            let block = source[begin..offset].trim();
+            let body = block[2..block.len() - 2].trim();
+            if body.is_empty() || body.contains("```") || body.contains(close) {
+                continue;
+            }
+            output.push_str(&source[copied..begin]);
+            output.push_str("```math\n");
+            output.push_str(body);
+            output.push_str("\n```\n");
+            copied = offset;
+        }
+    }
+    if copied == 0 {
+        Cow::Borrowed(source)
+    } else {
+        output.push_str(&source[copied..]);
+        Cow::Owned(output)
+    }
+}
+
+const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH);
+
+/// Normalize TeX parentheses before CommonMark unescapes them. Only pair
+/// delimiters in prose on the same line, never across code or link boundaries.
+fn inline_delimiters(source: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !source.contains(r"\(") {
+        return Cow::Borrowed(source);
+    }
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut open = None;
+    let mut code = false;
+    for (event, range) in Parser::new_ext(source, OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code = true,
+            Event::End(TagEnd::CodeBlock) => code = false,
+            Event::Text(_) if !code => {
+                for (offset, paren) in source[range.clone()].match_indices(['(', ')']) {
+                    let at = range.start + offset;
+                    let slashes = source[..at]
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'\\')
+                        .count();
+                    if slashes % 2 == 0 {
+                        continue;
+                    }
+                    if paren == "(" {
+                        open = Some(at - 1);
+                    } else if let Some(start) = open.take() {
+                        let body = source[start + 2..at - 1].trim();
+                        if body.is_empty() || body.contains('$') {
+                            continue;
+                        }
+                        output.push_str(&source[copied..start]);
+                        output.push('$');
+                        output.push_str(body);
+                        output.push('$');
+                        copied = at + 1;
+                    }
+                }
+                continue;
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong) => continue,
             _ => {}
         }
-        // CommonMark closes unfinished fences at EOF. While a response is
-        // streaming, keep those as ordinary code until the delimiter arrives.
-        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {
-            if info.split_whitespace().next().is_some_and(|lang| {
-                lang.eq_ignore_ascii_case("ascii")
-                    || crate::layout::Diagram::language(lang).is_some()
-            }) && !closed_fence(&source[range])
-            {
-                return Event::Start(Tag::CodeBlock(CodeBlockKind::Indented));
+        open = None;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(source);
+    }
+    output.push_str(&source[copied..]);
+    Cow::Owned(output)
+}
+
+pub fn parse(source: &str) -> Vec<Node> {
+    let displays = display_blocks(source);
+    let normalized = inline_delimiters(&displays);
+    let source = normalized.as_ref();
+    let mut chart_paragraph = false;
+    let mut events = Parser::new_ext(source, OPTIONS | Options::ENABLE_MATH)
+        .into_offset_iter()
+        .map(|(event, range)| {
+            match &event {
+                Event::InlineMath(tex)
+                    if tex.contains('\n')
+                        || tex.len() > crate::layout::MERMAID_LIMIT
+                        || source[range.end..].starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    return Event::Text(source[range].into())
+                }
+                Event::DisplayMath(_) => return Event::Text(source[range].into()),
+                Event::Start(Tag::Paragraph) => {
+                    chart_paragraph = crate::ascii::is_chart(&source[range.clone()])
+                }
+                Event::End(TagEnd::Paragraph) => chart_paragraph = false,
+                Event::SoftBreak if chart_paragraph => return Event::HardBreak,
+                _ => {}
             }
-        }
-        event
-    });
+            // CommonMark closes unfinished fences at EOF. While a response is
+            // streaming, keep those as ordinary code until the delimiter arrives.
+            if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {
+                if info.split_whitespace().next().is_some_and(|lang| {
+                    lang.eq_ignore_ascii_case("ascii")
+                        || crate::layout::Diagram::language(lang).is_some()
+                }) && !closed_fence(&source[range])
+                {
+                    return Event::Start(Tag::CodeBlock(CodeBlockKind::Indented));
+                }
+            }
+            event
+        });
     blocks(&mut events, None, 0)
 }
 
@@ -281,6 +397,7 @@ fn append<'a>(
         Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
             result.push(Inline::Text(text.into_string(), style))
         }
+        Event::InlineMath(tex) => result.push(Inline::Math(tex.into_string(), style)),
         Event::SoftBreak => result.push(Inline::Text(" ".into(), style)),
         Event::HardBreak => result.push(Inline::Break),
         Event::Code(text) => {
@@ -292,7 +409,9 @@ fn append<'a>(
             for event in events {
                 match event {
                     Event::End(TagEnd::Image) => break,
-                    Event::Text(text) | Event::Code(text) => alt.push_str(&text),
+                    Event::Text(text) | Event::Code(text) | Event::InlineMath(text) => {
+                        alt.push_str(&text)
+                    }
                     Event::SoftBreak | Event::HardBreak => alt.push(' '),
                     _ => {}
                 }
@@ -331,7 +450,9 @@ pub fn plain(inlines: Vec<Inline>) -> String {
     inlines
         .into_iter()
         .filter_map(|inline| match inline {
-            Inline::Text(text, _) | Inline::Image { alt: text, .. } => Some(text),
+            Inline::Text(text, _) | Inline::Math(text, _) | Inline::Image { alt: text, .. } => {
+                Some(text)
+            }
             Inline::Break => Some("\n".into()),
             Inline::Link(_) => None,
         })

@@ -16,12 +16,16 @@ pub const VPLOT_LIMIT: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Diagram {
     Mermaid,
+    Math,
+    InlineMath,
     Vplot,
 }
 
 impl Diagram {
     pub(crate) fn language(lang: &str) -> Option<Self> {
-        if lang.eq_ignore_ascii_case("mermaid") {
+        if lang.eq_ignore_ascii_case("math") || lang.eq_ignore_ascii_case("latex") {
+            Some(Self::Math)
+        } else if lang.eq_ignore_ascii_case("mermaid") {
             Some(Self::Mermaid)
         } else if lang.eq_ignore_ascii_case("vplot") {
             Some(Self::Vplot)
@@ -32,7 +36,7 @@ impl Diagram {
 
     fn limit(self) -> usize {
         match self {
-            Self::Mermaid => MERMAID_LIMIT,
+            Self::Mermaid | Self::Math | Self::InlineMath => MERMAID_LIMIT,
             Self::Vplot => VPLOT_LIMIT,
         }
     }
@@ -42,7 +46,11 @@ impl Diagram {
 // and complete bounded source so identical diagrams share a session cache entry.
 pub fn diagram_source(key: &str) -> Option<(Diagram, &str, bool)> {
     let (lang, rest) = key.strip_prefix('\0')?.split_once(':')?;
-    let kind = Diagram::language(lang)?;
+    let kind = if lang == "inline" {
+        Diagram::InlineMath
+    } else {
+        Diagram::language(lang)?
+    };
     let (palette, source) = rest.split_once(':')?;
     let dark = match palette {
         "light" => false,
@@ -313,7 +321,13 @@ impl Layout {
     }
 }
 
+struct Equation {
+    ordinal: usize,
+    size: Option<[f32; 2]>,
+}
+
 struct InlineRun {
+    equation: Option<Equation>,
     end: usize,
     style: Style,
     link: Option<usize>,
@@ -675,11 +689,31 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 "light"
             };
             let (lang, alt) = match kind {
+                Diagram::InlineMath => unreachable!(),
+                Diagram::Math => ("math", "Display equation"),
                 Diagram::Mermaid => ("mermaid", "Mermaid diagram"),
                 Diagram::Vplot => ("vplot", "vplot illustration"),
             };
             let path = format!("\0{lang}:{palette}:{code}");
-            if (self.image)(&path).is_some() {
+            if let Some([pixels, rows]) = (self.image)(&path) {
+                if kind == Diagram::Math {
+                    // Math is rasterized at 48 px/em. Display at 1.1 terminal rows/em.
+                    let [cw, ch] = self.geometry.cell.map(|v| f32::from(v.max(1)));
+                    let ratio = (ch * 1.1 / 48.).min(width * cw / pixels.max(1) as f32);
+                    let w = pixels as f32 * ratio / cw;
+                    let h = rows as f32 * ratio / ch;
+                    self.laid.items.push(Item::Image {
+                        bounds: [x + (width - w) / 2., self.y, w, h],
+                        path: path.clone(),
+                        alt: alt.into(),
+                        resolved: true,
+                        ordinal: self.laid.image_sizes.len(),
+                    });
+                    self.laid.image_sizes.push((path, Some([pixels, rows])));
+                    self.y += h;
+                    self.laid.code.push(code);
+                    return;
+                }
                 self.inlines(
                     vec![Inline::Image {
                         path,
@@ -879,7 +913,10 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             let top = self.y;
             let mut height = 1.0_f32;
             for (i, cell) in row.into_iter().enumerate() {
-                if cell.iter().any(|inline| matches!(inline, Inline::Link(_))) {
+                if cell
+                    .iter()
+                    .any(|inline| matches!(inline, Inline::Link(_) | Inline::Math(..)))
+                {
                     self.y = top;
                     self.inlines(
                         cell,
@@ -919,6 +956,24 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }
     }
 
+    fn inline_equation(&mut self, tex: &str, scale: f32, limit: usize) -> Equation {
+        let palette = if self.theme.paper == Theme::DARK.paper {
+            "dark"
+        } else {
+            "light"
+        };
+        let path = format!("\0inline:{palette}:{tex}");
+        let pixels = (self.image)(&path);
+        let size = pixels.map(|[w, h]| {
+            let [cw, ch] = self.geometry.cell.map(|v| f32::from(v.max(1)));
+            let ratio = (0.86 * scale * ch / 48.).min(limit as f32 * scale * cw / w.max(1) as f32);
+            [w as f32 * ratio / cw, h as f32 * ratio / ch]
+        });
+        let ordinal = self.laid.image_sizes.len();
+        self.laid.image_sizes.push((path, pixels));
+        Equation { ordinal, size }
+    }
+
     fn inlines(&mut self, inlines: Vec<Inline>, x: f32, width: f32, scale: f32, font: u8) {
         let scale = scale.min(width.max(1.0));
         let limit = (width / scale).floor().max(1.0) as usize;
@@ -933,22 +988,27 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 self.y += 0.15;
                 after_image = false;
             }
+            let is_math = matches!(inline, Inline::Math(..));
             match inline {
                 Inline::Link(destination) => self.laid.links.push(destination),
-                Inline::Text(part, mut style) => {
+                Inline::Text(part, mut style) | Inline::Math(part, mut style) => {
                     if part.is_empty() {
                         continue;
                     }
+                    let equation = is_math.then(|| self.inline_equation(&part, scale, limit));
                     style.font |= font;
                     let link = style.link.then(|| self.laid.links.len() - 1);
                     text.push_str(&clean(&part));
-                    if let Some(last) = runs
-                        .last_mut()
-                        .filter(|last| last.style == style && last.link == link)
-                    {
+                    if let Some(last) = runs.last_mut().filter(|last| {
+                        equation.is_none()
+                            && last.equation.is_none()
+                            && last.style == style
+                            && last.link == link
+                    }) {
                         last.end = text.len();
                     } else {
                         runs.push(InlineRun {
+                            equation,
                             end: text.len(),
                             style,
                             link,
@@ -1016,33 +1076,100 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         if text.is_empty() {
             return;
         }
-        let mut run = 0;
-        wrap_prose(text, limit, |row, source, offset, first| {
-            self.search_prose(source, &row, [x, self.y], scale, false, first);
-            let mut start = 0;
-            for ((source_at, _), (at, _)) in source.char_indices().zip(row.char_indices()) {
-                let source_at = source_at + offset;
-                if source_at >= runs[run].end {
-                    self.inline_run(
-                        &row[start..at],
-                        x + row[..start].width() as f32 * scale,
-                        scale,
-                        &runs[run],
-                    );
-                    start = at;
-                    while source_at >= runs[run].end {
-                        run += 1;
+        let mut offset = 0;
+        let mut first = 0;
+        while offset < text.len() {
+            // A resolved equation consumes its full TeX range in one step.
+            // Pending and failed equations wrap as ordinary source text.
+            let mut cursor = first;
+            let (len, wrapped) = prose_break(&text[offset..], limit, |at| {
+                let pos = offset + at;
+                while pos >= runs[cursor].end {
+                    cursor += 1;
+                }
+                let run = &runs[cursor];
+                let [w, _] = run.equation.as_ref()?.size?;
+                Some((run.end - pos, w / scale))
+            });
+            let end = offset + len;
+            let last = first + runs[first..].partition_point(|r| r.end < end);
+            let line = &runs[first..=last];
+            let height = line
+                .iter()
+                .filter_map(|r| Some(r.equation.as_ref()?.size?[1]))
+                .fold(scale, f32::max);
+            let top = self.y;
+            self.y += (height - scale) / 2.;
+            let mut left = x;
+            let visible = if wrapped {
+                offset + text[offset..end].trim_end().len()
+            } else {
+                end
+            };
+            let has_image = line
+                .iter()
+                .any(|r| r.equation.as_ref().is_some_and(|eq| eq.size.is_some()));
+            if !has_image {
+                let shown = &text[offset..visible];
+                let shown = if limit == 1 && shown.width() > 1 {
+                    "…"
+                } else {
+                    shown
+                };
+                self.search_prose(
+                    &text[offset..end],
+                    shown,
+                    [left, self.y],
+                    scale,
+                    false,
+                    false,
+                );
+            }
+            for run in line {
+                let stop = run.end.min(end);
+                let raw = &text[offset..stop];
+                if let Some(eq) = &run.equation {
+                    if let Some([w, h]) = eq.size {
+                        let bounds = [left, top + (height - h) / 2., w, h];
+                        if let Some(search) = &mut self.laid.search {
+                            search.equation(raw, bounds);
+                        }
+                        if let Some(link) = run.link {
+                            self.link_hit(link, bounds);
+                        }
+                        self.laid.items.push(Item::Image {
+                            bounds,
+                            path: self.laid.image_sizes[eq.ordinal].0.clone(),
+                            alt: elide(raw, (w / scale).floor().max(1.) as usize),
+                            resolved: true,
+                            ordinal: eq.ordinal,
+                        });
+                        left += w;
+                        offset = stop;
+                        continue;
+                    }
+                    if offset < visible {
+                        self.laid
+                            .pending_diagrams
+                            .push((self.laid.items.len(), eq.ordinal));
                     }
                 }
+                let shown = &text[offset..visible.min(stop).max(offset)];
+                let shown = if limit == 1 && shown.width() > 1 {
+                    "…"
+                } else {
+                    shown
+                };
+                if has_image {
+                    self.search_prose(raw, shown, [left, self.y], scale, false, false);
+                }
+                self.inline_run(shown, left, scale, run);
+                left += shown.width() as f32 * scale;
+                offset = stop;
             }
-            self.inline_run(
-                &row[start..],
-                x + row[..start].width() as f32 * scale,
-                scale,
-                &runs[run],
-            );
-            self.y += scale;
-        });
+            first = last + usize::from(runs[last].end == end);
+            self.y = top + height;
+        }
     }
 
     fn link_hit(&mut self, index: usize, bounds: Rect) {
@@ -1125,7 +1252,7 @@ fn wrap_prose<'a>(text: &'a str, width: usize, mut emit: impl FnMut(String, &'a 
         let mut line = source.strip_suffix('\r').unwrap_or(source);
         let mut offset = 0;
         loop {
-            let (end, wrapped) = prose_break(line, width);
+            let (end, wrapped) = prose_break(line, width, |_| None);
             let (raw, remaining) = line.split_at(end);
             // Keep the separator in the searchable source across a visual wrap.
             let shown = if wrapped {
@@ -1155,23 +1282,32 @@ fn wrap_prose<'a>(text: &'a str, width: usize, mut emit: impl FnMut(String, &'a 
     }
 }
 
-fn prose_break(line: &str, width: usize) -> (usize, bool) {
-    let mut used = 0;
+fn prose_break(
+    line: &str,
+    width: usize,
+    mut object: impl FnMut(usize) -> Option<(usize, f32)>,
+) -> (usize, bool) {
+    let mut used = 0.;
     let mut boundary = None;
-    for (offset, raw) in line.char_indices() {
-        let ch = display_char(raw);
-        if ch.is_whitespace() {
-            boundary = Some(offset + raw.len_utf8());
-        }
-        let size = ch.width().unwrap_or(0);
-        let size = if size > width { 1 } else { size };
-        if used + size > width {
+    let mut offset = 0;
+    while offset < line.len() {
+        let (bytes, size) = object(offset).unwrap_or_else(|| {
+            let raw = line[offset..].chars().next().unwrap();
+            let ch = display_char(raw);
+            if ch.is_whitespace() {
+                boundary = Some(offset + raw.len_utf8());
+            }
+            let size = ch.width().unwrap_or(0);
+            (raw.len_utf8(), if size > width { 1. } else { size as f32 })
+        });
+        if used + size > width as f32 && offset > 0 {
             let end = boundary.map_or(offset, |end| {
                 line.len() - line[end..].trim_start_matches(char::is_whitespace).len()
             });
             return (end, true);
         }
         used += size;
+        offset += bytes;
     }
     (line.len(), false)
 }

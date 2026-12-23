@@ -3,7 +3,7 @@ use paper_core::artifact::{
     local_image_path, relative_path, IMAGE_LIMIT as FILE_LIMIT, IMAGE_SIDE_LIMIT, URL_PREFIX,
 };
 use paper_ui::{
-    layout::diagram_source,
+    layout::{diagram_source, Diagram},
     wire::{Caps, Packet},
 };
 use std::{
@@ -17,12 +17,56 @@ use std::{
 };
 use tokio::task::JoinSet;
 
+// Bound hidden textures by decoded RGBA size, even for compressed uploads.
+const HIDDEN_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 2 * 1024 * 1024;
-pub const VIEW_LIMIT: usize = 12;
+const VIEW_LIMIT: usize = 12;
+const EQUATION_LIMIT: usize = 256;
+const EQUATION_BYTES: usize = 256 * 1024;
+const EQUATION_CACHE: usize = EQUATION_LIMIT + 64;
 const CACHE_SIZE: usize = 16;
 const MISSING_CACHE_SIZE: usize = 128;
 const RUNNING: usize = 4;
 const RECHECK: Duration = Duration::from_secs(1);
+
+fn equation(path: &str) -> bool {
+    matches!(
+        diagram_source(path),
+        Some((Diagram::InlineMath | Diagram::Math, ..))
+    )
+}
+
+// Apply the same quotas when requesting previews and when drawing them.
+// Repeated uses of the same image only consume one terminal slot.
+pub struct ImageBudget {
+    remaining: usize,
+    images: usize,
+    equations: usize,
+}
+
+impl ImageBudget {
+    pub fn new(terminal_limit: usize) -> Self {
+        Self {
+            remaining: terminal_limit,
+            images: VIEW_LIMIT,
+            equations: EQUATION_LIMIT,
+        }
+    }
+
+    pub fn admit(&mut self, path: &str, available: impl FnOnce() -> bool) -> bool {
+        let slots = if equation(path) {
+            &mut self.equations
+        } else {
+            &mut self.images
+        };
+        if self.remaining == 0 || *slots == 0 || !available() {
+            return false;
+        }
+        *slots -= 1;
+        self.remaining -= 1;
+        true
+    }
+}
 
 struct Encoded {
     original_size: [u32; 2],
@@ -75,10 +119,11 @@ enum ReadResult {
 pub struct Images {
     serial: u64,
     frame: u64,
+    needs_prune: bool,
     entries: HashMap<String, Entry>,
     assets: HashMap<FileVersion, Weak<Asset>>,
     pending: HashSet<String>,
-    uploaded: HashSet<String>,
+    uploaded: HashMap<String, (u64, Weak<Asset>)>,
     jobs: JoinSet<(String, ReadResult, Option<tempfile::TempPath>)>,
 }
 
@@ -145,6 +190,10 @@ impl Images {
                     Err(error) => return (key, ReadResult::DiagramFailed(error.to_string()), None),
                 };
                 tokio::task::spawn_blocking(move || {
+                    let mut caps = caps;
+                    if matches!(kind, Diagram::InlineMath | Diagram::Math) {
+                        caps.image_bytes = caps.image_bytes.min(EQUATION_BYTES);
+                    }
                     let result = read(&preview, caps, None);
                     (key, result, Some(preview))
                 })
@@ -194,6 +243,7 @@ impl Images {
             self.assets.insert(version, Arc::downgrade(&asset));
             asset
         });
+        self.needs_prune = true;
         self.entries.insert(
             path,
             Entry {
@@ -209,41 +259,87 @@ impl Images {
 
     pub fn upload(&mut self, path: &str, prefix: &str) -> Option<Packet> {
         let id = self.id(path, prefix)?;
-        if !self.uploaded.insert(id.clone()) {
+        let asset = self.entries.get(path)?.asset.as_ref()?;
+        if self
+            .uploaded
+            .insert(id.clone(), (self.frame, Arc::downgrade(asset)))
+            .is_some()
+        {
             return None;
         }
-        let image = &self.entries.get(path)?.asset.as_ref()?.image;
+        let image = &asset.image;
         let mut packet = Packet::default();
         packet.upload(&id, image.encoding, image.upload_size, &image.data);
         Some(packet)
     }
 
-    pub fn release_hidden(&mut self, visible: &HashSet<String>, packet: &mut Packet) {
-        self.uploaded.retain(|id| {
+    // Keep the most recently displayed textures while their source is cached.
+    // Only the slots needed for this frame must be freed before new uploads.
+    pub fn evictions(
+        &mut self,
+        visible: &HashSet<String>,
+        limit: usize,
+    ) -> (HashSet<String>, Vec<String>) {
+        let mut hidden = Vec::new();
+        for (id, (seen, asset)) in &self.uploaded {
             if visible.contains(id) {
-                true
-            } else {
-                packet.drop_image(id);
-                false
+                continue;
             }
-        });
+            let bytes = asset.upgrade().map(|asset| {
+                let [w, h] = asset.image.upload_size;
+                u64::from(w) * u64::from(h) * 4
+            });
+            hidden.push((bytes.is_some(), *seen, id, bytes));
+        }
+        hidden.sort_unstable();
+        let shortage = (visible.len() + hidden.len()).saturating_sub(limit);
+        let mut remaining = HIDDEN_BYTES;
+        let mut before = HashSet::new();
+        let mut after = Vec::new();
+        for (index, (_, _, id, bytes)) in hidden.into_iter().enumerate().rev() {
+            if index < shortage {
+                before.insert(id.clone());
+            } else if let Some(size) = bytes.filter(|&size| size <= remaining) {
+                remaining -= size;
+            } else {
+                after.push(id.clone());
+            }
+        }
+        for id in before.iter().chain(&after) {
+            self.uploaded.remove(id);
+        }
+        (before, after)
     }
 
     pub fn prune(&mut self) {
         self.frame += 1;
-        for (loaded, limit) in [(true, CACHE_SIZE), (false, MISSING_CACHE_SIZE)] {
+        if !std::mem::take(&mut self.needs_prune) {
+            return;
+        }
+        for (loaded, math, limit) in [
+            (true, false, CACHE_SIZE),
+            (true, true, EQUATION_CACHE),
+            (false, false, MISSING_CACHE_SIZE),
+        ] {
             let mut candidates: Vec<_> = self
                 .entries
                 .iter()
                 .filter(|(path, entry)| {
-                    entry.asset.is_some() == loaded && !self.pending.contains(*path)
+                    entry.asset.is_some() == loaded
+                        && (!loaded || equation(path) == math)
+                        && !self.pending.contains(*path)
                 })
-                .map(|(path, entry)| (entry.seen, path.clone()))
+                .map(|(path, entry)| (entry.seen, path))
                 .collect();
             if candidates.len() > limit {
                 candidates.sort_unstable();
                 let count = candidates.len() - limit;
-                for (_, path) in candidates.into_iter().take(count) {
+                let evicted: Vec<_> = candidates
+                    .into_iter()
+                    .take(count)
+                    .map(|(_, path)| path.clone())
+                    .collect();
+                for path in evicted {
                     self.entries.remove(&path);
                 }
             }
@@ -251,7 +347,7 @@ impl Images {
         self.assets.retain(|_, asset| asset.strong_count() > 0);
     }
 
-    pub fn reset(&mut self, packet: &mut Packet) {
+    pub fn reset(&mut self) {
         self.jobs.abort_all();
         // A blocking job already running can finish after a session switch.
         // Dropping its JoinSet keeps its result out of the new session's cache.
@@ -259,9 +355,8 @@ impl Images {
         self.pending.clear();
         self.entries.clear();
         self.assets.clear();
-        for id in self.uploaded.drain() {
-            packet.drop_image(&id);
-        }
+        // The next sheet update retires the expired uploads after replacing
+        // the previous session's draw commands.
     }
 }
 
@@ -340,5 +435,68 @@ fn decode(file: File, caps: Caps) -> Option<Encoded> {
             (size[1] / 2).max(1),
             FilterType::Triangle,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_textures_obey_decoded_byte_budget_and_expire_on_reset() {
+        let mut images = Images::default();
+        for serial in 1..=4 {
+            let size = [2048, 2048]; // 16 MiB decoded, regardless of compressed size.
+            let asset = Arc::new(Asset {
+                serial,
+                image: Encoded {
+                    original_size: size,
+                    upload_size: size,
+                    encoding: 2,
+                    data: vec![0],
+                },
+            });
+            images
+                .uploaded
+                .insert(serial.to_string(), (serial, Arc::downgrade(&asset)));
+            images.entries.insert(
+                serial.to_string(),
+                Entry {
+                    preview: None,
+                    version: None,
+                    seen: serial,
+                    checked: Instant::now(),
+                    asset: Some(asset),
+                },
+            );
+        }
+        let visible = HashSet::from(["1".to_string()]);
+        let (before, after) = images.evictions(&visible, 4);
+        assert!(before.is_empty());
+        assert_eq!(after, ["2"]);
+        images.reset();
+        let (before, after) = images.evictions(&HashSet::new(), 4);
+        assert!(before.is_empty());
+        assert_eq!(after.len(), 3);
+        assert!(images.uploaded.is_empty());
+    }
+
+    #[test]
+    fn equation_slots_are_independent_but_share_the_terminal_limit() {
+        let mut budget = ImageBudget::new(1024);
+        for _ in 0..VIEW_LIMIT {
+            assert!(budget.admit("photo.png", || true));
+        }
+        assert!(!budget.admit("\0mermaid:dark:graph", || true));
+        for _ in 0..EQUATION_LIMIT {
+            assert!(budget.admit("\0inline:dark:x", || true));
+        }
+        assert!(!budget.admit("\0math:light:y", || true));
+
+        let mut budget = ImageBudget::new(2);
+        assert!(!budget.admit("missing", || false));
+        assert!(budget.admit("\0math:dark:y", || true));
+        assert!(budget.admit("photo.png", || true));
+        assert!(!budget.admit("\0inline:light:x", || true));
     }
 }

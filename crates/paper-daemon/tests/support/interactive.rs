@@ -11,13 +11,15 @@ async fn interactive_peer_with_command_limit(
     env: &Env,
     commands: u32,
 ) -> (pty::Pty, BufReader<UnixStream>) {
-    let (terminal, peer, _) = interactive_peer_with_options(env, commands, false, false).await;
+    let (terminal, peer, _) =
+        interactive_peer_with_options(env, commands, (80, 24, 3), false, false).await;
     (terminal, peer)
 }
 
 async fn interactive_peer_with_options(
     env: &Env,
     commands: u32,
+    (cols, rows, images): (u16, u16, u32),
     account_status: bool,
     ssh: bool,
 ) -> (pty::Pty, BufReader<UnixStream>, UnixListener) {
@@ -36,8 +38,8 @@ async fn interactive_peer_with_options(
     if ssh {
         command.env("SSH_TTY", "/dev/pts/1");
     }
-    let mut pty = pty::Pty::spawn(command, 80, 24);
-    pty.probe_with_command_limit(b"A", commands).await;
+    let mut pty = pty::Pty::spawn(command, cols, rows);
+    pty.probe_with_limits(b"A", commands, images).await;
     let (peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     let mut peer = BufReader::new(peer);
     let init = expect_cli_request(&mut peer, "initialize").await;
@@ -896,7 +898,7 @@ async fn interactive_arrow_scrolling_handles_tall_blocks_and_returns_to_the_tail
 async fn interactive_status_shows_the_selected_accounts_usage() {
     let env = Env::new();
     let (mut terminal, mut peer, listener) =
-        interactive_peer_with_options(&env, 4096, true, false).await;
+        interactive_peer_with_options(&env, 4096, (80, 24, 3), true, false).await;
     let (balance_peer, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     let mut balance_peer = BufReader::new(balance_peer);
     let init = expect_cli_request(&mut balance_peer, "initialize").await;
@@ -2104,7 +2106,6 @@ async fn interactive_pages_image_history_and_searches_older_windows() {
                     .any(|draw| matches!(draw, pty::Draw::Image { .. }))
         })
         .await;
-    let uploads = terminal.screen.total_uploads;
     terminal.send(b"\x1b[F").await;
     terminal
         .until("returned to latest history", |pty| {
@@ -2113,9 +2114,15 @@ async fn interactive_pages_image_history_and_searches_older_windows() {
         .await;
     terminal.send(b"\x1b[H").await;
     terminal
-        .until("oldest history reloaded and image uploaded again", |pty| {
+        .until("oldest history reloaded and image displayed again", |pty| {
             pty.screen.text("sheet", "Image history response 000")
-                && pty.screen.total_uploads > uploads
+                && pty
+                    .screen
+                    .element("sheet")
+                    .unwrap()
+                    .commands
+                    .iter()
+                    .any(|draw| matches!(draw, pty::Draw::Image { .. }))
         })
         .await;
     terminal.send(b"\x03\x03").await;
@@ -2245,6 +2252,7 @@ async fn interactive_image_artifacts_survive_restart_and_redisplay_after_scrolli
             .await;
         terminal.send(b"\x1b[H").await;
         terminal.until("image preview redisplayed", has_image).await;
+        assert_eq!(terminal.screen.total_uploads, 1);
         terminal.send(b"\x03\x03").await;
         verify_pty_exit(terminal).await;
     }
@@ -3121,10 +3129,96 @@ async fn vplot_sheet_renders_once_and_publishes_the_uploaded_image() {
     check_diagram("vplot", "canvas(200,40).fillRect(0,0,20,20)", "fillRect").await;
 }
 
+#[tokio::test]
+async fn math_sheet_renders_once_and_publishes_the_uploaded_image() {
+    check_diagram("math", r"\frac{a}{b}", "frac").await;
+}
+
+#[tokio::test]
+async fn scroll_reuses_equations_and_detaches_them_before_eviction() {
+    for slots in [1, 2] {
+        let env = Env::new();
+        let (mut terminal, mut peer, _) =
+            interactive_peer_with_options(&env, 4096, (80, 24, slots), false, false).await;
+        let source = format!("Top $x^2$\n\n{}Bottom $y^2$", "space\n\n".repeat(40));
+        notify_fixture(&mut peer, 2, "text.delta", json!({"text":source})).await;
+        for (key, label) in [("", "Bottom"), ("\t\x1b[H", "Top"), ("\x1b[F", "Bottom")] {
+            if !key.is_empty() {
+                terminal.send(key.as_bytes()).await;
+            }
+            terminal
+                .until(label, |pty| {
+                    pty.screen.text("sheet", label)
+                        && pty
+                            .screen
+                            .element("sheet")
+                            .unwrap()
+                            .commands
+                            .iter()
+                            .any(|draw| matches!(draw, pty::Draw::Image { .. }))
+                })
+                .await;
+        }
+        assert_eq!(
+            terminal.screen.total_uploads,
+            if slots == 1 { 3 } else { 2 }
+        );
+        terminal.send(b"\x03\x03").await;
+        verify_pty_exit(terminal).await;
+    }
+}
+
+#[tokio::test]
+async fn dense_math_sheet_keeps_all_visible_equations_loaded() {
+    let env = Env::new();
+    let (mut terminal, mut peer, _) =
+        interactive_peer_with_options(&env, 4096, (200, 100, 256), false, false).await;
+    let mut source = String::new();
+    for index in 0..40 {
+        source.push_str(&format!("$x_{{{index}}}$ "));
+    }
+    source.push_str("\n\n## Identity $x_0 = 0$\n\n$$x_0 = 0$$");
+    notify_fixture(&mut peer, 2, "text.delta", json!({"text":source})).await;
+    terminal
+        .until("all equations on one sheet", |pty| {
+            pty.screen.element("sheet").is_some_and(|sheet| {
+                sheet
+                    .commands
+                    .iter()
+                    .filter(|d| matches!(d, pty::Draw::Image { .. }))
+                    .count()
+                    == 42
+            })
+        })
+        .await;
+    assert_eq!(terminal.screen.total_uploads, 42);
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
+async fn inline_math_streams_then_shares_an_image_between_delimiters() {
+    check_diagram("inline", r"\frac{a}{b}", "frac").await;
+}
+
 async fn check_diagram(lang: &str, body: &str, needle: &str) {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
-    let diagram = format!("```{lang}\n{body}\n");
+    let (diagram, rest) = if lang == "inline" {
+        (
+            format!(r"Use \({body}"),
+            format!(r"\) or ${body}$ here. $\invalidcommand{{invalid diagram}}$"),
+        )
+    } else {
+        let invalid = if lang == "math" {
+            "invalid diagram{"
+        } else {
+            "invalid diagram"
+        };
+        let diagram = format!("```{lang}\n{body}\n");
+        let rest = format!("```\n\n{diagram}```\n\n```{lang}\n{invalid}\n```");
+        (diagram, rest)
+    };
     notify_fixture(&mut peer, 2, "text.delta", json!({"text":diagram})).await;
     terminal
         .until("streaming diagram source", |pty| {
@@ -3137,7 +3231,7 @@ async fn check_diagram(lang: &str, body: &str, needle: &str) {
         3,
         "text.delta",
         json!({
-            "text":format!("```\n\n{diagram}```\n\n```{lang}\ninvalid diagram\n```")
+            "text":rest
         }),
     )
     .await;
@@ -3239,7 +3333,7 @@ printf '%s' "$path" > sent
     .unwrap();
     fs::set_permissions(&sender, fs::Permissions::from_mode(0o700)).unwrap();
     let (mut terminal, mut peer, _listener) =
-        interactive_peer_with_options(&env, 4096, false, true).await;
+        interactive_peer_with_options(&env, 4096, (80, 24, 3), false, true).await;
     notify_fixture(
         &mut peer,
         2,

@@ -3,7 +3,7 @@ use crate::{
     commands,
     composer::Composer,
     history::{History, Position},
-    images::{Images, VIEW_LIMIT},
+    images::{ImageBudget, Images},
     input::{Input, Key},
     live::{self, Command, Live, Message, PromptReceipt, Startup},
     login::{self, Login},
@@ -2648,9 +2648,8 @@ impl App {
         };
         self.viewport.set_activity(activity);
 
-        let mut pending = Packet::default();
         if std::mem::take(&mut self.reset_images) {
-            self.images.reset(&mut pending);
+            self.images.reset();
         }
         let paged_search = self.history.paged(&self.transcript);
         let mut changes: Vec<_> = self.transcript.changes().collect();
@@ -2737,6 +2736,7 @@ impl App {
         let sheet_limit = self.caps.elements - chrome.len();
         let prefix = terminal.prefix().to_owned();
         let mut drawn = HashSet::new();
+        let mut budget = ImageBudget::new(self.caps.images);
         let mut uploads = Vec::new();
         let painted = paint::sheet(
             sheet_page,
@@ -2747,7 +2747,7 @@ impl App {
             self.caps.commands.saturating_mul(sheet_limit),
             |path| {
                 let id = self.images.id(path, &prefix)?;
-                if drawn.len() >= self.caps.images.min(VIEW_LIMIT) && !drawn.contains(&id) {
+                if !drawn.contains(&id) && !budget.admit(path, || true) {
                     return None;
                 }
                 if drawn.insert(id.clone()) {
@@ -2831,25 +2831,45 @@ impl App {
                 });
             }
         }
-        let mut candidates = 0;
-        let limit = self.caps.images.min(VIEW_LIMIT);
+        let mut budget = ImageBudget::new(self.caps.images);
         for path in painted.images {
-            if candidates >= limit {
-                break;
-            }
-            if seen.insert(path.clone())
-                && self.images.request(
-                    &path,
-                    Path::new(&self.transcript.cwd),
-                    session_dir.as_deref(),
-                    self.caps,
-                )
-            {
-                candidates += 1;
+            if seen.insert(path.clone()) {
+                budget.admit(&path, || {
+                    self.images.request(
+                        &path,
+                        Path::new(&self.transcript.cwd),
+                        session_dir.as_deref(),
+                        self.caps,
+                    )
+                });
             }
         }
-        self.images.release_hidden(&drawn, &mut pending);
-        terminal.send(pending)?;
+        let sheet_name = format!("{prefix}sheet");
+        let (before, after) = self.images.evictions(&drawn, self.caps.images);
+        let mut detached = false;
+        if !before.is_empty() {
+            // At the terminal's hard limit we cannot upload replacements yet.
+            // Remove all references first, even across multiple sheet batches.
+            let mut pending = Packet::default();
+            for (index, element) in self.sheet.elements.iter_mut().enumerate() {
+                let old_len = element.commands.len();
+                element
+                    .commands
+                    .retain(|draw| !matches!(draw, Draw::Image { id, .. } if before.contains(id)));
+                if element.commands.len() != old_len {
+                    pending.update(
+                        &layer_name(&sheet_name, index),
+                        &element.commands,
+                        self.caps,
+                    );
+                    detached |= index == 0;
+                }
+            }
+            for id in before {
+                pending.drop_image(&id);
+            }
+            terminal.send(pending)?;
+        }
         for path in uploads {
             if let Some(packet) = self.images.upload(&path, &prefix) {
                 terminal.send(packet)?;
@@ -2859,7 +2879,6 @@ impl App {
         self.images.prune();
 
         let sheet = command_batches(painted.commands, self.caps, sheet_limit);
-        let sheet_name = format!("{prefix}sheet");
         let chrome_name = format!("{prefix}chrome");
         let mut packet = Packet::default();
         self.sheet
@@ -2877,10 +2896,13 @@ impl App {
             self.caps,
             reanchor,
         );
+        for id in after {
+            packet.drop_image(&id);
+        }
         let republish = if actions.is_empty() {
             self.published_actions != 0
         } else {
-            updated || actions != self.sheet_actions
+            detached || updated || actions != self.sheet_actions
         };
         self.sheet_actions = actions;
         if republish && self.caps.jump_regions > 0 {

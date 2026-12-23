@@ -1079,3 +1079,124 @@ Warm target   █                                         0.83";
         assert!(shape(&view).iter().any(|(s, ..)| s == "0.83"));
     }
 }
+
+#[test]
+fn display_math_preserves_tex_and_centers_the_preview() {
+    use paper_ui::layout::{diagram_source, Diagram};
+    let formula = r"t_{\max,\text{day}} = \min(8000,\ t_\text{base}\cdot 2^{2.5})";
+    let geometry = Geometry {
+        width: 80,
+        cell: [10, 22],
+    };
+    for source in [
+        format!("Daytime:\n\\[\n{formula}\n\\]\nNext"),
+        format!("$$ {formula} $$"),
+        format!("```latex\n{formula}\n```"),
+        format!("```math\n{formula}\n```"),
+    ] {
+        let block = markdown(1, source);
+        let view = Layout::build(&block, true, geometry, Theme::DARK, &|path| {
+            let (kind, tex, dark) = diagram_source(path).unwrap();
+            assert_eq!(kind, Diagram::Math);
+            assert!(dark);
+            assert_eq!(tex.trim(), formula);
+            Some([670, 84])
+        });
+        assert!(view.items.iter().any(|item| matches!(item, Item::Image {bounds:[x,_,w,h],..} if *x>0. && (2.*x+w-80.).abs()<0.01 && *h>1.)));
+        assert!(Text::new(Layout::search_source(&block, geometry))
+            .matches("base")
+            .next()
+            .is_some());
+    }
+    for source in [
+        "\\[\nx",
+        "$$x",
+        "```math\nx",
+        "Costs $3 and $4",
+        "```rust\n$$x$$\n```",
+        "incomplete $x",
+    ] {
+        assert!(ascii_layout(source, 80).image_sizes.is_empty());
+    }
+}
+
+#[test]
+fn inline_equations_flow_with_links_and_search() {
+    use paper_ui::layout::{diagram_source, Diagram};
+    let geometry = Geometry {
+        width: 60,
+        cell: [10, 20],
+    };
+    let block = markdown(
+        1,
+        r"Try \( x_{i} \) and [$\frac{a}{b}$](https://example.org) here.",
+    );
+    let image = |path: &str| {
+        let (kind, tex, dark) = diagram_source(path).unwrap();
+        assert_eq!(kind, Diagram::InlineMath);
+        assert!(!dark);
+        Some(match tex {
+            "x_{i}" => [60, 46],
+            r"\frac{a}{b}" => [58, 90],
+            _ => panic!("{tex}"),
+        })
+    };
+    let view = Layout::build(&block, true, geometry, Theme::LIGHT, &image);
+    let bounds: Vec<_> = view
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Image { bounds, .. } => Some(*bounds),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bounds.len(), 2, "{:?}", shape(&view));
+    assert_eq!(bounds[0][0], 4.);
+    assert!(bounds[1][3] > 1.);
+    assert_eq!(view.hits[0].bounds, bounds[1]);
+    let center = bounds[1][1] + bounds[1][3] / 2.;
+    for item in &view.items {
+        if let Item::Draw(Draw::Text { at, .. }) = item {
+            assert!((at[1] + 0.5 - center).abs() < 0.001);
+        }
+    }
+    let source = Layout::search_source(&block, geometry);
+    assert!(source.contains(r"Try x_{i} and \frac{a}{b} here."));
+    let matched = Text::new(source).matches("frac").next().unwrap();
+    let mut viewport = Viewport::default();
+    let blocks = [block];
+    viewport.set_search(Some((0, matched)), &blocks);
+    viewport.measure(&blocks, 10., geometry, Theme::LIGHT, [0], image);
+    assert_eq!(viewport.match_bounds().next().unwrap()[2], bounds[1][2]);
+}
+
+#[test]
+fn inline_math_wraps_atomically_and_leaves_literals_alone() {
+    for source in [
+        r"Cost $3 and $4",
+        r"Cost $5-$10",
+        r"\$x\$",
+        r"`$x$ \(y\)`",
+        "~~~\n\\(x\\) $x$\n~~~",
+        r"\\(not math\\)",
+        r"incomplete \(x",
+        r"see [link](https://example.com/$x$)",
+    ] {
+        assert!(ascii_layout(source, 80).image_sizes.is_empty(), "{source}");
+    }
+    for source in [r"Word $a + b$.", r"Word \(a + b\)."] {
+        let view = Layout::build(
+            &markdown(1, source),
+            true,
+            Geometry {
+                width: 7,
+                cell: [10, 20],
+            },
+            Theme::DARK,
+            &|_| Some([125, 50]),
+        );
+        assert!(view.items.iter().any(
+            |item| matches!(item, Item::Image{bounds:[x,y,w,_],..} if *x==0. && *y>=1. && *w<=7.)
+        ));
+    }
+}

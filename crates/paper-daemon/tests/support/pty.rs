@@ -134,13 +134,18 @@ impl Pty {
     }
 
     pub async fn probe_with_command_limit(&mut self, keyed_reply: &[u8], commands: u32) {
+        self.probe_with_limits(keyed_reply, commands, 3).await;
+    }
+
+    pub async fn probe_with_limits(&mut self, keyed_reply: &[u8], commands: u32, images: u32) {
+        self.screen.image_limit = images as usize;
         self.until("VGE probe", |pty| pty.screen.probes == 1).await;
         let mut body = Vec::new();
         for field in [0_u16, 9, 20] {
             body.extend(field.to_le_bytes());
         }
         body.extend(1.0_f32.to_le_bytes());
-        for field in [4096_u32, commands, 65536, 1024 * 1024, 3] {
+        for field in [4096_u32, commands, 65536, 1024 * 1024, images] {
             body.extend(field.to_le_bytes());
         }
         body.extend([3, 16]);
@@ -239,6 +244,7 @@ pub struct Screen {
     probe_id: u32,
     pub elements: HashMap<String, Element>,
     images: HashSet<String>,
+    image_limit: usize,
     pub total_uploads: usize,
     pub updates: usize,
     pub command_updates: usize,
@@ -441,7 +447,7 @@ impl Screen {
                 assert_eq!(last, offset as usize + bytes.len() == length as usize);
                 if last {
                     assert!(self.images.insert(id));
-                    assert!(self.images.len() <= 3);
+                    assert!(self.images.len() <= self.image_limit);
                     self.total_uploads += 1;
                 }
             }
@@ -452,6 +458,12 @@ impl Screen {
                     assert_eq!(self.prefix.as_ref(), Some(&id));
                     self.images.retain(|key| !key.starts_with(&id));
                 } else {
+                    assert!(
+                        !self.elements.values().any(|el| el.commands.iter().any(
+                            |draw| matches!(draw, Draw::Image { id: drawn, .. } if drawn == &id)
+                        )),
+                        "deleted image {id} while still on screen"
+                    );
                     assert!(self.images.remove(&id));
                 }
             }

@@ -64,6 +64,9 @@ sends your request to the model with the selected skill.
 - Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
   renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
   source. If a diagram cannot render, its code stays visible.
+- Inline equations render inside prose with `\(x_i\)` or `$x_i$`.
+- Display equations render in `\[ ... \]` or `$$ ... $$` on their own lines,
+  or in fenced `math` and `latex` blocks. Ctrl+F searches the TeX source.
 - Ask for a `vplot` block for a graph, geometric construction, or transformation.
   Paper renders the JavaScript as a local PNG. Ctrl+F searches the source.
   Run `vplot --reference` for the plot and canvas APIs.

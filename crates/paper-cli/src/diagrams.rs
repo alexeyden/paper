@@ -19,9 +19,14 @@ pub async fn render(kind: Diagram, source: &str, dark: bool) -> Result<tempfile:
         .tempfile()?;
     let exe = std::env::current_exe()?;
     let mut command = match kind {
-        Diagram::Mermaid => {
+        Diagram::Mermaid | Diagram::Math | Diagram::InlineMath => {
             let mut cmd = tokio::process::Command::new(exe);
             cmd.arg(WORKER);
+            if kind == Diagram::Math {
+                cmd.arg("math");
+            } else if kind == Diagram::InlineMath {
+                cmd.arg("inline");
+            }
             cmd
         }
         Diagram::Vplot => {
@@ -88,7 +93,9 @@ pub fn worker() -> ExitCode {
 }
 
 fn render_png() -> Result<()> {
-    let dark = std::env::args().nth(2).as_deref() == Some("dark");
+    let renderer = std::env::args().nth(2);
+    let math = matches!(renderer.as_deref(), Some("math" | "inline"));
+    let dark = std::env::args().nth(if math { 3 } else { 2 }).as_deref() == Some("dark");
     let mut source = String::new();
     std::io::stdin()
         .take(paper_ui::layout::MERMAID_LIMIT as u64 + 1)
@@ -106,6 +113,13 @@ fn render_png() -> Result<()> {
     } else {
         paper_ui::theme::Theme::LIGHT
     };
+    if math {
+        return render_math(
+            source.trim(),
+            theme.ink,
+            renderer.as_deref() == Some("inline"),
+        );
+    }
     let [r, g, b, _] = theme.paper;
     options.theme.background = format!("#{r:02x}{g:02x}{b:02x}");
     options
@@ -146,5 +160,40 @@ fn render_png() -> Result<()> {
         &mut pixmap.as_mut(),
     );
     std::io::stdout().write_all(&pixmap.encode_png()?)?;
+    Ok(())
+}
+
+fn render_math(source: &str, ink: [u8; 4], inline: bool) -> Result<()> {
+    use ratex_types::{color::Color, math_style::MathStyle};
+    let [r, g, b, _] = ink.map(|v| f32::from(v) / 255.);
+    let options = ratex_layout::LayoutOptions::default()
+        .with_style(if inline {
+            MathStyle::Text
+        } else {
+            MathStyle::Display
+        })
+        .with_color(Color::rgb(r, g, b));
+    let ast = ratex_parser::parser::parse(source).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut formula = ratex_layout::layout(&ast, &options);
+    ratex_layout::validate_layout(&formula).map_err(anyhow::Error::msg)?;
+    if inline {
+        // Center the math axis (0.25 em above the baseline) in the image.
+        // This keeps adjacent variables, subscripts and fractions aligned.
+        let half = (formula.height - 0.25).max(formula.depth + 0.25);
+        formula.height = half + 0.25;
+        formula.depth = half - 0.25;
+    }
+    let display = ratex_layout::to_display_list(&formula);
+    let png = ratex_render::render_to_png(
+        &display,
+        &ratex_render::RenderOptions {
+            font_size: 48.,
+            padding: if inline { 4. } else { 14. },
+            background_color: Color::new(0., 0., 0., 0.),
+            ..Default::default()
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    std::io::stdout().write_all(&png)?;
     Ok(())
 }

@@ -55,6 +55,18 @@ impl TextMap {
         });
     }
 
+    pub(crate) fn equation(&mut self, tex: &str, bounds: Rect) {
+        let start = self.text.len();
+        self.text.push_str(tex);
+        if self.collect_bounds {
+            self.spans.push(Span {
+                bytes: start..self.text.len(),
+                bounds,
+                scale: 0.,
+            });
+        }
+    }
+
     pub(crate) fn bounds(&self, bytes: Range<usize>) -> Vec<Rect> {
         let start = self
             .spans
@@ -63,6 +75,10 @@ impl TextMap {
             .iter()
             .take_while(|span| span.bytes.start < bytes.end)
             .map(|span| {
+                // A rendered equation is a single searchable object.
+                if span.scale == 0. {
+                    return span.bounds;
+                }
                 let [x, y, width, height] = span.bounds;
                 let start = span.bytes.start.max(bytes.start);
                 let end = span.bytes.end.min(bytes.end);

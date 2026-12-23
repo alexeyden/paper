@@ -27,3 +27,7 @@ url = "2"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 tempfile.workspace = true
+ratex-render = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"

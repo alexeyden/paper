@@ -36,12 +36,21 @@ pub enum Node {
 }
 
 pub fn parse(source: &str) -> Vec<Node> {
+    let mut chart_paragraph = false;
     let mut events = Parser::new_ext(
         source,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
     )
     .into_offset_iter()
     .map(|(event, range)| {
+        match &event {
+            Event::Start(Tag::Paragraph) => {
+                chart_paragraph = crate::ascii::is_chart(&source[range.clone()])
+            }
+            Event::End(TagEnd::Paragraph) => chart_paragraph = false,
+            Event::SoftBreak if chart_paragraph => return Event::HardBreak,
+            _ => {}
+        }
         // CommonMark closes unfinished fences at EOF. While a response is
         // streaming, keep those as ordinary code until the delimiter arrives.
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = &event {

@@ -634,6 +634,24 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }
 
         if self.mode == Mode::Draw
+            && language.is_none_or(|lang| {
+                matches!(
+                    lang.to_ascii_lowercase().as_str(),
+                    "ascii" | "text" | "plaintext"
+                )
+            })
+        {
+            if let Some((height, commands)) =
+                crate::ascii::chart(source, [x, top], width, self.theme)
+            {
+                self.laid.items.extend(commands.into_iter().map(Item::Draw));
+                self.y += height;
+                self.laid.code.push(code);
+                return;
+            }
+        }
+
+        if self.mode == Mode::Draw
             && language.is_some_and(|lang| lang.eq_ignore_ascii_case("ascii"))
         {
             if let Some((height, commands)) =
@@ -768,7 +786,27 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 self.y += 0.35;
             }
             match node {
-                Node::Paragraph(inlines) => self.inlines(inlines, x, width, 1.0, 0),
+                Node::Paragraph(inlines) => {
+                    if self.mode == Mode::Draw
+                        && inlines
+                            .iter()
+                            .any(|i| matches!(i, Inline::Text(text,_) if text.contains('█')))
+                        && inlines.iter().all(|i| {
+                            matches!(i, Inline::Break)
+                                || matches!(i, Inline::Text(_,style) if *style==Style::default())
+                        })
+                    {
+                        let source = markdown::plain(inlines.clone());
+                        if let Some((height, commands)) =
+                            crate::ascii::chart(&source, [x, self.y], width, self.theme)
+                        {
+                            self.laid.items.extend(commands.into_iter().map(Item::Draw));
+                            self.y += height;
+                            continue;
+                        }
+                    }
+                    self.inlines(inlines, x, width, 1.0, 0)
+                }
                 Node::Heading(level, text) => {
                     self.laid.heading_rows.push(self.y);
                     let scale = [1.8, 1.55, 1.35, 1.22, 1.12, 1.0][usize::from(level - 1)];

@@ -1044,3 +1044,38 @@ fn ascii_traces_arrowhead_below_a_label() {
     assert_eq!(paths[0].0, paths[1].0);
     assert_ne!(paths[0].1, paths[1].1);
 }
+
+#[test]
+fn horizontal_bars_keep_labels_and_relative_lengths() {
+    let source = "Build duration (seconds, lower is better)
+
+Cold S3       ███████████████████████████████████████  39.06
+Cold local    ██████████████████████████████████████   37.74
+No cache      ██████████████████████████████           29.71
+Warm S3       ███████████                              11.22
+Warm local    ███████████                              10.69
+Warm target   █                                         0.83";
+    for body in [
+        source.to_string(),
+        source.replace("\n\n", "\n"),
+        format!("```ascii\n{source}\n```"),
+        format!("```\n{source}\n```"),
+    ] {
+        let view = ascii_layout(&body, 40);
+        let widths: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Draw(Draw::Rect { bounds, color }) if *color == Theme::DARK.accent => {
+                    Some(bounds[2])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths.len(), 6);
+        assert!(widths[3] > widths[4]);
+        assert!((widths[0] * 0.83 / 39.06 - widths[5]).abs() < 0.01);
+        assert!(shape(&view).iter().any(|(s, ..)| s == "Warm target"));
+        assert!(shape(&view).iter().any(|(s, ..)| s == "0.83"));
+    }
+}

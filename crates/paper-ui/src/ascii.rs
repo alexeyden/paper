@@ -281,6 +281,147 @@ impl Grid {
     }
 }
 
+struct Bar<'a> {
+    label: &'a str,
+    length: f32,
+    value: &'a str,
+}
+
+fn bar(line: &str) -> Option<Bar<'_>> {
+    let start = line.find('█')?;
+    let label = line[..start].trim();
+    let run = &line[start..];
+    let value = run.trim_start_matches('█');
+    if label.is_empty()
+        || !line[..start].ends_with(char::is_whitespace)
+        || (!value.is_empty() && !value.starts_with(char::is_whitespace))
+        || value.contains('█')
+    {
+        return None;
+    }
+    let length = (run.len() - value.len()) / '█'.len_utf8();
+    Some(Bar {
+        label,
+        length: length as f32,
+        value: value.trim(),
+    })
+}
+
+pub(crate) fn is_chart(source: &str) -> bool {
+    source.contains('█')
+        && source
+            .lines()
+            .filter(|line| bar(line).is_some())
+            .take(2)
+            .count()
+            == 2
+}
+
+pub(crate) fn chart(
+    source: &str,
+    [x, mut y]: [f32; 2],
+    width: f32,
+    theme: Theme,
+) -> Option<(f32, Vec<Draw>)> {
+    if source.len() > 16384 || !source.contains('█') {
+        return None;
+    }
+    let top = y;
+    let mut lines = source.trim().lines().peekable();
+    let title = if bar(lines.peek()?).is_none() {
+        lines.next()
+    } else {
+        None
+    };
+    let mut bars = lines
+        .skip_while(|line| line.trim().is_empty())
+        .map(bar)
+        .collect::<Option<Vec<_>>>()?;
+    if !(2..=64).contains(&bars.len()) {
+        return None;
+    }
+    let labels = bars.iter().map(|b| b.label.width()).max()? as f32;
+    let values = bars.iter().map(|b| b.value.width()).max()? as f32;
+    let longest = bars.iter().map(|b| b.length).fold(0., f32::max);
+    // Recover precision lost by rounding to whole blocks, but only when
+    // every number agrees with the drawing to within one block.
+    let numbers: Option<Vec<f32>> = bars
+        .iter()
+        .map(|b| {
+            b.value
+                .trim_end_matches('%')
+                .parse::<f32>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.)
+        })
+        .collect();
+    if let Some(numbers) = numbers {
+        let max = numbers.iter().copied().fold(0., f32::max);
+        let lengths = numbers.iter().map(|n| (n / max) * longest);
+        if bars
+            .iter()
+            .zip(lengths.clone())
+            .all(|(bar, length)| (bar.length - length).abs() <= 1.)
+        {
+            for (bar, length) in bars.iter_mut().zip(lengths) {
+                bar.length = length;
+            }
+        }
+    }
+    let scale = (width / (labels + values + 12.)).min(1.);
+    if scale < 0.7 {
+        return None;
+    }
+    let left = x + (labels + 1.) * scale;
+    let span = width - (labels + values + 2.) * scale;
+    let mut draws = Vec::new();
+    if let Some(title) = title {
+        for line in crate::layout::hard_wrap(title.trim(), (width / scale) as usize) {
+            draws.push(Draw::Text {
+                at: [x, y],
+                text: line,
+                scale,
+                font: 0,
+                right: false,
+                color: theme.ink,
+            });
+            y += scale;
+        }
+        y += 0.35;
+    }
+    for bar in bars {
+        draws.push(Draw::Text {
+            at: [x, y],
+            text: bar.label.into(),
+            scale,
+            font: 0,
+            right: false,
+            color: theme.ink,
+        });
+        draws.push(Draw::Rect {
+            bounds: [
+                left,
+                y + 0.2 * scale,
+                span * bar.length / longest,
+                0.6 * scale,
+            ],
+            color: theme.accent,
+        });
+        if !bar.value.is_empty() {
+            draws.push(Draw::Text {
+                at: [x + width, y],
+                text: bar.value.into(),
+                scale,
+                font: 0,
+                right: true,
+                color: theme.ink,
+            });
+        }
+        y += 1.25 * scale;
+    }
+    Some((y - top, draws))
+}
+
 pub fn render(
     source: &str,
     [x, y]: [f32; 2],

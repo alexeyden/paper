@@ -10,6 +10,7 @@ const L: u8 = 1;
 const R: u8 = 2;
 const U: u8 = 4;
 const D: u8 = 8;
+const LABELED_STEM: u8 = 16;
 
 fn ports(c: char) -> u8 {
     match c {
@@ -166,7 +167,9 @@ impl Grid {
         }
         let horizontal = step == 1;
         let delta = if horizontal { [1., 0.] } else { [0., 1.] };
-        let arrow = tip(self.chars[i]) != 0 || tip(self.chars[j]) != 0;
+        let arrow = tip(self.chars[i]) != 0
+            || tip(self.chars[j]) != 0
+            || (!horizontal && self.edges[j] & LABELED_STEM != 0);
         let color = if arrow {
             self.theme.visited_link
         } else {
@@ -188,7 +191,7 @@ impl Grid {
                 ends.push(at(-length * 0.75, 0.));
                 self.path(points, color, true);
             } else {
-                let loose = self.edges[index].count_ones() == 1;
+                let loose = (self.edges[index] & !LABELED_STEM).count_ones() == 1;
                 ends.push(at(if loose { 0.45 } else { 0. }, 0.));
             }
         }
@@ -347,18 +350,6 @@ pub fn render(
             return None;
         }
     }
-    for r in 1..=rows {
-        let start = r * stride + 1;
-        grid.waves(start, start + cols);
-        grid.trace_bus(start, start + cols);
-        for i in start..start + cols {
-            grid.trace(i, 1, R, L);
-            grid.trace(i, stride, D, U);
-        }
-        if grid.draws.len() > 256 {
-            return None;
-        }
-    }
     // A label can occupy the row between a stem and its arrowhead.
     // Draw the head separately so the stroke never crosses the label.
     for r in 3..=rows {
@@ -380,11 +371,32 @@ pub fn render(
                     theme.visited_link,
                     true,
                 );
-                grid.edges[i] = U;
+                let stem = i - 2 * stride;
+                if grid.edges[stem] == 0 {
+                    grid.path(
+                        vec![grid.point(stem, 0., -0.5), grid.point(stem, 0., 0.5)],
+                        theme.visited_link,
+                        false,
+                    );
+                }
+                grid.edges[stem] |= LABELED_STEM;
+                grid.edges[i] = LABELED_STEM;
                 if grid.draws.len() > 256 {
                     return None;
                 }
             }
+        }
+    }
+    for r in 1..=rows {
+        let start = r * stride + 1;
+        grid.waves(start, start + cols);
+        grid.trace_bus(start, start + cols);
+        for i in start..start + cols {
+            grid.trace(i, 1, R, L);
+            grid.trace(i, stride, D, U);
+        }
+        if grid.draws.len() > 256 {
+            return None;
         }
     }
     if grid.draws.is_empty() {

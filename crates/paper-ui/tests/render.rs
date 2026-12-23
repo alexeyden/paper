@@ -1032,4 +1032,15 @@ fn ascii_traces_arrowhead_below_a_label() {
         .iter()
         .any(|(text, ..)| text == "index selects SET 3"));
     assert!(!labels.iter().any(|(text, ..)| text == "v"));
+    let paths: Vec<_> = view
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Draw(Draw::Path { color, stroke, .. }) => Some((*color, stroke.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0].0, paths[1].0);
+    assert_ne!(paths[0].1, paths[1].1);
 }

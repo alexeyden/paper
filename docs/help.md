@@ -59,15 +59,16 @@ sends your request to the model with the selected skill.
   in `vmd`, edit text in `nvim`, or send a copy to the desktop with `vsend`.
   For pictures, diagrams, and video files, choose **View in vplay** (`v`).
   Press `q` in the viewer to return to your draft.
-- Ask for a [`ascii` block](#drawing-in-the-sheet) for a memory layout, timing
-  trace, or other illustration where positions matter.
+- Ask for an [`ascii` block](#drawing-in-the-sheet) for a memory layout, simple
+  boxes, or a digital timing trace with discrete steps.
 - Ask for a Mermaid diagram to visualize a workflow or interaction. Paper
   renders completed `mermaid` code blocks locally. Ctrl+F reveals matching
   source. If a diagram cannot render, its code stays visible.
 - Inline equations render inside prose with `\(x_i\)` or `$x_i$`.
 - Display equations render in `\[ ... \]` or `$$ ... $$` on their own lines,
   or in fenced `math` and `latex` blocks. Ctrl+F searches the TeX source.
-- Ask for a `vplot` block for a graph, geometric construction, or transformation.
+- Ask for a `vplot` block for a graph, continuous trend, or technical sketch.
+  It can draw geometry, optics, and transformations without axes.
   Paper renders the JavaScript as a local PNG. Ctrl+F searches the source.
   Run `vplot --reference` for the plot and canvas APIs.
 - Long sessions open at the latest entries. Scroll up to load earlier history.

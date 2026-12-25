@@ -11,6 +11,35 @@ const R: u8 = 2;
 const U: u8 = 4;
 const D: u8 = 8;
 const LABELED_STEM: u8 = 16;
+const DIAGONAL: u8 = 32;
+const LEVEL: u8 = 64;
+const SHADE: u8 = 128;
+
+fn shade(c: char) -> u8 {
+    match c {
+        '░' => 1,
+        '▒' => 2,
+        '▓' => 3,
+        '█' => 4,
+        _ => 0,
+    }
+}
+
+fn level(c: char) -> Option<f32> {
+    match c {
+        '_' => Some(0.32),
+        '‾' => Some(-0.32),
+        _ => None,
+    }
+}
+
+fn slope(c: char) -> Option<isize> {
+    match c {
+        '╲' | '\\' => Some(1),
+        '╱' | '/' => Some(-1),
+        _ => None,
+    }
+}
 
 fn ports(c: char) -> u8 {
     match c {
@@ -236,6 +265,285 @@ impl Grid {
             ],
             color: self.theme.user_paper,
         });
+    }
+
+    // Keep an embedded label as text, but extend its surrounding fill behind it.
+    fn shading(&mut self) -> Vec<u8> {
+        let mut levels: Vec<_> = self.chars.iter().copied().map(shade).collect();
+        let mut i = 0;
+        while i < levels.len() {
+            let value = levels[i];
+            if value == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while levels[i] == value {
+                i += 1;
+            }
+            self.edges[start..i].fill(SHADE);
+            if i - start < 2 {
+                continue;
+            }
+            let mut j = i;
+            while self.chars[j].is_alphanumeric() || matches!(self.chars[j], ' ' | '-' | '_' | '\0')
+            {
+                if j % self.stride == self.stride - 1 {
+                    break;
+                }
+                j += 1;
+            }
+            if levels[j] == value
+                && levels[j + 1] == value
+                && self.chars[i..j].iter().any(|c| c.is_alphanumeric())
+            {
+                levels[i..j].fill(value);
+                i = j;
+            }
+        }
+        levels
+    }
+
+    fn shade_rect(&mut self, start: usize, width: usize, top: f32, bottom: f32, value: f32) {
+        let [x, y] = self.point(start, -0.5, top);
+        let mut color = self.theme.user_paper;
+        for (c, target) in color.iter_mut().zip(self.theme.accent) {
+            *c = (*c as f32 + (target as f32 - *c as f32) * value / 4.).round() as u8;
+        }
+        self.draws.push(Draw::Rect {
+            bounds: [x, y, width as f32 * self.scale, (bottom - top) * self.scale],
+            color,
+        });
+    }
+
+    fn shade_rows(&mut self, levels: &[u8]) {
+        // Reduce interpolation on dense sheets to fit the command limit.
+        let runs = levels
+            .windows(2)
+            .filter(|pair| pair[1] != 0 && pair[0] != pair[1])
+            .count();
+        let steps_per_half = (256usize.saturating_sub(self.draws.len()) / runs.max(1) / 2).min(6);
+        let mut i = self.stride;
+        while i < levels.len() - self.stride {
+            let value = levels[i];
+            if value == 0 {
+                i += 1;
+                continue;
+            }
+            let a = i;
+            while levels[i] == value {
+                i += 1;
+            }
+            let width = i - a;
+            // Blend only between equal-width bands in a progression of at
+            // least three levels. A legend or a categorical grid stays flat.
+            let neighbor = |delta: isize| -> Option<u8> {
+                let j = a.checked_add_signed(delta * self.stride as isize)?;
+                let v = *levels.get(j)?;
+                (v != 0
+                    && levels[j - 1] != v
+                    && levels[j + width] != v
+                    && levels[j..j + width].iter().all(|&x| x == v))
+                .then_some(v)
+            };
+            let ramp = |delta: isize| -> f32 {
+                if width < 3 {
+                    return value as f32;
+                }
+                let Some(next) = neighbor(delta) else {
+                    return value as f32;
+                };
+                let monotonic = |x, y, z| (x < y && y < z) || (x > y && y > z);
+                if neighbor(-delta).is_some_and(|v| monotonic(v, value, next))
+                    || neighbor(2 * delta).is_some_and(|v| monotonic(value, next, v))
+                {
+                    (value + next) as f32 * 0.5
+                } else {
+                    value as f32
+                }
+            };
+            let (top, bottom) = (ramp(-1), ramp(1));
+            let mid = value as f32;
+            if (top == mid && bottom == mid) || steps_per_half < 2 {
+                self.shade_rect(a, width, -0.5, 0.5, mid);
+            } else {
+                for (offset, from, to) in [(-0.5, top, mid), (0., mid, bottom)] {
+                    let steps = if from == to { 1 } else { steps_per_half };
+                    for n in 0..steps {
+                        let t = n as f32 / steps as f32;
+                        let end = (n + 1) as f32 / steps as f32;
+                        self.shade_rect(
+                            a,
+                            width,
+                            offset + t * 0.5,
+                            // Overlap opaque strips so antialiasing cannot expose the panel.
+                            offset
+                                + end * 0.5
+                                + if bottom == mid && offset == 0. {
+                                    0.
+                                } else {
+                                    0.06
+                                },
+                            from + (to - from) * (t + end) * 0.5,
+                        );
+                    }
+                }
+            }
+            if self.draws.len() > 256 {
+                break;
+            }
+        }
+    }
+
+    // A diagonal can meet a traced horizontal stroke, or a run of low/high
+    // level marks. Keep their endpoints identical even on a scaled grid.
+    fn joint(&self, i: usize, side: isize) -> Option<[f32; 2]> {
+        let j = i.checked_add_signed(side)?;
+        let c = self.chars[j];
+        if let Some(dy) = level(c) {
+            return (self.chars[j.checked_add_signed(side)?] == c)
+                .then(|| self.point(j, -0.5 * side as f32, dy));
+        }
+        let edge = if side < 0 { L } else { R };
+        if self.edges[j] == edge && tip(c) == 0 {
+            return Some(self.point(j, -0.45 * side as f32, 0.));
+        }
+        None
+    }
+
+    // Step down one row without wrapping across the padded grid's sides.
+    fn diagonal_next(&self, i: usize, dx: isize) -> Option<usize> {
+        let col = (i % self.stride).checked_add_signed(dx)?;
+        if col == 0 || col >= self.stride - 1 {
+            return None;
+        }
+        let j = i + self.stride - i % self.stride + col;
+        (self.edges[j] == 0 && slope(self.chars[j]) == Some(dx.signum())).then_some(j)
+    }
+
+    fn diagonal_end(&mut self, i: usize, dx: isize, down: bool) -> [f32; 2] {
+        let side = if down { dx.signum() } else { -dx.signum() };
+        // A slash embedded in a horizontal line marks a junction. Connect
+        // both sides through its center instead of leaving a one-cell gap.
+        if self.edges[i - 1] == L
+            && self.edges[i + 1] == R
+            && tip(self.chars[i - 1]) == 0
+            && tip(self.chars[i + 1]) == 0
+        {
+            self.edges[i - 1] |= R;
+            self.edges[i + 1] |= L;
+            self.edges[i] |= L | R;
+            return self.point(i, 0., 0.);
+        }
+        if let Some(point) = self.joint(i, side) {
+            return point;
+        }
+        let mut dy: f32 = if down { 0.5 } else { -0.5 };
+        // Meet a crossing unit diagonal between this row and the next.
+        if dx.unsigned_abs() > 1 {
+            let neighbor = if down {
+                i + self.stride
+            } else {
+                i - self.stride
+            };
+            for distance in 1..=dx.unsigned_abs() {
+                let Some(col) = (i % self.stride).checked_add_signed(side * distance as isize)
+                else {
+                    break;
+                };
+                if col == 0 || col >= self.stride - 1 {
+                    break;
+                }
+                let j = neighbor - i % self.stride + col;
+                if self.edges[j] & DIAGONAL != 0 && slope(self.chars[j]) == Some(-dx.signum()) {
+                    dy = dy.signum() * (distance + 1) as f32 / (dx.unsigned_abs() + 1) as f32;
+                    break;
+                }
+            }
+        }
+        // Keep the extension inside the available half-cell at either edge.
+        let col = (i % self.stride) as f32;
+        let x = (dx as f32 * dy).clamp(0.5 - col, self.stride as f32 - 1.5 - col);
+        self.point(i, x, x / dx as f32)
+    }
+
+    fn diagonals(&mut self, start: usize, end: usize, gentle: bool) {
+        for i in start..end {
+            let Some(direction) = slope(self.chars[i]) else {
+                continue;
+            };
+            if self.edges[i] != 0 {
+                continue;
+            }
+            // Trace adjacent strokes first. Wider spacing needs at least
+            // three aligned marks to distinguish a line from punctuation.
+            let dx = if gentle {
+                let width = self.stride - 2;
+                let Some(dx) = (2..=width / 2).map(|d| d as isize * direction).find(|&dx| {
+                    self.diagonal_next(i, dx)
+                        .and_then(|j| self.diagonal_next(j, dx))
+                        .is_some()
+                }) else {
+                    continue;
+                };
+                dx
+            } else {
+                direction
+            };
+            let mut j = i;
+            while let Some(next) = self.diagonal_next(j, dx) {
+                j = next;
+            }
+            let step = self.stride.checked_add_signed(dx).unwrap();
+            let cells = (i..=j).step_by(step);
+            if cells
+                .clone()
+                .any(|k| self.chars[k - 1].is_alphanumeric() || self.chars[k + 1].is_alphanumeric())
+            {
+                continue;
+            }
+            let mut ends = if i == j {
+                let (Some(a), Some(b)) = (self.joint(i, -direction), self.joint(i, direction))
+                else {
+                    continue;
+                };
+                vec![a, b]
+            } else {
+                vec![
+                    self.diagonal_end(i, dx, false),
+                    self.diagonal_end(j, dx, true),
+                ]
+            };
+            if dx < 0 {
+                ends.reverse();
+            }
+            self.path(ends, self.theme.accent, false);
+            for k in cells {
+                self.edges[k] |= DIAGONAL;
+            }
+        }
+    }
+
+    fn levels(&mut self, start: usize, end: usize) {
+        let mut i = start;
+        while i < end {
+            let a = i;
+            let c = self.chars[i];
+            i += 1;
+            let Some(dy) = level(c) else { continue };
+            while self.chars[i] == c {
+                i += 1;
+            }
+            if i - a < 2 || (self.edges[a - 1] != DIAGONAL && self.edges[i] != DIAGONAL) {
+                continue;
+            }
+            self.path(
+                vec![self.point(a, -0.5, dy), self.point(i - 1, 0.5, dy)],
+                self.theme.accent,
+                false,
+            );
+            self.edges[a..i].fill(LEVEL);
+        }
     }
 
     // Single-line timing sketches use the baseline and overline as two levels.
@@ -532,6 +840,19 @@ pub fn render(
         let start = r * stride + 1;
         grid.waves(start, start + cols);
         grid.trace_bus(start, start + cols);
+    }
+    for gentle in [false, true] {
+        for r in 1..=rows {
+            let start = r * stride + 1;
+            grid.diagonals(start, start + cols, gentle);
+            if grid.draws.len() > 256 {
+                return None;
+            }
+        }
+    }
+    for r in 1..=rows {
+        let start = r * stride + 1;
+        grid.levels(start, start + cols);
         for i in start..start + cols {
             grid.trace(i, 1, R, L);
             grid.trace(i, stride, D, U);
@@ -540,7 +861,15 @@ pub fn render(
             return None;
         }
     }
-    if grid.draws.is_empty() {
+    let shading = if source.contains(['░', '▒', '▓', '█']) {
+        let levels = grid.shading();
+        grid.shade_rows(&levels);
+        Some(levels)
+    } else {
+        None
+    };
+    let intensity = |i: usize| shading.as_ref().map_or(0, |levels| levels[i]);
+    if grid.draws.is_empty() || grid.draws.len() > 256 {
         return None;
     }
     for r in 1..=rows {
@@ -552,7 +881,7 @@ pub fn render(
                 continue;
             }
             let a = p;
-            while p < end && grid.edges[p] == 0 {
+            while p < end && grid.edges[p] == 0 && intensity(p) == intensity(a) {
                 p += 1
             }
             let text: String = grid.chars[a..p].iter().filter(|&&c| c != '\0').collect();
@@ -562,7 +891,11 @@ pub fn render(
                 scale,
                 font: 0,
                 right: false,
-                color: theme.ink,
+                color: if intensity(a) >= 3 {
+                    theme.paper
+                } else {
+                    theme.ink
+                },
             });
             if grid.draws.len() > 256 {
                 return None;

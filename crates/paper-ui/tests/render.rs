@@ -1200,3 +1200,203 @@ fn inline_math_wraps_atomically_and_leaves_literals_alone() {
         ));
     }
 }
+
+#[test]
+fn ascii_diagonals_join_timing_levels_at_both_ends() {
+    let source = r"Диафрагма          ──────────╲                ╱──────────
+                              ╲______________╱
+Базовая выдержка   ─────────╲                  ╱─────────
+                             ╲________________╱";
+    for sketch in [
+        source.to_owned(),
+        source
+            .replace('╲', "\\")
+            .replace('╱', "/")
+            .replace('─', "-"),
+    ] {
+        for width in [40, 100] {
+            let view = ascii_layout(&format!("```ascii\n{sketch}\n```"), width);
+            assert_eq!(
+                shape(&view)
+                    .into_iter()
+                    .map(|(s, ..)| s)
+                    .collect::<Vec<_>>(),
+                ["Диафрагма", "Базовая выдержка"]
+            );
+            let mut lines: Vec<_> = view
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Draw(Draw::Path {
+                        points,
+                        color,
+                        stroke: Some(_),
+                    }) => {
+                        assert_eq!(*color, Theme::DARK.accent);
+                        Some(points)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), 10);
+            lines.sort_by(|a, b| a[0][1].min(a[1][1]).total_cmp(&b[0][1].min(b[1][1])));
+            for curve in lines.chunks_mut(5) {
+                curve.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+                for pair in curve.windows(2) {
+                    assert_eq!(pair[0][1], pair[1][0]);
+                }
+                assert!(curve[1][1][1] > curve[1][0][1]);
+                assert!(curve[3][1][1] < curve[3][0][1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ascii_diagonals_preserve_slashes_in_labels() {
+    let view = ascii_layout(
+        "```ascii\n╲  /   a/b\n ╲/     c/d\nfoo__bar  C:\\tmp\n```",
+        80,
+    );
+    let text = shape(&view)
+        .into_iter()
+        .map(|(s, ..)| s)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(text, "a/b c/d foo__bar  C:\\tmp");
+    assert_eq!(
+        view.items
+            .iter()
+            .filter(|item| matches!(item, Item::Draw(Draw::Path { .. })))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn ascii_optical_axis_meets_focus_plane_and_road_is_continuous() {
+    let source = r"```ascii
+     Camera
+       ●
+        \  \
+         \   \       Optical axis
+          \    \
+           \     \           Focus plane
+            \      \             /
+             \       \          /
+              \        \       /
+               \         \    /
+                \          \ /
+                 \          /
+  ────────────────\────────/──────────────────── Road
+                   Near   Sharpest       Far
+                                          ↑
+                                      Stop line
+```";
+    for width in [36, 80] {
+        let view = ascii_layout(source, width);
+        let mut lines: Vec<_> = view
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Draw(Draw::Path {
+                    points,
+                    stroke: Some(_),
+                    ..
+                }) => Some(points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 4);
+        lines.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+        let [road, ray, axis, plane] = lines[..] else {
+            unreachable!()
+        };
+        assert_eq!(road[0][1], road[1][1]);
+        assert_eq!(ray[1][1], road[0][1]);
+        assert_eq!(plane[0][1], road[0][1]);
+        let dx = axis[1][0] - axis[0][0];
+        let dy = axis[1][1] - axis[0][1];
+        assert!((dx - 2. * dy).abs() < 0.001);
+        assert!((axis[1][0] + axis[1][1] - plane[0][0] - plane[0][1]).abs() < 0.001);
+        assert!(shape(&view).iter().all(|(s, ..)| !s.contains(['/', '\\'])));
+        assert!(shape(&view)
+            .iter()
+            .any(|(s, ..)| s.contains("Optical axis")));
+    }
+}
+
+#[test]
+fn ascii_wide_steps_need_three_aligned_marks() {
+    let view = ascii_layout("```ascii\n      ╱\n   ╱\n╱\n\n /\n/\n```", 80);
+    assert_eq!(
+        view.items
+            .iter()
+            .filter(|item| matches!(item, Item::Draw(Draw::Path { .. })))
+            .count(),
+        2
+    );
+    assert!(shape(&view).is_empty());
+    let literal = ascii_layout("```ascii\n      /\n   /\n```", 80);
+    assert!(!literal
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Draw(Draw::Path { .. }))));
+}
+
+#[test]
+fn ascii_focus_bands_blend_through_labels_and_preserve_legend() {
+    let source = "```ascii\n░░░░░░░░░░░░░\n▓▓▓▓▓▓▓▓▓▓▓▓▓\n██STOP LINE██\n▓▓▓▓▓▓▓▓▓▓▓▓▓\n░░░░░░░░░░░░░\n\n█ Best  ▓ Good  ░ Fair\n```";
+    let geometry = Geometry {
+        width: 80,
+        cell: [10, 22],
+    };
+    let block = markdown(1, source);
+    assert!(Layout::search_source(&block, geometry).contains("██STOP LINE██"));
+    for theme in [Theme::LIGHT, Theme::DARK] {
+        let view = Layout::build(&block, true, geometry, theme, &|_| None);
+        let mut bands = Vec::new();
+        let mut keys = Vec::new();
+        for item in &view.items {
+            if let Item::Draw(Draw::Rect { bounds, color }) = item {
+                if bounds[2] < 2. {
+                    keys.push(*color);
+                } else {
+                    bands.push((*bounds, *color));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], theme.accent);
+        assert!(bands.len() > 10);
+        assert_eq!(bands[0].1, keys[2]);
+        for pair in bands.windows(2) {
+            assert_eq!(pair[0].0[2], pair[1].0[2]);
+            let overlap = pair[0].0[1] + pair[0].0[3] - pair[1].0[1];
+            assert!((-0.001..0.08).contains(&overlap));
+        }
+        assert!(bands
+            .iter()
+            .map(|b| b.1)
+            .eq(bands.iter().rev().map(|b| b.1)));
+        assert!(view.items.iter().any(|i|matches!(i,Item::Draw(Draw::Text{text,color,..}) if text=="STOP LINE" && *color==theme.paper)));
+        assert!(shape(&view)
+            .iter()
+            .all(|(s, ..)| !s.contains(['░', '▓', '█'])));
+    }
+}
+
+#[test]
+fn ascii_discrete_shading_merges_runs_without_interpolation() {
+    let view = ascii_layout("```ascii\n░░░░\n▒▒▒\n▓▓▓▓\n████\n```", 80);
+    let colors: Vec<_> = view
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Draw(Draw::Rect { color, .. }) => Some(color[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors.len(), 4);
+    assert!(colors.windows(2).all(|p| p[0] < p[1]));
+}

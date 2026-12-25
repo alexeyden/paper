@@ -14,11 +14,18 @@
     commands.push(command);
   }
   function path(points, color, stroke, alpha=1) {
+    color = colorName(color);
     if (!points.every(p => p.length===2 && p.every(Number.isFinite)))
       throw Error("expected finite [x,y] points");
     emit({kind:"Path", points:points.map(([x,y])=>[x,y]), color, stroke, alpha});
   }
-  function label([x,y], value, {color="ink",size=15,align="center"}={}) {
+  const colors = {gray:"muted",grey:"muted"};
+  function colorName(value) { return colors[value] || value; }
+  function label(at, value, options={}) {
+    if (!Array.isArray(at)) at = [at, value], value = arguments[2], options = arguments[3] || {};
+    const [x,y] = at;
+    let {color="ink",size=15,align="center"} = options;
+    color = colorName(color);
     const lines=String(value).split("\n");
     lines.forEach((text,i)=>{
       const w = Array.from(text).length*size*0.6;
@@ -61,7 +68,22 @@
     let sx=(w-96)/(xmax-xmin),sy=(h-80)/(ymax-ymin);
     if(equalAspect) sx=sy=Math.min(sx,sy);
     const map=([x,y])=>[w/2+(x-(xmin+xmax)/2)*sx,h/2-(y-(ymin+ymax)/2)*sy];
-    const stroke=(pts,{color="ink",stroke=color,width=2,opacity=1}={})=>path(pts,stroke,width,opacity);
+    const stroke=(pts,options={})=>{
+      const {color="ink",width=2,opacity=1,dash}=options;
+      const paint=options.stroke || color;
+      if (dash && dash.length) {
+        const [a,b=a]=dash, pattern=a+b;
+        if (!(a>0 && b>=0 && pattern>0)) throw Error("dash lengths must be positive");
+        const out=[];
+        for(let i=1;i<pts.length;i++){
+          const [x,y]=pts[i-1],[u,v]=pts[i],length=Math.hypot(u-x,v-y);
+          const at=t=>[x+(u-x)*t/length,y+(v-y)*t/length];
+          for(let d=0;d<length;d+=pattern)
+            out.push([at(d),at(Math.min(d+a,length))]);
+        }
+        for(const [from,to] of out) path([from,to],paint,width,opacity);
+      } else path(pts,paint,width,opacity);
+    };
     const autoStep=(lo,hi)=>{
       const target=(hi-lo)/8;
       const unit=10**Math.floor(Math.log10(target));
@@ -81,7 +103,10 @@
     const p={
       line(a,b,o){stroke([map(a),map(b)],o)},
       polyline(pts,o){stroke(pts.map(map),o)},
-      text(at,value,o){label(map(at),value,o)},
+      text(at,value,o){
+        if(Array.isArray(at)) label(map(at),value,o);
+        else label(map([at,value]),arguments[2],arguments[3]);
+      },
       grid(step){
         const o={color:"muted",width:1,opacity:.22};
         ticks(xmin,xmax,step ?? xStep,x=>p.line([x,ymin],[x,ymax],o));
@@ -152,6 +177,7 @@
         flush();
       }
     };
+    p.label=p.text;
     return p;
   }
   Object.assign(globalThis,{canvas,rotate,plot,__scene:()=>JSON.stringify({width,height,commands})});

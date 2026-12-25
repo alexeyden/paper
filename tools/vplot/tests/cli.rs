@@ -35,6 +35,19 @@ fn formats() {
         .contains("&lt;&amp;&gt;"));
 }
 #[test]
+fn label_alias_matches_plot_text() {
+    let source =
+        r#"const p=plot();p.label([1,2],"Ремень",{color:"green"});p.label([0,0],"Телефон");"#;
+    let options = ["--format", "svg"];
+    let result = run(source, &options);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(
+        result.stdout,
+        run(&source.replace("p.label", "p.text"), &options).stdout
+    );
+}
+
+#[test]
 fn coordinates() {
     let js = r#"const q=rotate([3,1],45);
  if(Math.abs(q[0]-Math.SQRT2)>1e-8||Math.abs(q[1]-2*Math.SQRT2)>1e-8) throw Error("rotation");
@@ -95,4 +108,22 @@ p.bars([0,40,31,24],{start:2,fill:"#abc123"});
     for color in ["#478bc9", "#123456", "#abc123"] {
         assert!(svg.contains(color), "{color}");
     }
+}
+
+#[test]
+fn accepts_common_drawing_api_conventions() {
+    let source = r#"
+const p=plot({width:540,height:340,x:[0,540],y:[0,340]});
+p.line([20,20],[500,320],{color:"gray",dash:[6,5]});
+p.label([120,120],"array point",{color:"gray"});
+p.text(270,200,"numeric point",{color:"gray"});
+return p;
+"#;
+    let json = validate(source, true);
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    let dashed = run(source, &["--format", "svg"]);
+    assert!(dashed.status.success(), "{:?}", dashed.stderr);
+    let svg = String::from_utf8(dashed.stdout).unwrap();
+    assert!(svg.matches("stroke=\"#").count() > 20);
+    assert!(svg.contains("array point") && svg.contains("numeric point"));
 }

@@ -84,6 +84,10 @@ fn evaluate(source: &str) -> Result<Scene> {
         ctx.eval::<(), _>(include_str!("api.js"))
             .catch(&ctx)
             .map_err(|e| anyhow!("API: {e}"))?;
+        let source = source
+            .trim()
+            .strip_suffix("return p;")
+            .unwrap_or(source.trim());
         ctx.eval::<(), _>(source)
             .catch(&ctx)
             .map_err(|e| anyhow!("{e}"))?;

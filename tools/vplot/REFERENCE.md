@@ -2,7 +2,7 @@
 
 Write a synchronous script. Choose one coordinate system per script. Points
 are [x,y] pairs. Colors are ink, paper, muted, accent, blue, green, red,
-orange, purple, black, white or #RRGGBB. The theme resolves named colors.
+orange, purple, black, white, gray/grey or #RRGGBB. The theme resolves named colors.
 
 ## Cartesian plots
 
@@ -25,7 +25,8 @@ p.angle([0,0],t[0],r[0],{label:"45°"});
 - p.grid(), p.axes() choose tick spacing independently for each axis.
   Pass a positive numeric step to use the same spacing on both axes,
   with at most 128 intervals per axis.
-- p.line(a,b,style), p.arrow(a,b,style), p.polyline(points,style).
+- p.line(a,b,style), p.arrow(a,b,style), p.polyline(points,style). A line
+  style can include dash:[on,off].
   Optional style defaults to {color:"ink",width:2,opacity:1}.
 - p.polygon(points,style), p.circle(center,radius,style). Set fill to a color
   string or use a numeric opacity from 0 to 1 with color. Set stroke to a
@@ -36,7 +37,8 @@ p.angle([0,0],t[0],r[0],{label:"45°"});
   step. Use equalAspect:false for charts with different x and y units.
 - p.point(at,{color,radius:4,label,offset:[0,-16]}) places a marker.
 - p.text(at,value,{color,size:15,align:"center"}) also accepts "left"
-  or "right" and newline escapes.
+  or "right" and newline escapes. p.label(at,value,style) is an alias for p.text. Text also accepts
+  p.text(x,y,value). A trailing return p; is accepted.
 - p.angle(center,a,b,{color,radius:32,label}) draws the shorter arc.
 - p.function(x=>Math.sin(x),style) samples 513 values across the x domain.
   Nonfinite and out-of-range samples break the line.

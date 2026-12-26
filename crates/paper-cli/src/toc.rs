@@ -36,6 +36,7 @@ pub(crate) struct IndexJob {
 
 pub(crate) struct Toc {
     field: Composer,
+    document: bool,
     passages: BTreeMap<u64, Passage>,
     observed: Option<(u64, u64)>,
     entries: Vec<Entry>,
@@ -56,6 +57,7 @@ impl Toc {
     pub(crate) fn new(job: Option<IndexJob>) -> Self {
         Self {
             field: Composer::default(),
+            document: false,
             passages: BTreeMap::new(),
             observed: None,
             entries: Vec::new(),
@@ -71,6 +73,35 @@ impl Toc {
             job,
             failed: false,
         }
+    }
+
+    pub(crate) fn document(content: &Content, current: usize) -> Self {
+        let mut toc = Self::new(None);
+        toc.document = true;
+        toc.update_document(content);
+        toc.selected = current.min(toc.entries.len().saturating_sub(1));
+        toc
+    }
+
+    pub(crate) fn update_document(&mut self, content: &Content) {
+        let outline = content.response_outline().expect("Markdown draft");
+        self.passages.insert(
+            0,
+            Passage {
+                target: Target {
+                    sequence: 0,
+                    through: 0,
+                    heading: None,
+                },
+                revision: 0,
+                turn: None,
+                request: false,
+                title: String::new(),
+                title_heading: None,
+                headings: outline.headings,
+            },
+        );
+        self.filter();
     }
 
     pub(crate) fn collect(passages: &mut BTreeMap<u64, Passage>, transcript: &Transcript) {
@@ -183,7 +214,7 @@ impl Toc {
         let mut passages = self.passages.values().peekable();
         while let Some(first) = passages.next() {
             let mut headings = Vec::new();
-            let mut title_matches = matches(&first.title);
+            let mut title_matches = !self.document && matches(&first.title);
             let mut passage = first;
             loop {
                 headings.extend(
@@ -200,7 +231,11 @@ impl Toc {
                                 heading: Some(index),
                                 ..passage.target
                             },
-                            depth: usize::from(*level),
+                            depth: if self.document {
+                                2 * usize::from(level.saturating_sub(1))
+                            } else {
+                                usize::from(*level)
+                            },
                             request: false,
                             label: if label.is_empty() {
                                 "Heading".into()
@@ -223,7 +258,7 @@ impl Toc {
             if !title_matches {
                 headings.retain(|heading| matches(&heading.label));
             }
-            if title_matches || !headings.is_empty() {
+            if !self.document && (title_matches || !headings.is_empty()) {
                 self.entries.push(Entry {
                     target: Target {
                         heading: first.title_heading,
@@ -233,8 +268,8 @@ impl Toc {
                     depth: 0,
                     request: first.request,
                 });
-                self.entries.extend(headings);
             }
+            self.entries.extend(headings);
         }
         self.selected = previous
             .and_then(|(sequence, heading)| {
@@ -317,13 +352,13 @@ impl Toc {
     pub(crate) fn draw(
         &mut self,
         columns: u16,
+        width: u16,
         height: f32,
         theme: Theme,
         budget: usize,
         focused: bool,
         background: &[String],
     ) -> Vec<Draw> {
-        let width = Self::width(columns);
         self.left = columns - width;
         self.height = height;
         let panel_rows = height.floor() as usize;
@@ -365,7 +400,19 @@ impl Toc {
                 bounds: [left, 0.0, 0.12, height],
                 color: theme.rule,
             },
-            paint::text([x, 0.0], layout::elide("Overview", space), theme.ink, false),
+            paint::text(
+                [x, 0.0],
+                layout::elide(
+                    if self.document {
+                        "Document outline · Esc to return"
+                    } else {
+                        "Overview"
+                    },
+                    space,
+                ),
+                theme.ink,
+                false,
+            ),
         ];
         if height < 2.0 {
             return draws;
@@ -395,7 +442,12 @@ impl Toc {
             } else if self.failed {
                 "Earlier history unavailable".into()
             } else if self.field.draft.trim().is_empty() {
-                "No responses yet".into()
+                if self.document {
+                    "No headings yet"
+                } else {
+                    "No responses yet"
+                }
+                .into()
             } else {
                 "No matches".into()
             };

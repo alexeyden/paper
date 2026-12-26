@@ -3626,3 +3626,181 @@ subagents = "openai/helper"
     verify_pty_exit(terminal).await;
     stop(daemon).await;
 }
+
+#[tokio::test]
+async fn draft_pane_edits_scrolls_searches_and_resumes() {
+    cli_binary();
+    let env = Env::new();
+    let (url, requests) = mock(vec![
+        Response::Stream(tool("read", "fs_read", json!({"path":"docs/design notes.md"}))),
+        Response::Stream(tool("edit", "fs_edit", json!({
+            "path":"docs/design notes.md", "old_string":"# Proposal", "new_string":"# Revised proposal"
+        }))),
+        Response::Stream(choice(json!({"content":"Change summary"}), None) + &done("stop")),
+    ])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let id = m3::create(&env).await;
+    let attach = || {
+        let mut command = env.command(cli_binary());
+        command.args(["attach", id.as_str().unwrap()]);
+        pty::Pty::spawn(command, 120, 28)
+    };
+    let mut term = attach();
+    term.probe(b"").await;
+    term.until("prompt", |p| p.screen.text("chrome", "Write a prompt"))
+        .await;
+    term.send(b"/draft docs/design notes.md\r").await;
+    term.until("draft opened", |p| {
+        p.screen.text("sheet", "design notes.md")
+    })
+    .await;
+    // Veter clips both panes to the shared sheet element.
+    assert_eq!(term.screen.element("sheet").unwrap().clip[0], 120.);
+    let file = env.cwd.join("docs/design notes.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "");
+    let text = format!(
+        "# Proposal\n\n$y=x$\n\n{}Last paragraph",
+        (0..60)
+            .map(|i| format!("Paragraph {i:02}\n\n"))
+            .collect::<String>()
+    );
+    fs::write(&file, &text).unwrap();
+    term.until("external edit and equation", |p| {
+        p.screen.text("sheet", "Proposal") && p.screen.total_uploads > 0
+    })
+    .await;
+    term.send(b"/draft width 60\r").await;
+    term.until("split resized", |p| {
+        p.screen
+            .element("sheet")
+            .unwrap()
+            .commands
+            .iter()
+            .any(|d| matches!(d,pty::Draw::Text{text,at,..} if text=="Proposal" && at[0]<60.))
+    })
+    .await;
+    term.send(b"Revise the title\r").await;
+    term.until("chat alongside document", |p| {
+        p.screen.text("sheet", "Change summary") && p.screen.text("sheet", "Revised proposal")
+    })
+    .await;
+    let text = text.replace("# Proposal", "# Revised proposal");
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    let calls = requests.await.unwrap();
+    let system = calls[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("design notes.md") && system.contains("brief changelog"));
+    term.send(b"\x1b[Z\x1b[6~").await;
+    term.until("independent scroll", |p| {
+        !p.screen.text("sheet", "Revised proposal")
+            && p.screen.text("sheet", "Paragraph")
+            && p.screen.text("sheet", "Change summary")
+    })
+    .await;
+    let first = term
+        .screen
+        .element("sheet")
+        .unwrap()
+        .commands
+        .iter()
+        .find_map(|d| match d {
+            pty::Draw::Text { text, at, .. } if text.starts_with("Paragraph") && at[1] >= 2. => {
+                Some((text.clone(), at[1]))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let tmp = file.with_extension("tmp");
+    fs::write(
+        &tmp,
+        format!(
+            "{}{}",
+            "Extra text\n\n".repeat(12),
+            text.replace("Last paragraph", "End marker")
+                .replace("Paragraph 18", "Fresh edit")
+        ),
+    )
+    .unwrap();
+    fs::rename(tmp, &file).unwrap();
+    term.until("updated layout with the same reading position", |p| {
+        p.screen.text("sheet", "Fresh edit")
+            && p.screen.element("sheet").unwrap().commands.iter().any(|d| {
+                matches!(d, pty::Draw::Text { text, at, .. }
+                    if text == &first.0 && (at[1] - first.1).abs() < 0.01)
+            })
+    })
+    .await;
+    term.send(b"\x06End marker").await;
+    term.until("draft search", |p| {
+        p.screen.text("sheet", "Match 1 of 1") && p.screen.text("sheet", "End marker")
+    })
+    .await;
+
+    term.send(b"\x03\x14").await;
+    term.until("draft outline", |p| {
+        p.screen.text("sheet", "Document outline") && p.screen.text("sheet", "Revised proposal")
+    })
+    .await;
+    let revised = fs::read_to_string(&file)
+        .unwrap()
+        .replace("Paragraph 35", "## Design notes")
+        .replace("Paragraph 50", "### Final decision");
+    fs::write(&file, revised).unwrap();
+    term.until("live heading update", |p| {
+        p.screen.text("sheet", "Design notes") && p.screen.text("sheet", "Final decision")
+    })
+    .await;
+    term.send(b"decision\r").await;
+    term.until("outline jump", |p| {
+        p.screen.text("sheet", "Final decision")
+            && !p.screen.text("sheet", "Document outline")
+            && !p.screen.text("sheet", "Design notes")
+            && p.screen.text("sheet", "Change summary")
+    })
+    .await;
+    term.send(b"t").await;
+    term.until("reopened outline", |p| {
+        p.screen.text("sheet", "Document outline")
+    })
+    .await;
+    term.send(b"\x1b[<0;65;3M").await;
+    term.until("click first heading", |p| {
+        p.screen.text("sheet", "Revised proposal") && !p.screen.text("sheet", "Document outline")
+    })
+    .await;
+    term.send(b"\t\t\x1b[Z\x14").await;
+    term.until("backtab from chat sheet", |p| {
+        p.screen.text("sheet", "Document outline")
+    })
+    .await;
+    term.send(b"\x14\x07\x07\x1b[6~").await;
+    term.until("alternate focus shortcut", |p| {
+        !p.screen.text("sheet", "Revised proposal") && p.screen.text("sheet", "Paragraph")
+    })
+    .await;
+    term.send(b"\t/draft\r").await;
+    term.until("hidden", |p| {
+        !p.screen.text("sheet", "design notes.md") && p.screen.text("chrome", "Draft hidden")
+    })
+    .await;
+    term.send(b"/draft\r").await;
+    term.until("shown", |p| p.screen.text("sheet", "design notes.md"))
+        .await;
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    let mut term = attach();
+    term.probe(b"").await;
+    term.until("restored draft", |p| {
+        p.screen.text("sheet", "design notes.md") && p.screen.text("sheet", "Revised proposal")
+    })
+    .await;
+    term.send(b"/draft close\r").await;
+    term.until("closed", |p| {
+        p.screen.text("chrome", "Draft closed") && !p.screen.text("sheet", "design notes.md")
+    })
+    .await;
+    assert!(file.exists());
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    stop(daemon).await;
+}

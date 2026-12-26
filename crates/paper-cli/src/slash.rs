@@ -20,6 +20,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/agents", "[NAME]", "Find or message an agent"),
     ("/auth", "[ACTION]", "Manage ChatGPT sign-in"),
     ("/cron", "[ACTION]", "Manage scheduled actions"),
+    (
+        "/draft",
+        "[PATH|width N|close]",
+        "Open or toggle a Markdown draft",
+    ),
     ("/effort", "[LEVEL]", "Show or change reasoning effort"),
     ("/forget", "ID", "Delete a project note"),
     ("/goal", "[ACTION]", "Manage the session goal"),

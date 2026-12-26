@@ -15,6 +15,7 @@ use crate::{
     Selection,
 };
 use anyhow::{Context, Result};
+mod draft;
 mod links;
 mod sessions;
 use links::{LinkMenu, Operation, Target};
@@ -135,6 +136,11 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
     size_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
+        if app.setup.is_none() {
+            if let Err(e) = app.draft.attach(&paths.state, &app.transcript.session.0) {
+                app.set_command_notice(Some(format!("Draft: {e}")));
+            }
+        }
         if !bytes.is_empty() {
             if app.keys(
                 keys.feed(&bytes, false),
@@ -188,6 +194,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     _ = size_check.tick() => false,
                 }
             } => {
+                app.dirty |= app.draft.poll();
                 let size = Terminal::dimensions()?;
                 if signalled || size != dimensions {
                     dimensions = size;
@@ -639,6 +646,7 @@ struct SheetAction {
 }
 
 struct App {
+    draft: draft::DraftPane,
     transcript: Transcript,
     tasks: Tasks,
     schedule_count: usize,
@@ -705,6 +713,7 @@ impl App {
     fn new(transcript: Transcript, config: UiConfig, caps: Caps) -> Self {
         Self {
             transcript,
+            draft: draft::DraftPane::default(),
             tasks: Tasks::default(),
             schedule_count: 0,
             active_agents: Vec::new(),
@@ -1592,6 +1601,19 @@ impl App {
             self.set_command_notice(Some(message));
             return false;
         }
+        if draft.split_whitespace().next() == Some("/draft") {
+            match self
+                .draft
+                .command(draft[6..].trim(), Path::new(&self.transcript.cwd))
+            {
+                Ok(msg) => {
+                    self.composer.clear();
+                    self.set_command_notice(Some(msg));
+                }
+                Err(e) => self.set_command_notice(Some(format!("Draft: {e}"))),
+            }
+            return false;
+        }
         if self.local_command(&draft) {
             return false;
         }
@@ -2096,6 +2118,72 @@ impl App {
                 }
                 continue;
             }
+            if let Some(left) = self.draft.left {
+                match key {
+                    Key::Click(col, row) | Key::Wheel(_, col, row)
+                        if self.draft.outline.is_some()
+                            && col >= left
+                            && f64::from(row) < self.viewport.page() =>
+                    {
+                        self.draft.key(key);
+                        continue;
+                    }
+                    Key::Wheel(lines, col, row)
+                        if col >= left && f64::from(row) < self.viewport.page() =>
+                    {
+                        self.draft
+                            .scroll(self.draft.viewport.scroll() + f64::from(lines));
+                        continue;
+                    }
+                    Key::Click(col, row)
+                        if col >= left && f64::from(row) < self.viewport.page() =>
+                    {
+                        self.sheet_focus = false;
+                        self.draft.focused = true;
+                        if row == 0 {
+                            self.draft.toggle_outline();
+                        } else if self.draft.bar.is_some_and(|x| f32::from(col) + 0.5 >= x) {
+                            let v = &self.draft.viewport;
+                            self.draft.scroll(
+                                f64::from(row.saturating_sub(1)) / v.page().max(1.)
+                                    * (v.total() - v.page()),
+                            );
+                        } else if row > 0 {
+                            self.click(col, row);
+                            self.sheet_focus = false;
+                        }
+                        continue;
+                    }
+                    Key::Click(..) => self.draft.blur(),
+                    Key::BackTab | Key::Ctrl('g') => {
+                        let focus = !self.draft.focused;
+                        self.draft.blur();
+                        self.draft.focused = focus;
+                        self.sheet_focus = false;
+                        continue;
+                    }
+                    Key::Tab if self.draft.focused => {
+                        self.draft.blur();
+                        continue;
+                    }
+                    Key::Escape
+                        if self.draft.focused
+                            && self.draft.search.is_none()
+                            && self.draft.outline.is_none() =>
+                    {
+                        self.draft.blur();
+                        continue;
+                    }
+                    Key::Wheel(..) => {}
+                    Key::Ctrl('c')
+                        if self.draft.search.is_none() && self.draft.outline.is_none() => {}
+                    _ if self.draft.focused => {
+                        self.draft.key(key);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if self.slash_key(&key) {
                 self.dirty = already_dirty;
                 self.command_notice = None;
@@ -2168,6 +2256,7 @@ impl App {
         if let Some(live) = live {
             if self.connected
                 && self.sheet_visible()
+                && !self.draft.focused
                 && !self.sheet_focus
                 && !self.connecting
                 && self.search.is_none()
@@ -2405,7 +2494,9 @@ impl App {
             return;
         }
         self.sheet_focus = true;
-        if self.scrollbar_left.is_some_and(|left| x >= left) {
+        if self.draft.left.is_none_or(|left| col < left)
+            && self.scrollbar_left.is_some_and(|left| x >= left)
+        {
             self.scroll(
                 f64::from(y) / self.viewport.page()
                     * (self.viewport.total() - self.viewport.page()),
@@ -2522,10 +2613,22 @@ impl App {
         } else {
             Page::wide(cols, 0.0, self.caps.cell)
         };
+        self.draft.left = self
+            .draft
+            .config
+            .as_ref()
+            .filter(|cfg| cfg.visible && !self.toc_shown && cols >= 48 && rows >= 6)
+            .map(|cfg| {
+                cols - ((u32::from(cols) * u32::from(cfg.percent) / 100) as u16)
+                    .clamp(24, cols - 24)
+            });
+        if self.draft.left.is_none() {
+            self.draft.blur();
+        }
         let sheet_cols = if self.toc_shown {
             cols - Toc::width(cols)
         } else {
-            cols
+            self.draft.left.unwrap_or(cols)
         };
         let mut sheet_page = if sheet_cols == cols {
             page
@@ -2537,7 +2640,12 @@ impl App {
         let editor_width = if self.setup.is_some() {
             page.width - 2 * usize::from(page.width >= 3)
         } else {
-            prompt_column(sheet_page).1
+            prompt_column(if self.draft.left.is_some() {
+                page
+            } else {
+                sheet_page
+            })
+            .1
         };
         let (editor, caret) = self.composer.rows(editor_width);
         let editor_height = editor
@@ -2722,6 +2830,7 @@ impl App {
             }
             chrome.extend(toc.draw(
                 cols,
+                Toc::width(cols),
                 page.height,
                 self.theme,
                 budget,
@@ -2738,24 +2847,45 @@ impl App {
         let mut drawn = HashSet::new();
         let mut budget = ImageBudget::new(self.caps.images);
         let mut uploads = Vec::new();
-        let painted = paint::sheet(
+        let limit = self.caps.commands.saturating_mul(sheet_limit);
+        let mut image_id = |path: &str| {
+            let id = self.images.id(path, &prefix)?;
+            if !drawn.contains(&id) && !budget.admit(path, || true) {
+                return None;
+            }
+            if drawn.insert(id.clone()) {
+                uploads.push(path.to_owned());
+            }
+            Some(id)
+        };
+        let mut painted = paint::sheet(
             sheet_page,
             self.theme,
             &self.viewport,
             visible,
             Controls::Links(&self.visited_links),
-            self.caps.commands.saturating_mul(sheet_limit),
-            |path| {
-                let id = self.images.id(path, &prefix)?;
-                if !drawn.contains(&id) && !budget.admit(path, || true) {
-                    return None;
-                }
-                if drawn.insert(id.clone()) {
-                    uploads.push(path.to_owned());
-                }
-                Some(id)
+            if self.draft.left.is_some() {
+                limit / 2
+            } else {
+                limit
             },
+            &mut image_id,
         );
+        let mut draft_targets = Vec::new();
+        if let Some(left) = self.draft.left {
+            let right = Page::wide(cols - left, page.height, page.cell);
+            let doc = self.draft.paint(
+                right,
+                self.theme,
+                &self.images,
+                &self.visited_links,
+                limit.saturating_sub(painted.commands.len()),
+                &mut image_id,
+            );
+            painted.commands.extend(doc.commands);
+            painted.images.extend(doc.images);
+            draft_targets = doc.targets;
+        }
         self.scrollbar_left = painted.scrollbar_left;
         let mut seen = HashSet::new();
         let session_id = Path::new(&self.transcript.session.0);
@@ -2768,8 +2898,22 @@ impl App {
             let blocks = self.history.displaying(&self.transcript).blocks();
             let mut links = HashMap::new();
 
-            for target in painted.targets {
-                let Some(layout) = self.viewport.layout(target.index) else {
+            for (document, target) in painted
+                .targets
+                .into_iter()
+                .map(|t| (false, t))
+                .chain(draft_targets.into_iter().map(|t| (true, t)))
+            {
+                let (viewport, blocks, base) = if document {
+                    (
+                        &self.draft.viewport,
+                        self.draft.blocks.as_slice(),
+                        self.draft.config.as_ref().unwrap().path.parent().unwrap(),
+                    )
+                } else {
+                    (&self.viewport, blocks, Path::new(&self.transcript.cwd))
+                };
+                let Some(layout) = viewport.layout(target.index) else {
                     continue;
                 };
                 let (destination, public) = match target.action {
@@ -2781,7 +2925,9 @@ impl App {
                     }
                     layout::Action::Link(index) => {
                         // Each wrapped or styled fragment belongs to one Markdown link.
-                        let action = *links.entry((target.index, index)).or_insert(actions.len());
+                        let action = *links
+                            .entry((document, target.index, index))
+                            .or_insert(actions.len());
                         if let Some(existing) = actions.get_mut(action) {
                             existing.regions.push(target.bounds);
                             continue;
@@ -2796,10 +2942,26 @@ impl App {
                                     && !raw.chars().any(char::is_control)
                             })
                             .map(String::from);
-                        (Destination::Link(raw.clone()), jump)
+                        let raw = if document && jump.is_none() {
+                            url::Url::from_directory_path(base)
+                                .ok()
+                                .and_then(|b| b.join(raw).ok())
+                                .map(String::from)
+                                .unwrap_or_else(|| raw.clone())
+                        } else {
+                            raw.clone()
+                        };
+                        (Destination::Link(raw), jump)
                     }
                     layout::Action::Image(index) => {
                         let (path, _) = &layout.image_sizes[index];
+                        let resolved;
+                        let path = if document && !path.contains([':', '\0']) {
+                            resolved = base.join(path).to_string_lossy().into_owned();
+                            &resolved
+                        } else {
+                            path
+                        };
                         let Some(_) = self.images.id(path, &prefix) else {
                             continue;
                         };
@@ -2887,10 +3049,12 @@ impl App {
             .discard_extra(&mut packet, &chrome_name, chrome.len());
         // Veter clears an element's jump map on UpdateCommands. All sheet
         // batches share an origin and clip, so the first owns the entire map.
+        // The draft shares the sheet layer. Overview lives in chrome.
+        let clip_cols = if self.toc_shown { sheet_cols } else { cols };
         let updated = self.sheet.update(
             &mut packet,
             &sheet_name,
-            [f32::from(sheet_cols), page.height],
+            [f32::from(clip_cols), page.height],
             0,
             sheet,
             self.caps,
@@ -3415,7 +3579,12 @@ impl App {
         let panel_y = snap_row((unpadded_top - PROMPT_PANEL_PADDING).max(0.0), page.cell[1]);
         let edit_y = (panel_y + PROMPT_PANEL_TOP_INSET).min(unpadded_top);
         let edit_height = editor_height as f32;
-        let (edit_left, edit_width) = prompt_box(sheet_page);
+        let prompt_page = if self.draft.left.is_some() {
+            page
+        } else {
+            sheet_page
+        };
+        let (edit_left, edit_width) = prompt_box(prompt_page);
         let edit_span = edit_width as f32;
         let edit_right = edit_left + edit_span;
         let [pixel_x, pixel_y] = page.cell.map(|pixels| 1.0 / f32::from(pixels));
@@ -3432,6 +3601,13 @@ impl App {
             color: self.theme.background,
         }];
         commands.extend(paint::sheet_bottom_shadow(shadow_page, self.theme, gap));
+        if let Some(left) = self.draft.left {
+            let right = Page::wide((page.columns as u16) - left, shadow_page.height, page.cell);
+            commands.extend(
+                paint::sheet_bottom_shadow(right, self.theme, gap)
+                    .map(|d| paint::translated(d, left as f32, 0.)),
+            );
+        }
         commands.extend([
             Draw::Rect {
                 bounds: [0.0, panel_y, page.columns, f32::from(rows) - panel_y],
@@ -3459,7 +3635,7 @@ impl App {
                 color: self.theme.scrollbar,
             },
         ]);
-        let (edit_x, edit_width) = prompt_column(sheet_page);
+        let (edit_x, edit_width) = prompt_column(prompt_page);
         let (status_x, status_width) = prompt_column(page);
         let status = if !self.connected {
             if matches!(self.turn, Turn::Pending { .. }) {
@@ -3484,7 +3660,7 @@ impl App {
             }
         };
         self.palette.update(&self.composer, Screen::Session);
-        let hint = if self.sheet_focus || self.toc_focus {
+        let hint = if self.sheet_focus || self.toc_focus || self.draft.focused {
             None
         } else {
             self.palette.hint()
@@ -3569,6 +3745,11 @@ impl App {
                 ));
                 left.saturating_sub(2)
             };
+            let status = if self.draft.config.is_some() && self.draft.left.is_none() {
+                format!("Draft hidden · {status}")
+            } else {
+                status
+            };
             let status = if self.toc_shown {
                 format!("{status} · Tab Switch pane · Esc Close overview")
             } else {
@@ -3620,6 +3801,7 @@ impl App {
             }
         }
         if !self.sheet_focus
+            && !self.draft.focused
             && !self.toc_focus
             && self.turn.ack_deadline().is_none()
             && !self.connecting

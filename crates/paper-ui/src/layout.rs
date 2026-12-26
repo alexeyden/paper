@@ -144,6 +144,12 @@ pub(crate) enum Mode {
 }
 
 impl Layout {
+    pub fn heading_at(&self, row: f32) -> Option<usize> {
+        self.heading_rows
+            .partition_point(|&y| y <= row)
+            .checked_sub(1)
+    }
+
     pub fn build(
         block: &Block,
         open: bool,

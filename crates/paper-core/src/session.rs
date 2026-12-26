@@ -40,3 +40,35 @@ impl SessionMeta {
         }
     }
 }
+
+/// Shared by the interactive client and the turn worker. The Markdown itself
+/// lives in the workspace, never in the session settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Draft {
+    pub path: std::path::PathBuf,
+    pub visible: bool,
+    pub percent: u16,
+}
+
+impl Draft {
+    pub fn load(dir: &std::path::Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(dir.join("draft.json")) {
+            Ok(data) => {
+                let draft: Self = serde_json::from_slice(&data)?;
+                if !draft.path.is_absolute() || !(25..=75).contains(&draft.percent) {
+                    return Err(std::io::Error::other("invalid draft settings"));
+                }
+                Ok(Some(draft))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&file, self)?;
+        file.persist(dir.join("draft.json"))?;
+        Ok(())
+    }
+}

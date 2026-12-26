@@ -290,6 +290,30 @@ After an upgrade, restart with `paper daemon stop` and `paper daemon start`.
 Paper restores waiting questions on restart. Review any tool reported
 as having an unknown outcome before retrying it.
 
+## Drafting a document
+
+Use `/draft docs/design.md` to open a Markdown file beside the conversation.
+Paths are relative to the session directory and may contain spaces. Paper creates
+missing directories and an empty file. The preview accepts UTF-8 files up to 2 MiB.
+You can edit the file in another editor while Paper is open.
+
+Ask for revisions to have the model edit the file and summarize changes in chat.
+You can also discuss an idea before deciding whether to include it.
+Paper selects the active document at the start of each turn.
+
+- Scroll either pane with the mouse wheel. Click the document or press Shift+Tab or Ctrl+G
+  to focus it. Use arrows, Page Up/Down, Home/End or j/k and g/G.
+- Press `t` or Ctrl+T in the document, or click its header, to open the outline.
+  Type to filter headings. Use arrows and Enter or click a heading to jump.
+  Esc returns without jumping. Ctrl+T in chat still opens Overview.
+- Press Ctrl+F in the document to search. Enter advances and Up goes back.
+  Esc exits search. Tab or Esc returns to the prompt.
+- Use `/draft width 60` to give the document 60% of the screen (25–75).
+  Both panes need at least 24 columns. Overview temporarily replaces the draft.
+- Use `/draft` to hide or show the preview. Editing stays active while hidden.
+  Paper remembers the file, visibility and split for this session.
+- Use `/draft close` to stop drafting. The file stays on disk.
+
 ## Drawing in the sheet
 
 ### ASCII diagrams

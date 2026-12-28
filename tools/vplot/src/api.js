@@ -91,8 +91,16 @@
       return unit*(ratio<=1 ? 1 : ratio<=2 ? 2 : ratio<=5 ? 5 : 10);
     };
     const xStep=autoStep(xmin,xmax),yStep=autoStep(ymin,ymax);
+    const tickOptions=value=>{
+      if(value==null) value={};
+      if(typeof value==="number") value={step:value};
+      if(typeof value!=="object" || Array.isArray(value))
+        throw Error("expected a tick step or options object");
+      const {step,xStep:dx=step ?? xStep,yStep:dy=step ?? yStep,xLabel,yLabel}=value;
+      return {dx,dy,xLabel,yLabel};
+    };
     const ticks=(lo,hi,step,fn)=>{
-      if(!(step>0 && (hi-lo)/step<=128)) throw Error("invalid tick spacing");
+      if(!(Number.isFinite(step) && step>0 && (hi-lo)/step<=128)) throw Error("invalid tick spacing");
       const first=Math.ceil(lo/step),last=Math.floor(hi/step);
       if(!Number.isFinite(first) || !Number.isFinite(last)) throw Error("invalid tick spacing");
       const count=Math.min(129,last-first+1);
@@ -107,22 +115,27 @@
         if(Array.isArray(at)) label(map(at),value,o);
         else label(map([at,value]),arguments[2],arguments[3]);
       },
-      grid(step){
+      grid(options){
+        const {dx,dy}=tickOptions(options);
         const o={color:"muted",width:1,opacity:.22};
-        ticks(xmin,xmax,step ?? xStep,x=>p.line([x,ymin],[x,ymax],o));
-        ticks(ymin,ymax,step ?? yStep,y=>p.line([xmin,y],[xmax,y],o));
+        ticks(xmin,xmax,dx,x=>p.line([x,ymin],[x,ymax],o));
+        ticks(ymin,ymax,dy,y=>p.line([xmin,y],[xmax,y],o));
       },
-      axes(step){
+      axes(options){
+        const {dx,dy,xLabel,yLabel}=tickOptions(options);
         const o={color:"muted",width:1.5,size:12};
         p.line([xmin,y0],[xmax,y0],o);p.line([x0,ymin],[x0,ymax],o);
-        ticks(xmin,xmax,step ?? xStep,x=>{
+        ticks(xmin,xmax,dx,x=>{
           const [a,b]=map([x,y0]);stroke([[a,b-3],[a,b+3]],o);
           label([a+(x===x0 ? -10 : 0),b+15],x,o);
         });
-        ticks(ymin,ymax,step ?? yStep,y=>{
+        ticks(ymin,ymax,dy,y=>{
           const [a,b]=map([x0,y]);stroke([[a-3,b],[a+3,b]],o);
           if(y!==y0)label([a-8,b],y,{...o,align:"right"});
         });
+        // Keep titles in the canvas margins even when zero lies inside the plot.
+        if(xLabel!=null) label([w/2,h-10],xLabel,{size:13});
+        if(yLabel!=null) label([map([xmin,ymax])[0],15],yLabel,{size:13,align:"left"});
       },
       point(at,{color="ink",radius=4,label:name,offset=[0,-16]}={}){
         const [x,y]=map(at);

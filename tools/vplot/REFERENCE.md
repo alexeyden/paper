@@ -24,7 +24,13 @@ p.angle([0,0],t[0],r[0],{label:"45°"});
   Positive angles turn counterclockwise.
 - p.grid(), p.axes() choose tick spacing independently for each axis.
   Pass a positive numeric step to use the same spacing on both axes,
-  with at most 128 intervals per axis.
+  with at most 128 intervals per axis. Both methods also accept an
+  options object with step, xStep and yStep. Per-axis steps override step.
+  Omitted steps use automatic spacing. Pass the same options to both
+  methods to align grid lines and ticks.
+- p.axes({xLabel:"Time (s)",yLabel:"Speed (m/s)",xStep:2,yStep:5})
+  places the x title below the plot and the y title above it, horizontally.
+  Either title can be omitted.
 - p.line(a,b,style), p.arrow(a,b,style), p.polyline(points,style). A line
   style can include dash:[on,off].
   Optional style defaults to {color:"ink",width:2,opacity:1}.

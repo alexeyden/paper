@@ -127,3 +127,38 @@ return p;
     assert!(svg.matches("stroke=\"#").count() > 20);
     assert!(svg.contains("array point") && svg.contains("numeric point"));
 }
+
+#[test]
+fn labeled_axes_and_independent_grid_steps() {
+    let source = r#"
+const p=plot({width:720,height:320,x:[-6,7],y:[0,6],equalAspect:false});
+p.grid();p.axes({xLabel:"EV relative to base",yLabel:"Probability per step, %"});
+p.function(x=>4.433*Math.exp(-x*x/18),{color:"gray"});
+"#;
+    assert_eq!(validate(source, true)["warnings"], serde_json::json!([]));
+    let svg = run(source, &["--format", "svg"]);
+    let svg = String::from_utf8(svg.stdout).unwrap();
+    assert!(svg.contains("EV relative to base"));
+    assert!(svg.contains("Probability per step, %"));
+
+    let render = |options: &str| {
+        let js = format!("const p=plot({{x:[0,8],y:[0,8]}});p.grid({options});p.axes({options});");
+        let output = run(&js, &["--format", "svg"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(render(""), render("{}"));
+    assert_eq!(render("2"), render("{step:2}"));
+    let mixed = render("{xStep:2,yStep:4}");
+    assert_eq!(mixed, render("{step:2,yStep:4}"));
+    // Five x ticks, three y ticks, one shared origin. Eight grid lines.
+    assert_eq!(mixed.matches("<text ").count(), 7);
+    assert_eq!(mixed.matches("stroke=\"#").count(), 8 + 2 + 8);
+    for js in [
+        "plot().grid({xStep:0})",
+        "plot().axes({yStep:0.001})",
+        "plot().axes(Infinity)",
+    ] {
+        validate(js, false);
+    }
+}

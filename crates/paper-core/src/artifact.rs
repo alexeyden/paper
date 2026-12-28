@@ -25,3 +25,25 @@ pub fn local_image_path(destination: &str) -> Option<String> {
     let path = String::from_utf8(decoded).ok()?;
     (!path.is_empty() && !path.starts_with("//") && !path.contains([':', '\0'])).then_some(path)
 }
+
+pub const PLOT_LIMIT: usize = 64 * 1024;
+
+/// Only session-local IDs can select a script. Never interpret a URL as a path.
+pub fn plot_path(id: &str) -> Option<String> {
+    let digest = id.strip_prefix("plot_")?;
+    (digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("artifacts/{id}"))
+}
+
+pub fn read_plot(session: &std::path::Path, id: &str) -> std::io::Result<String> {
+    use std::io::{Error, Read};
+    let path = plot_path(id).ok_or_else(|| Error::other("invalid vplot ID"))?;
+    let mut source = String::new();
+    std::fs::File::open(session.join(path))?
+        .take(PLOT_LIMIT as u64 + 1)
+        .read_to_string(&mut source)?;
+    if source.len() > PLOT_LIMIT {
+        return Err(Error::other("plot exceeds 64 KiB"));
+    }
+    Ok(source)
+}

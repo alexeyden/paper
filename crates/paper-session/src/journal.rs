@@ -271,26 +271,37 @@ impl JournalReader {
         let mut copied_artifacts = false;
         while fork.seq < through {
             for mut record in self.page(fork.seq, through, LEGACY_RECORD_BYTES)? {
-                if let Event::ImageArtifact { path, .. } = &record.event {
-                    if let Some(path) = paper_core::artifact::relative_path(path) {
-                        let source = self.path.parent().expect("journal directory").join(path);
-                        let destination = fork.directory().join(path);
-                        if !copied_artifacts {
-                            DirBuilder::new()
-                                .mode(0o700)
-                                .recursive(true)
-                                .create(fork.directory().join("artifacts"))?;
-                            copied_artifacts = true;
-                        }
-                        match std::fs::hard_link(source, destination) {
-                            Ok(()) => {}
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
-                                ) => {}
-                            Err(error) => return Err(error),
-                        }
+                let artifact = match &record.event {
+                    Event::ImageArtifact { path, .. } => {
+                        paper_core::artifact::relative_path(path).map(str::to_owned)
+                    }
+                    Event::ToolCompleted { name, result, .. } if name == "vplot" && result.ok => {
+                        result
+                            .data
+                            .as_ref()
+                            .and_then(|d| d["id"].as_str())
+                            .and_then(paper_core::artifact::plot_path)
+                    }
+                    _ => None,
+                };
+                if let Some(path) = artifact.as_deref() {
+                    let source = self.path.parent().expect("journal directory").join(path);
+                    let destination = fork.directory().join(path);
+                    if !copied_artifacts {
+                        DirBuilder::new()
+                            .mode(0o700)
+                            .recursive(true)
+                            .create(fork.directory().join("artifacts"))?;
+                        copied_artifacts = true;
+                    }
+                    match std::fs::hard_link(source, destination) {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                            ) => {}
+                        Err(error) => return Err(error),
                     }
                 }
                 record.session_id = id.clone();

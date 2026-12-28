@@ -3112,8 +3112,7 @@ async fn mermaid_sheet_renders_once_and_publishes_the_uploaded_image() {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[tokio::test]
-async fn vplot_sheet_renders_once_and_publishes_the_uploaded_image() {
+fn ensure_vplot() {
     if installed_bin_dir().is_none() {
         let target = cli_binary().parent().unwrap();
         let mut build = std::process::Command::new(env!("CARGO"));
@@ -3126,6 +3125,15 @@ async fn vplot_sheet_renders_once_and_publishes_the_uploaded_image() {
         }
         assert!(build.status().unwrap().success());
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn vplot_sheet_renders_once_and_publishes_the_uploaded_image() {
+    ensure_vplot();
     check_diagram("vplot", "canvas(200,40).fillRect(0,0,20,20)", "fillRect").await;
 }
 
@@ -3800,6 +3808,84 @@ async fn draft_pane_edits_scrolls_searches_and_resumes() {
     })
     .await;
     assert!(file.exists());
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    stop(daemon).await;
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn vplot_tool_retries_and_publishes_portable_draft_and_fork() {
+    ensure_vplot();
+    let env = Env::new();
+    let source = "const p=plot();p.axes();p.function(x=>x);";
+    let link = "![Plot](vplot:plot_fcd4da7c99386b83)";
+    let (url, requests) = mock(vec![
+        Response::Stream(tool(
+            "invalid",
+            "vplot",
+            json!({"source":"plot().axes(-1)"}),
+        )),
+        Response::Stream(tool("fixed", "vplot", json!({"source":source}))),
+        Response::Stream(tool(
+            "write",
+            "fs_write",
+            json!({"path":"plot.md","content":format!("# Chart\n\n{link}\n")}),
+        )),
+        Response::Stream(choice(json!({"content":link}), None) + &done("stop")),
+    ])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let id = m3::create(&env).await;
+    let open = |id: &str| {
+        let mut cmd = env.command(cli_binary());
+        cmd.args(["attach", id]);
+        pty::Pty::spawn(cmd, 120, 36)
+    };
+    let mut term = open(id.as_str().unwrap());
+    term.probe(b"").await;
+    term.until("ready", |p| p.screen.text("chrome", "Write a prompt"))
+        .await;
+    term.send(b"/draft plot.md\r").await;
+    term.until("draft", |p| p.screen.text("sheet", "plot.md"))
+        .await;
+    term.send(b"Draw a line\r").await;
+    term.until("both previews", |p| p.screen.total_uploads >= 2)
+        .await;
+    let calls = requests.await.unwrap();
+    assert!(calls[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "vplot"));
+    let failure = result(&calls[1], "invalid");
+    assert_eq!(failure["error"]["code"], "invalid_plot");
+    assert!(failure["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("invalid tick spacing"));
+    assert_eq!(result(&calls[2], "fixed")["data"]["markdown"], link);
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("plot.md")).unwrap(),
+        format!("# Chart\n\n```vplot\n{source}\n```\n")
+    );
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    let end = m3::wait_for(&env, &id, |r| matches!(r.event, Event::TurnCompleted(_))).await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    let fork = rpc
+        .call(
+            "session.fork",
+            json!({"source_id":id,"through_seq":end.seq}),
+        )
+        .await;
+    let mut term = open(fork["result"]["session_id"].as_str().unwrap());
+    term.probe(b"").await;
+    term.until("fork renders stored script", |p| p.screen.total_uploads > 0)
+        .await;
     term.send(b"\x03\x03").await;
     verify_pty_exit(term).await;
     stop(daemon).await;

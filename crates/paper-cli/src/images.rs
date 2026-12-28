@@ -1,6 +1,7 @@
 use image::{codecs::webp::WebPEncoder, imageops::FilterType, ImageEncoder, ImageReader, Limits};
 use paper_core::artifact::{
-    local_image_path, relative_path, IMAGE_LIMIT as FILE_LIMIT, IMAGE_SIDE_LIMIT, URL_PREFIX,
+    local_image_path, read_plot, relative_path, IMAGE_LIMIT as FILE_LIMIT, IMAGE_SIDE_LIMIT,
+    URL_PREFIX,
 };
 use paper_ui::{
     layout::{diagram_source, Diagram},
@@ -153,19 +154,29 @@ impl Images {
         cwd: &Path,
         session: Option<&Path>,
     ) -> Option<std::path::PathBuf> {
-        if diagram_source(path).is_some() {
+        if diagram_source(path).is_some() || path.starts_with("vplot:") {
             return Some(self.entries.get(path)?.preview.as_ref()?.to_path_buf());
         }
         image_path(path, cwd, session)
     }
 
-    pub fn request(&mut self, path: &str, cwd: &Path, session: Option<&Path>, caps: Caps) -> bool {
+    pub fn request(
+        &mut self,
+        path: &str,
+        cwd: &Path,
+        session: Option<&Path>,
+        caps: Caps,
+        dark: bool,
+    ) -> bool {
         let mut previous = None;
         let mut has_asset = false;
         if let Some(entry) = self.entries.get_mut(path) {
             entry.seen = self.frame;
             has_asset = entry.asset.is_some();
-            if diagram_source(path).is_some() || entry.checked.elapsed() < RECHECK {
+            if diagram_source(path).is_some()
+                || path.starts_with("vplot:")
+                || entry.checked.elapsed() < RECHECK
+            {
                 return has_asset;
             }
             previous = entry.version;
@@ -180,11 +191,30 @@ impl Images {
         {
             return has_asset;
         }
-        if diagram_source(path).is_some() {
+        if diagram_source(path).is_some() || path.starts_with("vplot:") {
+            let session = session.map(Path::to_owned);
             self.pending.insert(path.into());
             let key = path.to_owned();
             self.jobs.spawn(async move {
-                let (kind, source, dark) = diagram_source(&key).unwrap();
+                let stored;
+                let (kind, source, dark) = if let Some(id) = key.strip_prefix("vplot:") {
+                    let id = id.to_owned();
+                    let source = tokio::task::spawn_blocking(move || {
+                        read_plot(session.as_deref()?, &id).ok()
+                    })
+                    .await;
+                    let Ok(Some(source)) = source else {
+                        return (
+                            key,
+                            ReadResult::DiagramFailed("Unknown vplot ID".into()),
+                            None,
+                        );
+                    };
+                    stored = source;
+                    (Diagram::Vplot, stored.as_str(), dark)
+                } else {
+                    diagram_source(&key).unwrap()
+                };
                 let preview = match crate::diagrams::render(kind, source, dark).await {
                     Ok(preview) => preview,
                     Err(error) => return (key, ReadResult::DiagramFailed(error.to_string()), None),

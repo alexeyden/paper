@@ -1329,6 +1329,7 @@ impl App {
 
     fn show_operation(&mut self, method: &str, value: Value) {
         if method == "config.set" && value["key"] == "ui.theme" {
+            self.reset_images = true;
             self.theme = match value["value"].as_str() {
                 Some("dark") => Theme::DARK,
                 Some("light") => Theme::LIGHT,
@@ -3002,6 +3003,7 @@ impl App {
                         Path::new(&self.transcript.cwd),
                         session_dir.as_deref(),
                         self.caps,
+                        self.theme == Theme::DARK,
                     )
                 });
             }

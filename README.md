@@ -42,13 +42,20 @@ Use matching Paper and Veter builds. Veter opens HTTP(S) links in your desktop b
 
 Ask for a fenced `ascii` block to trace aligned boxes, arrows, and timing diagrams. Paper paints these directly in Veter. See the [drawing syntax and example](docs/help.md#drawing-in-the-sheet).
 
-For graphs, geometry, and transformations, ask for a fenced `vplot` block.
-Paper automatically renders completed scripts that come into view, including
-in saved sessions. The installed [vplot](tools/vplot) helper runs in a separate
-process with a Linux seccomp filter on x86-64 and arm64. Paper looks beside
-its own executable for the helper. Scripts over 64 KiB, failed renders, and
-systems without the helper or sandbox show the source. Click the PNG to open
-it or use Ctrl+F to search its JavaScript. See the [drawing API](tools/vplot/REFERENCE.md).
+For graphs, geometry, and transformations, ask the model to use the `vplot`
+tool. It validates JavaScript and returns diagnostics for the model to correct.
+On success it returns a Markdown image link and any layout warnings. Paper
+keeps the validated source in session artifacts, including in forks, and
+renders the preview in the current theme. Click a preview to open the PNG.
+
+When the model uses `fs.write` or `fs.edit` on the active draft, Paper expands
+standalone plot links into fenced `vplot` blocks. These blocks work outside the
+original session. Direct fenced blocks still render in chat and saved sessions.
+If a fenced block fails to render, its source stays visible.
+
+The [vplot](tools/vplot) helper must be installed beside both `paper` and
+`paperd`. It runs in a separate process with a Linux seccomp filter on x86-64
+and arm64. Scripts are limited to 64 KiB. See the [drawing API](tools/vplot/REFERENCE.md).
 
 Paper renders fenced `mermaid` blocks in assistant replies locally with [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer). Click a diagram or use a Veter jump label to open its PNG. Ctrl+F searches the original source. Incomplete fences, diagrams over 16 KiB, and render failures stay visible as code. Some Mermaid syntax and styling can differ from the official renderer. Headless output and saved transcripts retain the original Markdown.
 

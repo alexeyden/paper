@@ -21,6 +21,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("fs.grep", "Find a case-sensitive literal in UTF-8 files. Results are grouped by file with full lines. Paths are relative to the base. Binary files and symlinks are skipped.", json!({"path":path,"query":string}), &["query"]),
         ("web.fetch", "Fetch an HTTP(S) document and return readable Markdown and its final URL.", json!({"url":string}), &["url"]),
         ("web.search", "Search the configured web backend and return titles, snippets and URLs.", json!({"query":string}), &["query"]),
+        ("vplot", "Validate one JavaScript plot in the sandbox. Send raw JavaScript without fences. Fix errors and retry, then copy the returned markdown into your reply or active draft.", json!({"source":string}), &["source"]),
         ("fs.write", "Write a UTF-8 file atomically.", json!({"path":path,"content":string}), &["path","content"]),
         ("fs.edit", "Replace a unique exact string in a UTF-8 file.", json!({"path":path,"old_string":string,"new_string":string}), &["path","old_string","new_string"]),
         ("ask_user", "Ask one to three questions. Optionally supply an absolute RFC 3339 deadline.", json!({"deadline":string,"questions":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object","properties":{"prompt":string,"kind":{"type":"string","enum":["single_choice","multi_select","free_text"]},"choices":{"type":"array","items":string}},"required":["prompt","kind"],"additionalProperties":false}}}), &["questions"]),

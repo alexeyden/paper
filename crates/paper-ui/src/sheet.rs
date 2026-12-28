@@ -152,6 +152,7 @@ pub struct ToolEntry {
 fn display_name(name: &str) -> &str {
     match name {
         "fs.read" => "Read",
+        "vplot" => "Validate plot",
         "fs.write" => "Write",
         "fs.edit" => "Edit",
         "fs.list" => "List",

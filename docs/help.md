@@ -316,6 +316,12 @@ Paper selects the active document at the start of each turn.
 
 ## Drawing in the sheet
 
+Ask the model to use the `vplot` tool for graphs and illustrations. Paper
+checks the script before returning an image link. The model can correct
+errors and retry. Plot links belong to the session. In an active draft, have
+the model put each link on its own line using the file tools. Paper saves the
+editable JavaScript in the document so you can move it to another session.
+
 ### ASCII diagrams
 
 Ask for a fenced `ascii` block. Paper traces connected strokes directly in

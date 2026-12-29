@@ -1123,6 +1123,30 @@ impl Connection {
                 let Lookup { session_id } = params(request.params)?;
                 forward(&state.session(&session_id)?, Command::Delete).await
             }
+            "session.export" => {
+                let Export {
+                    session_id,
+                    path,
+                    include_draft,
+                } = params(request.params)?;
+                let meta = state.resolve(&session_id.0)?;
+                forward(&state.session(&meta.id)?, |reply| Command::Export {
+                    path,
+                    include_draft,
+                    reply,
+                })
+                .await
+            }
+            "session.import" => {
+                let Import { path, cwd, name } = params(request.params)?;
+                let state = Arc::clone(state);
+                tokio::task::spawn_blocking(move || {
+                    crate::archive::import(&path, &cwd, name, &state.state_dir, &state.catalog)
+                        .map_err(|e| storage_error(format!("{e:#}")))
+                })
+                .await
+                .map_err(storage_error)?
+            }
             "session.fork" => {
                 let Fork {
                     source_id,
@@ -1859,6 +1883,21 @@ struct CreateOrResume {
     provider: Option<String>,
     auth: Option<AuthMode>,
     account: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Export {
+    session_id: SessionId,
+    path: PathBuf,
+    #[serde(default)]
+    include_draft: bool,
+}
+
+#[derive(Deserialize)]
+struct Import {
+    path: PathBuf,
+    cwd: PathBuf,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]

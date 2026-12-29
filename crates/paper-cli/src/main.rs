@@ -132,6 +132,27 @@ enum Operation {
         #[arg(long, default_value_t = 7)]
         days: u64,
     },
+    /// Save a portable session archive. Treat it as sensitive.
+    Export {
+        session: String,
+        /// Destination file (defaults to SESSION_ID.paper).
+        file: Option<PathBuf>,
+        #[arg(short, long, conflicts_with = "file")]
+        output: Option<PathBuf>,
+        /// Include a snapshot of the active Markdown draft.
+        #[arg(long)]
+        include_draft: bool,
+    },
+    /// Restore a trusted archive as a new session and print its ID.
+    Import {
+        file: PathBuf,
+        /// Working directory on this machine.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Override the original session name.
+        #[arg(long)]
+        name: Option<String>,
+    },
     Fork {
         session: String,
         #[arg(long)]

@@ -79,6 +79,11 @@ pub(crate) enum Command {
     },
     Close(Reply),
     Delete(Reply),
+    Export {
+        path: PathBuf,
+        include_draft: bool,
+        reply: Reply,
+    },
     Fork {
         through: u64,
         state: PathBuf,
@@ -702,6 +707,21 @@ impl Session {
                     let result = self.cancel_waiting().and_then(|_| self.archive(true));
                     let _ = reply.send(result.map(|()| json!(self.stored.meta)));
                 }
+            }
+            Command::Export {
+                path,
+                include_draft,
+                reply,
+            } => {
+                let reader = self.stored.journal.reader();
+                let dir = self.stored.journal.directory().to_owned();
+                let meta = self.stored.meta.clone();
+                background.spawn_blocking(move || {
+                    let result = crate::archive::export(&reader, &dir, &meta, &path, include_draft)
+                        .map(|_| json!({"path":path}))
+                        .map_err(|e| storage_error(format!("{e:#}")));
+                    let _ = reply.send(result);
+                });
             }
             Command::Fork {
                 through,
@@ -1953,36 +1973,55 @@ impl Session {
                 source_id,
                 through_seq: through,
             };
-            let record = fork
-                .journal
-                .append(None, Event::SessionForked(provenance))?;
-            fork.record(&record)?;
-            let record = fork
-                .journal
-                .append(None, Event::SessionArchive { archived: false })?;
-            fork.record(&record)?;
-            let record = fork.journal.append(
-                None,
-                Event::SessionMetadata {
-                    name: id.0.clone(),
-                    provider: fork.meta.provider.clone(),
-                },
-            )?;
-            fork.record(&record)?;
-            fork.recover("This fork ends inside the original turn.", false)?;
-            fork.interrupt_monitors()?;
-            fork.journal.sync()?;
-            fork.write_memory()?;
-            std::fs::File::open(fork.journal.directory())?.sync_all()?;
-            let sessions = state.join("sessions");
-            std::fs::rename(fork.journal.directory(), sessions.join(&id.0))?;
-            std::fs::File::open(&sessions)?.sync_all()?;
-            let mut fork = Stored::load(state, id.clone(), None)?;
-            fork.index(&mut catalog.lock().expect("catalog"))?;
-            Ok::<_, std::io::Error>(json!({"session_id":id, "metadata":fork.meta}))
+            Self::publish_copy(
+                fork,
+                provenance,
+                id.0.clone(),
+                state,
+                catalog,
+                "This fork ends inside the original turn.",
+            )
         })();
         let _ = std::fs::remove_dir_all(staging);
         result.map_err(storage_error)
+    }
+
+    pub(crate) fn publish_copy(
+        mut fork: Stored,
+        provenance: Provenance,
+        name: String,
+        state: &Path,
+        catalog: &Mutex<Catalog>,
+        reason: &str,
+    ) -> std::io::Result<Value> {
+        let id = fork.meta.id.clone();
+        let record = fork
+            .journal
+            .append(None, Event::SessionForked(provenance))?;
+        fork.record(&record)?;
+        let record = fork
+            .journal
+            .append(None, Event::SessionArchive { archived: false })?;
+        fork.record(&record)?;
+        let record = fork.journal.append(
+            None,
+            Event::SessionMetadata {
+                name,
+                provider: fork.meta.provider.clone(),
+            },
+        )?;
+        fork.record(&record)?;
+        fork.recover(reason, false)?;
+        fork.interrupt_monitors()?;
+        fork.journal.sync()?;
+        fork.write_memory()?;
+        std::fs::File::open(fork.journal.directory())?.sync_all()?;
+        let sessions = state.join("sessions");
+        std::fs::rename(fork.journal.directory(), sessions.join(&id.0))?;
+        std::fs::File::open(&sessions)?.sync_all()?;
+        let mut fork = Stored::load(state, id.clone(), None)?;
+        fork.index(&mut catalog.lock().expect("catalog"))?;
+        Ok::<_, std::io::Error>(json!({"session_id":id, "metadata":fork.meta}))
     }
 
     fn schedule_count(&self) -> Result<usize, RpcError> {

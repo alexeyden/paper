@@ -9,6 +9,7 @@ mod vplot;
 
 pub mod server;
 
+mod archive;
 mod artifacts;
 mod monitor;
 mod notes;

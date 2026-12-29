@@ -3993,3 +3993,29 @@ async fn session_notes_edit_export_switch_and_resume() {
     verify_pty_exit(term).await;
     stop(daemon).await;
 }
+
+#[tokio::test]
+async fn portable_archive_slash_commands() {
+    cli_binary();
+    let env = Env::new();
+    let daemon = env.daemon("http://127.0.0.1:1").await;
+    let id = m3::create(&env).await;
+    let mut command = env.command(cli_binary());
+    command.args(["attach", id.as_str().unwrap()]);
+    let mut term = pty::Pty::spawn(command, 120, 32);
+    term.probe(b"").await;
+    term.until("ready", |p| p.screen.text("chrome", "Write a prompt"))
+        .await;
+    term.send(b"/export my session.paper\r").await;
+    term.until("export confirmation", |p| {
+        p.screen.text("chrome", "Exported to")
+    })
+    .await;
+    assert!(env.cwd.join("my session.paper").is_file());
+    term.send(b"/import my session.paper\r").await;
+    term.until("resume hint", |p| p.screen.text("chrome", "/resume "))
+        .await;
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    stop(daemon).await;
+}

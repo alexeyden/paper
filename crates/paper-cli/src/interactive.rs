@@ -1329,6 +1329,17 @@ impl App {
     }
 
     fn show_operation(&mut self, method: &str, value: Value) {
+        if method == "session.export" {
+            self.notice = Some(format!("Exported to {}", str_field(&value, "path")));
+            return;
+        }
+        if method == "session.import" {
+            self.notice = Some(format!(
+                "Imported · /resume {}",
+                str_field(&value["metadata"], "name")
+            ));
+            return;
+        }
         if method == "config.set" && value["key"] == "ui.theme" {
             self.reset_images = true;
             self.theme = match value["value"].as_str() {
@@ -1601,6 +1612,42 @@ impl App {
         let draft = self.composer.draft.trim().to_owned();
         if let Err(message) = slash::validate(&draft, Screen::Session) {
             self.set_command_notice(Some(message));
+            return false;
+        }
+        if let Some(command @ ("/export" | "/import")) = draft.split_whitespace().next() {
+            let arg = draft[command.len()..].trim();
+            let export = command == "/export";
+            let include = export && arg.split_whitespace().next() == Some("--include-draft");
+            let file = if include {
+                arg["--include-draft".len()..].trim()
+            } else {
+                arg
+            };
+            if file.is_empty() {
+                self.set_command_notice(Some(format!("Use {command} FILE")));
+                return false;
+            }
+            let cwd = Path::new(&self.transcript.cwd);
+            let path = cwd.join(file);
+            let (method, args) = if export {
+                (
+                    "session.export",
+                    json!({"path":path,"include_draft":include}),
+                )
+            } else {
+                ("session.import", json!({"path":path,"cwd":cwd}))
+            };
+            if self.dispatch(live, Command::Operation { method, args }) {
+                self.composer.clear();
+                self.set_command_notice(Some(
+                    if export {
+                        "Exporting session…"
+                    } else {
+                        "Importing session…"
+                    }
+                    .into(),
+                ));
+            }
             return false;
         }
         if let Some(command @ ("/draft" | "/notes")) = draft.split_whitespace().next() {

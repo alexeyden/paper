@@ -78,6 +78,16 @@ impl Journal {
         Ok(record)
     }
 
+    pub fn import_record(&mut self, mut record: Record) -> io::Result<()> {
+        if record.v != 1 || record.seq != self.seq + 1 {
+            return Err(io::Error::other(
+                "Invalid archive journal sequence or version",
+            ));
+        }
+        record.session_id = self.id.clone();
+        self.write_record_with_limit(&record, LEGACY_RECORD_BYTES)
+    }
+
     fn write_record(&mut self, record: &Record) -> io::Result<()> {
         self.write_record_with_limit(record, MAX_RECORD_BYTES)
     }
@@ -271,19 +281,7 @@ impl JournalReader {
         let mut copied_artifacts = false;
         while fork.seq < through {
             for mut record in self.page(fork.seq, through, LEGACY_RECORD_BYTES)? {
-                let artifact = match &record.event {
-                    Event::ImageArtifact { path, .. } => {
-                        paper_core::artifact::relative_path(path).map(str::to_owned)
-                    }
-                    Event::ToolCompleted { name, result, .. } if name == "vplot" && result.ok => {
-                        result
-                            .data
-                            .as_ref()
-                            .and_then(|d| d["id"].as_str())
-                            .and_then(paper_core::artifact::plot_path)
-                    }
-                    _ => None,
-                };
+                let artifact = artifact_path(&record);
                 if let Some(path) = artifact.as_deref() {
                     let source = self.path.parent().expect("journal directory").join(path);
                     let destination = fork.directory().join(path);
@@ -356,6 +354,21 @@ impl JournalReader {
             offset += size as u64;
         }
         Ok(records)
+    }
+}
+
+/// Files referenced by journal events, shared by forks and portable snapshots.
+pub fn artifact_path(record: &Record) -> Option<String> {
+    match &record.event {
+        Event::ImageArtifact { path, .. } => {
+            paper_core::artifact::relative_path(path).map(str::to_owned)
+        }
+        Event::ToolCompleted { name, result, .. } if name == "vplot" && result.ok => result
+            .data
+            .as_ref()
+            .and_then(|d| d["id"].as_str())
+            .and_then(paper_core::artifact::plot_path),
+        _ => None,
     }
 }
 

@@ -4,7 +4,7 @@ pub use journal::Journal;
 mod catalog;
 
 pub use catalog::{Catalog, IndexedSession, QuotaUsageRow};
-pub use journal::{atomic_write, JournalIndex, JournalReader, LEGACY_RECORD_BYTES};
+pub use journal::{artifact_path, atomic_write, JournalIndex, JournalReader, LEGACY_RECORD_BYTES};
 
 mod schedule;
 

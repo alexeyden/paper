@@ -160,6 +160,46 @@ paper kill SESSION
 Fork from an event sequence listed by `paper logs`. `paper kill` archives
 the session and cancels its turn. Explicit resume reopens it.
 
+## Moving a session between machines
+
+Let the current turn finish, then save a snapshot on the source machine.
+
+```sh
+paper export design ~/design.paper
+```
+
+The archive includes conversation and tool history, session notes, saved
+images and vplot sources. Add `--include-draft` to include the active Markdown
+draft. Paper restores it as a private copy inside the new session. Export
+refuses to overwrite an existing file.
+
+**The archive is compressed but unencrypted.** Prompts, notes and tool
+output can contain secrets. Transfer it securely and only import archives
+you trust.
+
+On the other machine, install the same version of Paper, configure your
+provider and copy or check out your workspace separately. Remember to bring
+uncommitted changes. Then import and attach using the new session ID.
+
+```sh
+id=$(paper import ~/design.paper --cwd ~/src/project)
+paper attach "$id"
+```
+
+The working directory defaults to the current directory. Use `--name NAME`
+to choose a new title. Paper adds a suffix if the title is taken. Each
+import creates an independent session. To bring work back, export again
+and import the newer snapshot. Paper does not merge histories.
+
+Provider credentials, project memory, child sessions and schedules stay on
+the original machine. Unfinished turns and monitors are interrupted in
+the copy. Active goals do not restart.
+
+From the sheet, use `/export design.paper` or
+`/export --include-draft design.paper`. Use `/import design.paper` to
+create a copy in the current session's working directory, then follow the
+`/resume` hint. Relative paths start in that working directory.
+
 ## Project instructions and skills
 
 Paper can save durable project decisions for future sessions in the same Git

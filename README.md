@@ -4,7 +4,7 @@
 
 Paper is an open-source, local-first AI agent harness for [Veter](https://github.com/alexeyden/veter). It is a Claude-like CLI that renders its conversation as a paper-like sheet through VGE, backed by a long-lived session daemon. It supports GPT, DeepSeek, and Kimi K3.1 Pro models, background sessions, durable scheduling, and first-class inter-session messaging with subagents.
 
-**Status:** Linux sessions in Veter and headless turns support detach, restart, resume, and fork. See the [specification](docs/spec.md) and [long-term implementation plan](docs/implementation-plan.md).
+**Status:** Linux sessions in Veter and headless turns support detach, restart, resume, fork, and [transfer between machines](docs/help.md#moving-a-session-between-machines). See the [specification](docs/spec.md) and [long-term implementation plan](docs/implementation-plan.md).
 
 ## Run Paper on Linux
 
@@ -86,6 +86,8 @@ paper attach ID-or-name
 paper logs ID-or-name --tail 40 --follow
 paper -p 'Continue the previous work.' --resume ID-or-name --output-format json
 paper fork ID-or-name --at 12
+paper export ID-or-name ~/work.paper
+paper import ~/work.paper --cwd ~/src/project
 paper kill ID-or-name
 paper daemon status
 paper daemon stop

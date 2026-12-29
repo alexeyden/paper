@@ -1567,3 +1567,132 @@ async fn closed_readers_release_journal_handles_and_live_readers_keep_their_task
     assert_eq!(fixture.await.unwrap().len(), 1);
     stop(daemon).await;
 }
+
+#[tokio::test]
+async fn portable_archive_moves_history_and_files_between_installations() {
+    cli_binary();
+    let source = Env::new();
+    let target = Env::new();
+    let (url, requests) = mock(vec![
+        Response::Stream(
+            choice(
+                json!({"content":"First result ![figure](figure.png)"}),
+                None,
+            ) + &done("stop"),
+        ),
+        Response::Stream(choice(json!({"content":"Continued here."}), None) + &done("stop")),
+    ])
+    .await;
+    let daemon = source.daemon(&url).await;
+    let png = include_bytes!("../fixtures/tiny.png");
+    fs::write(source.cwd.join("figure.png"), png).unwrap();
+    success(&run_cli(&source, &["--name", "trip", "-p", "First prompt"]).await);
+    let mut rpc = RpcClient::connect(&source.socket()).await;
+    let original = rpc
+        .call("session.resolve", json!({"session_id":"trip"}))
+        .await["result"]["id"]
+        .clone();
+    let original_dir = source
+        .paper_state()
+        .join("sessions")
+        .join(original.as_str().unwrap());
+    paper_core::notes::edit(&original_dir, "", "Test host").unwrap();
+    fs::write(original_dir.join("notes.visible"), "").unwrap();
+    let draft = paper_core::session::Draft {
+        path: source.cwd.join("design.md"),
+        visible: true,
+        percent: 65,
+    };
+    fs::write(&draft.path, "# Roadmap").unwrap();
+    draft.save(&original_dir).unwrap();
+    let archive = target.cwd.join("portable session.paper");
+    let file = archive.to_str().unwrap();
+    success(&run_cli(&source, &["export", "trip", file, "--include-draft"]).await);
+    assert_eq!(
+        fs::metadata(&archive).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    let bytes = fs::read(&archive).unwrap();
+    assert!(!run_cli(&source, &["export", "trip", file])
+        .await
+        .status
+        .success());
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    success(
+        &run_cli(
+            &source,
+            &[
+                "export",
+                "trip",
+                "-o",
+                target.cwd.join("plain.paper").to_str().unwrap(),
+            ],
+        )
+        .await,
+    );
+    stop(daemon).await;
+    drop(source);
+
+    let daemon = target.daemon(&url).await;
+    fs::write(target.cwd.join("broken.paper"), &bytes[..bytes.len() - 3]).unwrap();
+    assert!(!run_cli(&target, &["import", "broken.paper"])
+        .await
+        .status
+        .success());
+    assert!(run_cli(&target, &["ls"]).await.stdout.is_empty());
+    assert_eq!(
+        fs::read_dir(target.paper_state().join("sessions"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let workspace = target.cwd.join("my project");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("design.md"), "Do not overwrite").unwrap();
+    let imported = run_cli(&target, &["import", file, "--cwd", "my project"]).await;
+    success(&imported);
+    let id = String::from_utf8(imported.stdout).unwrap();
+    let id = id.trim();
+    assert_ne!(original, id);
+    let dir = target.paper_state().join("sessions").join(id);
+    assert_eq!(
+        fs::read_to_string(dir.join("notes.md")).unwrap(),
+        "Test host"
+    );
+    assert!(dir.join("notes.visible").exists());
+    let saved = paper_core::session::Draft::load(&dir).unwrap().unwrap();
+    assert_eq!(saved.percent, 65);
+    assert_eq!(saved.path, dir.join("draft.md"));
+    assert_eq!(fs::read_to_string(saved.path).unwrap(), "# Roadmap");
+    assert_eq!(
+        fs::read_to_string(workspace.join("design.md")).unwrap(),
+        "Do not overwrite"
+    );
+    let events = Journal::read_path_after(&dir.join("events.jsonl"), 0).unwrap();
+    let image = events
+        .iter()
+        .find_map(paper_session::artifact_path)
+        .unwrap();
+    assert_eq!(fs::read(dir.join(image)).unwrap(), png);
+    assert!(events.iter().all(|e| e.session_id.0 == id));
+    assert!(matches!(&events[0].event,Event::SessionCreated{cwd,..} if Path::new(cwd)==workspace));
+    let another = run_cli(&target, &["import", "plain.paper"]).await;
+    success(&another);
+    let second = String::from_utf8(another.stdout).unwrap();
+    assert_ne!(id, second.trim());
+    assert!(!target
+        .paper_state()
+        .join("sessions")
+        .join(second.trim())
+        .join("draft.json")
+        .exists());
+    stop(daemon).await;
+    let daemon = target.daemon(&url).await;
+    success(&run_cli(&target, &["--resume", "trip", "-p", "Follow up"]).await);
+    let calls = requests.await.unwrap();
+    let history = calls[1]["messages"].to_string();
+    for phrase in ["First prompt", "First result", "Test host", "Follow up"] {
+        assert!(history.contains(phrase), "{phrase}");
+    }
+    stop(daemon).await;
+}

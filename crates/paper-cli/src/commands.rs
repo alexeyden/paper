@@ -30,6 +30,11 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
         }
         Operation::Daemon { operation } => return daemon(operation).await,
         Operation::Doctor => return doctor().await,
+        Operation::Import { .. } | Operation::Export { .. }
+            if !Paths::resolve()?.socket.exists() =>
+        {
+            start_daemon().await?;
+        }
         _ => {}
     }
     let mut client = Client::handshake().await?;
@@ -95,6 +100,38 @@ pub(crate) async fn run(operation: Operation, selection: Selection) -> Result<u8
             client
                 .call("session.close", json!({"session_id":session}))
                 .await?;
+        }
+        Operation::Export {
+            session,
+            file,
+            output,
+            include_draft,
+        } => {
+            let meta = client.resolve(&session).await?;
+            let path = std::env::current_dir()?.join(
+                file.or(output)
+                    .unwrap_or_else(|| format!("{}.paper", meta.id.0).into()),
+            );
+            client
+                .call(
+                    "session.export",
+                    json!({"session_id":meta.id,"path":path,"include_draft":include_draft}),
+                )
+                .await?;
+            println!("{}", path.display());
+        }
+        Operation::Import { file, cwd, name } => {
+            let path = file.canonicalize().context("Open session archive")?;
+            let cwd = cwd.canonicalize().context("Resolve working directory")?;
+            let imported = client
+                .call("session.import", json!({"path":path,"cwd":cwd,"name":name}))
+                .await?;
+            println!(
+                "{}",
+                imported["session_id"]
+                    .as_str()
+                    .context("Missing imported session ID")?
+            );
         }
         Operation::Fork { session, at } => {
             let fork = client

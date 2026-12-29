@@ -599,8 +599,10 @@ async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
         let padding = (bottom - height).clamp(0.0, 0.25);
         let top = bottom - height - padding;
         let border = draws.iter().any(|draw| {
-            matches!(draw, pty::Draw::Rect([x, y, width, h])
-                if *x == 1.0 && *y == top && *width == 78.0 && *h == height)
+            matches!(draw, pty::Draw::Shape(points)
+                if points.len() == 16 && points[0][1] == top && points[3][0] == 79.0
+                && points[7][1] == top + height && points[11][0] == 1.0
+                && points[0][0] < 79.0 && points[3][1] > top)
         });
         let status = draws.iter().any(|draw| {
             matches!(draw, pty::Draw::Text { at, text, .. }
@@ -3495,7 +3497,7 @@ async fn ascii_fence_streams_as_code_then_paints_native_shapes() {
                 && p.screen.element("sheet").is_some_and(|s| {
                     s.commands
                         .iter()
-                        .filter(|d| matches!(d, pty::Draw::Shape))
+                        .filter(|d| matches!(d, pty::Draw::Shape(_)))
                         .count()
                         >= 4
                 })

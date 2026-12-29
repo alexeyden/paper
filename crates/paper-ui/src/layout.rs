@@ -60,6 +60,11 @@ pub fn diagram_source(key: &str) -> Option<(Diagram, &str, bool)> {
     (source.len() <= kind.limit()).then_some((kind, source, dark))
 }
 
+/// Convert the same four-pixel corner on each axis into terminal cells.
+pub fn bubble_radius(cell: [u16; 2]) -> [f32; 2] {
+    cell.map(|pixels| 4.0 / f32::from(pixels.max(1)))
+}
+
 pub const BLOCK_GAP: f32 = 0.75;
 pub(crate) const COLLAPSED_HEIGHT: f64 = (DISCLOSURE_HEIGHT + BLOCK_GAP) as f64;
 
@@ -206,15 +211,7 @@ impl Layout {
                 view.y += 0.25;
                 view.lines(text, inset, w - 2.0 * inset, theme.ink);
                 view.y += 0.25;
-                if mode != Mode::Index {
-                    view.laid.items.insert(
-                        0,
-                        Item::Draw(Draw::Rect {
-                            bounds: [0.0, 0.0, w, view.y],
-                            color: theme.user_paper,
-                        }),
-                    );
-                }
+                view.bubble(0, [0.0, 0.0, w, view.y], theme.user_paper);
             }
             Content::User(text) => view.collapsed(None, text, w, Tone::Normal, theme.user_paper),
             Content::Markdown(source) if open => view.nodes(markdown::parse(source), 0.0, w),
@@ -358,6 +355,19 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }
     }
 
+    fn bubble(&mut self, index: usize, bounds: Rect, color: Color) {
+        if self.mode != Mode::Index {
+            self.laid.items.insert(
+                index,
+                Item::Draw(Draw::Rounded {
+                    bounds,
+                    radius: bubble_radius(self.geometry.cell),
+                    color,
+                }),
+            );
+        }
+    }
+
     fn rect(&mut self, bounds: Rect, color: Color) {
         if self.mode == Mode::Index {
             return;
@@ -456,13 +466,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             self.y - y,
         ];
         if self.mode != Mode::Index {
-            self.laid.items.insert(
-                background,
-                Item::Draw(Draw::Rect {
-                    bounds,
-                    color: self.theme.code_paper,
-                }),
-            );
+            self.bubble(background, bounds, self.theme.code_paper);
             self.laid.hits.push(Hit {
                 bounds,
                 action: Action::Toggle,
@@ -473,13 +477,17 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
     fn disclosure(&mut self, title: &str, width: f32, tone: Tone, open: bool, paper: Color) {
         let color = self.color(tone);
         if open {
-            self.rect([0.0, self.y, width, 1.2], paper);
+            self.bubble(self.laid.items.len(), [0.0, self.y, width, 1.2], paper);
             self.label_text(title, [0.0, self.y], width as usize, color);
             self.y += 1.25;
             return;
         }
         let scale = DISCLOSURE_ICON_SCALE.min(width);
-        self.rect([0.0, self.y, width, DISCLOSURE_HEIGHT], paper);
+        self.bubble(
+            self.laid.items.len(),
+            [0.0, self.y, width, DISCLOSURE_HEIGHT],
+            paper,
+        );
         self.text(
             "▸".into(),
             [0.0, self.y + (DISCLOSURE_HEIGHT - scale) / 2.0],
@@ -559,15 +567,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                     let bounds = [0.0, top, w, self.y - top];
                     if active {
                         self.laid.focus = Some(bounds);
-                        if self.mode != Mode::Index {
-                            self.laid.items.insert(
-                                start,
-                                Item::Draw(Draw::Rect {
-                                    bounds,
-                                    color: self.theme.user_paper,
-                                }),
-                            );
-                        }
+                        self.bubble(start, bounds, self.theme.user_paper);
                     }
                     self.laid.hits.push(Hit {
                         bounds,
@@ -577,7 +577,8 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
             }
             QuestionInput::Text { rows, caret } => {
                 let inset = f32::from(w >= 3.0);
-                self.rect(
+                self.bubble(
+                    self.laid.items.len(),
                     [0.0, self.y, w, rows.len() as f32 + 0.5],
                     self.theme.user_paper,
                 );

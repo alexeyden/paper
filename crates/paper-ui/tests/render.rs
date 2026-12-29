@@ -400,8 +400,50 @@ fn user_messages_have_an_unlabeled_accent() {
         );
         assert_eq!(shape(&layout), [("A sent message".into(), 1.0, false)]);
         assert!(
-            matches!(layout.items[0], Item::Draw(Draw::Rect { bounds: [0.0, 0.0, 20.0, _], color }) if color == theme.user_paper)
+            matches!(layout.items[0], Item::Draw(Draw::Rounded { bounds: [0.0, 0.0, 20.0, _], radius, color }) if color == theme.user_paper && radius == [4.0/9.0, 4.0/20.0])
         );
+    }
+}
+
+#[test]
+fn activity_bubbles_keep_their_hit_boxes_and_round_in_pixel_space() {
+    use paper_ui::sheet::{ToolEntry, ToolGroup, ToolStatus};
+    let activity = Content::Activity {
+        icon: "…",
+        title: "Thinking".into(),
+        text: String::new(),
+    };
+    let tools = Content::ToolGroup(ToolGroup {
+        calls: [ToolStatus::Completed, ToolStatus::Running]
+            .into_iter()
+            .map(|status| ToolEntry {
+                name: "fs.read".into(),
+                preview: None,
+                path: Some("notes.md".into()),
+                arguments: None,
+                output: None,
+                status,
+            })
+            .collect(),
+        reasoning: None,
+    });
+    for (content, count) in [(activity, 1), (tools, 2)] {
+        let layout = Layout::build(
+            &block(1, content),
+            false,
+            Geometry {
+                width: 40,
+                cell: [8, 20],
+            },
+            Theme::DARK,
+            &|_| None,
+        );
+        assert_eq!(layout.hits.len(), count);
+        for hit in &layout.hits {
+            assert!(layout.items.iter().any(|item| matches!(item,
+                Item::Draw(Draw::Rounded {bounds,radius,..}) if *bounds==hit.bounds && *radius==[0.5,0.2]
+            )));
+        }
     }
 }
 

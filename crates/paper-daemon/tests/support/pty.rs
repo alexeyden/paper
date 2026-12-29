@@ -264,7 +264,7 @@ pub struct Element {
 
 #[derive(Debug)]
 pub enum Draw {
-    Shape,
+    Shape(Vec<[f32; 2]>),
     Rect([f32; 4]),
     Text {
         at: [f32; 2],
@@ -515,10 +515,9 @@ impl Screen {
                 }
                 let count = body.var();
                 assert!((2 + usize::from(op == 1)..=128).contains(&count));
-                for _ in 0..count {
-                    assert!(body.floats::<2>().into_iter().all(f32::is_finite));
-                }
-                Draw::Shape
+                let points = (0..count).map(|_| body.floats::<2>()).collect::<Vec<_>>();
+                assert!(points.iter().flatten().all(|n| n.is_finite()));
+                Draw::Shape(points)
             }
             32 => {
                 let at = body.floats();

@@ -3592,6 +3592,9 @@ impl App {
         let [pixel_x, pixel_y] = page.cell.map(|pixels| 1.0 / f32::from(pixels));
         let border_x = pixel_x.min(0.2);
         let border_y = pixel_y.min(0.2);
+        let [rx, ry] = layout::bubble_radius(page.cell);
+        let rx = rx.min(edit_span / 2.0);
+        let ry = ry.min(edit_height / 2.0);
         // Cover the antialiased edge of the clipped sheet layer before drawing its shadow.
         let mut shadow_page = sheet_page;
         if page.height > pixel_y {
@@ -3619,11 +3622,13 @@ impl App {
                 bounds: [0.0, panel_y, page.columns, border_y],
                 color: self.theme.rule,
             },
-            Draw::Rect {
+            Draw::Rounded {
+                radius: [rx, ry],
                 bounds: [edit_left, edit_y, edit_span, edit_height],
                 color: self.theme.rule,
             },
-            Draw::Rect {
+            Draw::Rounded {
+                radius: [rx - border_x, ry - border_y],
                 bounds: [
                     edit_left + border_x,
                     edit_y + border_y,
@@ -3633,7 +3638,7 @@ impl App {
                 color: self.theme.paper,
             },
             Draw::Rect {
-                bounds: [edit_left, edit_y, edit_span, border_y],
+                bounds: [edit_left + rx, edit_y, edit_span - 2.0 * rx, border_y],
                 color: self.theme.scrollbar,
             },
         ]);

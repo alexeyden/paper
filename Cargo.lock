@@ -1384,6 +1384,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
  "unicode-width",

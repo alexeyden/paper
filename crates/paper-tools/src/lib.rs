@@ -21,6 +21,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("fs.grep", "Find a case-sensitive literal in UTF-8 files. Results are grouped by file with full lines. Paths are relative to the base. Binary files and symlinks are skipped.", json!({"path":path,"query":string}), &["query"]),
         ("web.fetch", "Fetch an HTTP(S) document and return readable Markdown and its final URL.", json!({"url":string}), &["url"]),
         ("web.search", "Search the configured web backend and return titles, snippets and URLs.", json!({"query":string}), &["query"]),
+        ("notes.read", "Read the current session’s Markdown notes. Separate from the draft and shared project memory.", json!({}), &[]),
+        ("notes.edit", "Update session notes. Replace one unique old_string with new_string. Use an empty old_string to append a new line. Preserve user entries. Only start notes when requested.", json!({"old_string":string,"new_string":string}), &["old_string","new_string"]),
         ("vplot", "Validate one JavaScript plot in the sandbox. Send raw JavaScript without fences. Fix errors and retry, then copy the returned markdown into your reply or active draft.", json!({"source":string}), &["source"]),
         ("fs.write", "Write a UTF-8 file atomically.", json!({"path":path,"content":string}), &["path","content"]),
         ("fs.edit", "Replace a unique exact string in a UTF-8 file.", json!({"path":path,"old_string":string,"new_string":string}), &["path","old_string","new_string"]),

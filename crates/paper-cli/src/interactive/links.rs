@@ -15,6 +15,15 @@ pub(super) struct Target {
     visited: Option<String>,
 }
 
+impl Target {
+    pub(super) fn notes(dir: &Path) -> Self {
+        Self {
+            resource: Resource::File(dir.join(paper_core::notes::FILE)),
+            visited: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     Desktop,
@@ -22,6 +31,7 @@ pub(super) enum Operation {
     View,
     Play,
     Edit,
+    EditNotes,
     Copy,
     LocalFallback,
 }
@@ -37,7 +47,7 @@ impl Operation {
             Edit => ("Edit in nvim", 'e'),
             Copy if web => ("Copy URL", 'c'),
             Copy => ("Copy path", 'c'),
-            LocalFallback => unreachable!(),
+            LocalFallback | EditNotes => unreachable!(),
         }
     }
 }
@@ -343,23 +353,46 @@ impl App {
                 }
                 result
             }
-            View | Play | Edit => {
+            View | Play | Edit | EditNotes => {
                 let Resource::File(path) = &target.resource else {
                     return Ok(());
                 };
-                let tool = match op {
-                    View => "vmd",
-                    Play => "vplay",
-                    Edit => "nvim",
+                let editor;
+                let _lock;
+                let (tool, args): (&str, &[String]) = match op {
+                    View => ("vmd", &[]),
+                    Play => ("vplay", &[]),
+                    Edit => ("nvim", &[]),
+                    EditNotes => {
+                        _lock = match paper_core::notes::lock(path.parent().unwrap()) {
+                            Ok(lock) => lock,
+                            Err(e) => {
+                                self.set_command_notice(Some(e.to_string()));
+                                return Ok(());
+                            }
+                        };
+                        let command = std::env::var("EDITOR")
+                            .ok()
+                            .filter(|v| !v.trim().is_empty())
+                            .unwrap_or_else(|| "nvim".into());
+                        editor = shlex::split(&command).unwrap_or_default();
+                        let Some((tool, args)) = editor.split_first() else {
+                            self.set_command_notice(Some("Invalid $EDITOR".into()));
+                            return Ok(());
+                        };
+                        (tool, args)
+                    }
                     _ => unreachable!(),
                 };
                 terminal.suspend()?;
                 let outcome = tokio::process::Command::new(tool)
+                    .args(args)
                     .arg(path)
                     .kill_on_drop(true)
                     .status()
                     .await;
                 terminal.enter()?;
+                self.panel.poll();
                 self.sheet = Default::default();
                 self.chrome = Default::default();
                 // suspend already removed every uploaded image by prefix.

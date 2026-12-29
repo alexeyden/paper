@@ -17,6 +17,7 @@ use crate::{
 use anyhow::{Context, Result};
 mod draft;
 mod links;
+mod panel;
 mod sessions;
 use links::{LinkMenu, Operation, Target};
 use paper_blocks::Transcript;
@@ -137,7 +138,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
 
     loop {
         if app.setup.is_none() {
-            if let Err(e) = app.draft.attach(&paths.state, &app.transcript.session.0) {
+            if let Err(e) = app.panel.attach(&paths.state, &app.transcript.session.0) {
                 app.set_command_notice(Some(format!("Draft: {e}")));
             }
         }
@@ -194,7 +195,7 @@ pub async fn run(name: Option<String>, selection: Selection, show_picker: bool) 
                     _ = size_check.tick() => false,
                 }
             } => {
-                app.dirty |= app.draft.poll();
+                app.dirty |= app.panel.poll();
                 let size = Terminal::dimensions()?;
                 if signalled || size != dimensions {
                     dimensions = size;
@@ -646,7 +647,7 @@ struct SheetAction {
 }
 
 struct App {
-    draft: draft::DraftPane,
+    panel: panel::SidePanel,
     transcript: Transcript,
     tasks: Tasks,
     schedule_count: usize,
@@ -713,7 +714,7 @@ impl App {
     fn new(transcript: Transcript, config: UiConfig, caps: Caps) -> Self {
         Self {
             transcript,
-            draft: draft::DraftPane::default(),
+            panel: panel::SidePanel::default(),
             tasks: Tasks::default(),
             schedule_count: 0,
             active_agents: Vec::new(),
@@ -1602,16 +1603,24 @@ impl App {
             self.set_command_notice(Some(message));
             return false;
         }
-        if draft.split_whitespace().next() == Some("/draft") {
-            match self
-                .draft
-                .command(draft[6..].trim(), Path::new(&self.transcript.cwd))
-            {
+        if let Some(command @ ("/draft" | "/notes")) = draft.split_whitespace().next() {
+            let arg = draft[command.len()..].trim();
+            let cwd = Path::new(&self.transcript.cwd);
+            let result = if command == "/notes" {
+                self.panel.notes_command(arg, cwd)
+            } else {
+                self.panel.draft_command(arg, cwd)
+            };
+            match result {
                 Ok(msg) => {
+                    if command == "/notes" && arg == "edit" {
+                        self.link_job =
+                            Some((Operation::EditNotes, Target::notes(&self.panel.draft.dir)));
+                    }
                     self.composer.clear();
                     self.set_command_notice(Some(msg));
                 }
-                Err(e) => self.set_command_notice(Some(format!("Draft: {e}"))),
+                Err(e) => self.set_command_notice(Some(format!("{command} · {e:#}"))),
             }
             return false;
         }
@@ -2119,33 +2128,55 @@ impl App {
                 }
                 continue;
             }
-            if let Some(left) = self.draft.left {
+            if let Some(left) = self.panel.active().left {
                 match key {
                     Key::Click(col, row) | Key::Wheel(_, col, row)
-                        if self.draft.outline.is_some()
+                        if self.panel.active().outline.is_some()
                             && col >= left
                             && f64::from(row) < self.viewport.page() =>
                     {
-                        self.draft.key(key);
+                        self.panel.active_mut().key(key);
                         continue;
                     }
                     Key::Wheel(lines, col, row)
                         if col >= left && f64::from(row) < self.viewport.page() =>
                     {
-                        self.draft
-                            .scroll(self.draft.viewport.scroll() + f64::from(lines));
+                        let doc = self.panel.active_mut();
+                        doc.scroll(doc.viewport.scroll() + f64::from(lines));
                         continue;
                     }
                     Key::Click(col, row)
                         if col >= left && f64::from(row) < self.viewport.page() =>
                     {
                         self.sheet_focus = false;
-                        self.draft.focused = true;
+                        if row == 0
+                            && self.panel.tabs()
+                            && self.panel.active().search.is_none()
+                            && col - left < 14
+                        {
+                            let result = if col - left < 7 {
+                                self.panel.show_draft()
+                            } else {
+                                self.panel.select(true)
+                            };
+                            if let Err(e) = result {
+                                self.set_command_notice(Some(e.to_string()));
+                            }
+                            self.panel.active_mut().focused = true;
+                            continue;
+                        }
+                        self.panel.active_mut().focused = true;
                         if row == 0 {
-                            self.draft.toggle_outline();
-                        } else if self.draft.bar.is_some_and(|x| f32::from(col) + 0.5 >= x) {
-                            let v = &self.draft.viewport;
-                            self.draft.scroll(
+                            self.panel.active_mut().toggle_outline();
+                        } else if self
+                            .panel
+                            .active()
+                            .bar
+                            .is_some_and(|x| f32::from(col) + 0.5 >= x)
+                        {
+                            let doc = self.panel.active_mut();
+                            let v = &doc.viewport;
+                            doc.scroll(
                                 f64::from(row.saturating_sub(1)) / v.page().max(1.)
                                     * (v.total() - v.page()),
                             );
@@ -2155,31 +2186,32 @@ impl App {
                         }
                         continue;
                     }
-                    Key::Click(..) => self.draft.blur(),
+                    Key::Click(..) => self.panel.active_mut().blur(),
                     Key::BackTab | Key::Ctrl('g') => {
-                        let focus = !self.draft.focused;
-                        self.draft.blur();
-                        self.draft.focused = focus;
+                        let focus = !self.panel.active().focused;
+                        self.panel.active_mut().blur();
+                        self.panel.active_mut().focused = focus;
                         self.sheet_focus = false;
                         continue;
                     }
-                    Key::Tab if self.draft.focused => {
-                        self.draft.blur();
+                    Key::Tab if self.panel.active().focused => {
+                        self.panel.active_mut().blur();
                         continue;
                     }
                     Key::Escape
-                        if self.draft.focused
-                            && self.draft.search.is_none()
-                            && self.draft.outline.is_none() =>
+                        if self.panel.active().focused
+                            && self.panel.active().search.is_none()
+                            && self.panel.active().outline.is_none() =>
                     {
-                        self.draft.blur();
+                        self.panel.active_mut().blur();
                         continue;
                     }
                     Key::Wheel(..) => {}
                     Key::Ctrl('c')
-                        if self.draft.search.is_none() && self.draft.outline.is_none() => {}
-                    _ if self.draft.focused => {
-                        self.draft.key(key);
+                        if self.panel.active().search.is_none()
+                            && self.panel.active().outline.is_none() => {}
+                    _ if self.panel.active().focused => {
+                        self.panel.active_mut().key(key);
                         continue;
                     }
                     _ => {}
@@ -2257,7 +2289,7 @@ impl App {
         if let Some(live) = live {
             if self.connected
                 && self.sheet_visible()
-                && !self.draft.focused
+                && !self.panel.active().focused
                 && !self.sheet_focus
                 && !self.connecting
                 && self.search.is_none()
@@ -2495,7 +2527,7 @@ impl App {
             return;
         }
         self.sheet_focus = true;
-        if self.draft.left.is_none_or(|left| col < left)
+        if self.panel.active().left.is_none_or(|left| col < left)
             && self.scrollbar_left.is_some_and(|left| x >= left)
         {
             self.scroll(
@@ -2614,8 +2646,9 @@ impl App {
         } else {
             Page::wide(cols, 0.0, self.caps.cell)
         };
-        self.draft.left = self
-            .draft
+        self.panel.active_mut().left = self
+            .panel
+            .active()
             .config
             .as_ref()
             .filter(|cfg| cfg.visible && !self.toc_shown && cols >= 48 && rows >= 6)
@@ -2623,13 +2656,13 @@ impl App {
                 cols - ((u32::from(cols) * u32::from(cfg.percent) / 100) as u16)
                     .clamp(24, cols - 24)
             });
-        if self.draft.left.is_none() {
-            self.draft.blur();
+        if self.panel.active().left.is_none() {
+            self.panel.active_mut().blur();
         }
         let sheet_cols = if self.toc_shown {
             cols - Toc::width(cols)
         } else {
-            self.draft.left.unwrap_or(cols)
+            self.panel.active().left.unwrap_or(cols)
         };
         let mut sheet_page = if sheet_cols == cols {
             page
@@ -2641,7 +2674,7 @@ impl App {
         let editor_width = if self.setup.is_some() {
             page.width - 2 * usize::from(page.width >= 3)
         } else {
-            prompt_column(if self.draft.left.is_some() {
+            prompt_column(if self.panel.active().left.is_some() {
                 page
             } else {
                 sheet_page
@@ -2865,7 +2898,7 @@ impl App {
             &self.viewport,
             visible,
             Controls::Links(&self.visited_links),
-            if self.draft.left.is_some() {
+            if self.panel.active().left.is_some() {
                 limit / 2
             } else {
                 limit
@@ -2873,10 +2906,14 @@ impl App {
             &mut image_id,
         );
         let mut draft_targets = Vec::new();
-        if let Some(left) = self.draft.left {
+        if let Some(left) = self.panel.active().left {
             let right = Page::wide(cols - left, page.height, page.cell);
-            let doc = self.draft.paint(
+            let notes = self.panel.showing_notes;
+            let tabs = self.panel.tabs();
+            let doc = self.panel.active_mut().paint(
                 right,
+                notes,
+                tabs,
                 self.theme,
                 &self.images,
                 &self.visited_links,
@@ -2906,10 +2943,11 @@ impl App {
                 .chain(draft_targets.into_iter().map(|t| (true, t)))
             {
                 let (viewport, blocks, base) = if document {
+                    let pane = self.panel.active();
                     (
-                        &self.draft.viewport,
-                        self.draft.blocks.as_slice(),
-                        self.draft.config.as_ref().unwrap().path.parent().unwrap(),
+                        &pane.viewport,
+                        pane.blocks.as_slice(),
+                        pane.config.as_ref().unwrap().path.parent().unwrap(),
                     )
                 } else {
                     (&self.viewport, blocks, Path::new(&self.transcript.cwd))
@@ -3581,7 +3619,7 @@ impl App {
         let panel_y = snap_row((unpadded_top - PROMPT_PANEL_PADDING).max(0.0), page.cell[1]);
         let edit_y = (panel_y + PROMPT_PANEL_TOP_INSET).min(unpadded_top);
         let edit_height = editor_height as f32;
-        let prompt_page = if self.draft.left.is_some() {
+        let prompt_page = if self.panel.active().left.is_some() {
             page
         } else {
             sheet_page
@@ -3606,7 +3644,7 @@ impl App {
             color: self.theme.background,
         }];
         commands.extend(paint::sheet_bottom_shadow(shadow_page, self.theme, gap));
-        if let Some(left) = self.draft.left {
+        if let Some(left) = self.panel.active().left {
             let right = Page::wide((page.columns as u16) - left, shadow_page.height, page.cell);
             commands.extend(
                 paint::sheet_bottom_shadow(right, self.theme, gap)
@@ -3667,7 +3705,7 @@ impl App {
             }
         };
         self.palette.update(&self.composer, Screen::Session);
-        let hint = if self.sheet_focus || self.toc_focus || self.draft.focused {
+        let hint = if self.sheet_focus || self.toc_focus || self.panel.active().focused {
             None
         } else {
             self.palette.hint()
@@ -3752,7 +3790,9 @@ impl App {
                 ));
                 left.saturating_sub(2)
             };
-            let status = if self.draft.config.is_some() && self.draft.left.is_none() {
+            let status = if self.panel.draft.config.is_some()
+                && (self.panel.showing_notes || self.panel.active().left.is_none())
+            {
                 format!("Draft hidden · {status}")
             } else {
                 status
@@ -3808,7 +3848,7 @@ impl App {
             }
         }
         if !self.sheet_focus
-            && !self.draft.focused
+            && !self.panel.active().focused
             && !self.toc_focus
             && self.turn.ack_deadline().is_none()
             && !self.connecting

@@ -3892,3 +3892,104 @@ async fn vplot_tool_retries_and_publishes_portable_draft_and_fork() {
     verify_pty_exit(term).await;
     stop(daemon).await;
 }
+
+#[tokio::test]
+async fn session_notes_edit_export_switch_and_resume() {
+    cli_binary();
+    let env = Env::new();
+    let (url, requests) = mock(vec![
+        Response::Stream(tool("read", "notes_read", json!({}))),
+        Response::Stream(tool(
+            "edit",
+            "notes_edit",
+            json!({"old_string":"192.0.2.1","new_string":"192.0.2.8"}),
+        )),
+        Response::Stream(choice(json!({"content":"Updated the host."}), None) + &done("stop")),
+        Response::Stream(choice(json!({"content":"Still here."}), None) + &done("stop")),
+    ])
+    .await;
+    let daemon = env.daemon(&url).await;
+    let id = m3::create(&env).await;
+    let attach = || {
+        let mut command = env.command(cli_binary());
+        command.env(
+            "EDITOR",
+            r##"/bin/sh -c 'echo "Host 192.0.2.1" >> "$1"' editor"##,
+        );
+        command.args(["attach", id.as_str().unwrap()]);
+        pty::Pty::spawn(command, 120, 32)
+    };
+    fs::write(env.cwd.join("design.md"), "# Draft title").unwrap();
+    let mut term = attach();
+    term.probe(b"").await;
+    term.until("ready", |p| p.screen.text("chrome", "Write a prompt"))
+        .await;
+    term.send(b"/draft design.md\r").await;
+    term.until("draft", |p| p.screen.text("sheet", "Draft title"))
+        .await;
+    term.send(b"/notes\r").await;
+    term.until("empty notes", |p| {
+        p.screen.text("sheet", "Add notes") && !p.screen.text("sheet", "Draft title")
+    })
+    .await;
+    term.send(b"/notes edit\r").await;
+    term.until("edited notes", |p| p.screen.text("sheet", "Host 192.0.2.1"))
+        .await;
+    term.send(b"Update the host\r").await;
+    term.until("model edit", |p| {
+        p.screen.text("sheet", "Host 192.0.2.8") && p.screen.text("sheet", "Updated the host.")
+    })
+    .await;
+    term.send(b"/notes export copies/host notes.md\r").await;
+    term.until("export confirmation", |p| {
+        p.screen.text("chrome", "Notes exported")
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("copies/host notes.md")).unwrap(),
+        "Host 192.0.2.8\n"
+    );
+    term.send(b"/notes export design.md\r").await;
+    term.until("refuse overwrite", |p| {
+        p.screen.text("chrome", "Could not export")
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(env.cwd.join("design.md")).unwrap(),
+        "# Draft title"
+    );
+    term.send(b"\x15\x1b[<0;63;1M").await;
+    term.until("draft tab", |p| p.screen.text("sheet", "Draft title"))
+        .await;
+    term.send(b"\x1b[<0;70;1M").await;
+    term.until("notes tab", |p| p.screen.text("sheet", "Host 192.0.2.8"))
+        .await;
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    let mut term = attach();
+    term.probe(b"").await;
+    term.until("notes restored", |p| {
+        p.screen.text("sheet", "Host 192.0.2.8")
+    })
+    .await;
+    term.send(b"/notes\r").await;
+    term.until("hide notes", |p| p.screen.text("sheet", "Draft title"))
+        .await;
+    term.send(b"Recall the host\r").await;
+    term.until("reply", |p| p.screen.text("sheet", "Still here."))
+        .await;
+    let calls = requests.await.unwrap();
+    assert!(calls[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("192.0.2.1"));
+    assert_eq!(
+        result(&calls[1], "read")["data"]["content"],
+        "Host 192.0.2.1\n"
+    );
+    let last = calls[3]["messages"][0]["content"].as_str().unwrap();
+    assert!(last.contains("192.0.2.8") && last.contains("design.md"));
+    term.send(b"\x03\x03").await;
+    verify_pty_exit(term).await;
+    stop(daemon).await;
+}

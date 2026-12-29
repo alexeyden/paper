@@ -3,6 +3,7 @@ pub mod config;
 pub mod event;
 pub mod ids;
 pub mod monitor;
+pub mod notes;
 pub mod peer;
 pub mod preset;
 pub mod question;

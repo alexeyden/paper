@@ -314,7 +314,8 @@ impl Worker {
         let memory_read = self.permits("memory.read");
         let draft_dir =
             (self.allowed.is_none() && self.goal.is_none()).then(|| self.session_dir.clone());
-        let (mut project, skills, has_repo, index, draft) =
+        let notes_dir = self.permits("notes.read").then(|| self.session_dir.clone());
+        let (mut project, skills, has_repo, index, draft, notes_context) =
             tokio::task::spawn_blocking(move || {
                 let repo = repository(&cwd);
                 let notes = repo
@@ -330,6 +331,9 @@ impl Worker {
                     repo.is_some(),
                     crate::project_memory::index(notes),
                     draft_dir.and_then(|dir| paper_core::session::Draft::load(&dir).ok().flatten()),
+                    notes_dir
+                        .map(|dir| crate::notes::context(&dir))
+                        .unwrap_or_default(),
                 ))
             })
             .await
@@ -463,7 +467,7 @@ impl Worker {
                 current.extend(self.drain(true).await?.into_iter().map(Message::User));
             }
             let instructions = self.redactor.text(&format!(
-                "{}{project_memory}{skill_context}{draft_instructions}",
+                "{}{project_memory}{skill_context}{draft_instructions}{notes_context}",
                 project.instructions()
             ));
             let mut request = self
@@ -734,6 +738,8 @@ impl Worker {
                     "Tool is outside the session grant",
                     None,
                 )
+            } else if matches!(call.name.as_str(), "notes.read" | "notes.edit") {
+                crate::notes::dispatch(&self.session_dir, &normalized).await
             } else if call.name == "vplot" {
                 tokio::select! {
                     _ = self.cancel.cancelled() => return Err(End::Cancelled),

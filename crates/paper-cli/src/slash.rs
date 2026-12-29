@@ -34,6 +34,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/model", "[MODEL]", "Choose a model and billing"),
     ("/monitor", "[ACTION]", "Manage background monitors"),
     ("/new", "[NAME]", "Start a new session"),
+    (
+        "/notes",
+        "[edit|export PATH]",
+        "Toggle, edit or export session notes",
+    ),
     ("/preset", "[NAME]", "Choose main and subagent models"),
     ("/quit", "", "Exit Paper"),
     ("/remember", "TEXT", "Save a project note"),

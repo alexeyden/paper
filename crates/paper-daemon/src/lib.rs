@@ -11,6 +11,7 @@ pub mod server;
 
 mod artifacts;
 mod monitor;
+mod notes;
 mod peer;
 mod schedule;
 mod work;

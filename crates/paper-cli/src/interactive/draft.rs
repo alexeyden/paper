@@ -11,7 +11,7 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct DraftPane {
-    dir: PathBuf,
+    pub dir: PathBuf,
     pub config: Option<Draft>,
     pub viewport: Viewport,
     pub blocks: Vec<Block>,
@@ -46,7 +46,7 @@ impl DraftPane {
         Ok(())
     }
 
-    fn open(&mut self, config: Draft) {
+    pub fn open(&mut self, config: Draft) {
         let dir = self.dir.clone();
         let blocks = vec![Block {
             id: BlockId {
@@ -162,7 +162,7 @@ impl DraftPane {
         self.config.as_ref().is_some_and(|c| c.visible) && self.refresh()
     }
 
-    fn refresh(&mut self) -> bool {
+    pub fn refresh(&mut self) -> bool {
         let Some(cfg) = &self.config else {
             return false;
         };
@@ -304,6 +304,8 @@ impl DraftPane {
     pub fn paint(
         &mut self,
         mut page: Page,
+        notes: bool,
+        tabs: bool,
         theme: Theme,
         images: &Images,
         visited: &HashSet<String>,
@@ -394,28 +396,58 @@ impl DraftPane {
             .into_iter()
             .map(|d| paint::translated(d, left, 1.))
             .collect();
+        let heading = if notes {
+            "Notes".into()
+        } else {
+            cfg.path.file_name().unwrap_or_default().to_string_lossy()
+        };
         let header = if let Some(search) = &self.search {
             format!("{} · {}", search.status(), search.field.draft)
         } else if let Some(error) = &self.error {
-            format!("Draft · {error}")
+            format!("{heading} · {error}")
         } else {
-            format!(
-                "{} · {}",
-                cfg.path.file_name().unwrap_or_default().to_string_lossy(),
-                if self.focused {
-                    "t Outline · Ctrl-F Find · Esc Prompt"
-                } else {
-                    "Shift-Tab Focus · t Outline"
-                }
-            )
+            let hint = if self.focused {
+                "t Outline · Ctrl-F Find · Esc Prompt"
+            } else {
+                "Shift-Tab Focus · t Outline"
+            };
+            if tabs && notes {
+                hint.into()
+            } else {
+                format!("{heading} · {hint}")
+            }
         };
+        if notes
+            && self.error.is_none()
+            && page.height >= 3.
+            && matches!(&self.blocks[0].content,Content::Markdown(s) if s.trim().is_empty())
+        {
+            result.commands.push(paint::text(
+                [left + page.x, 2.],
+                layout::elide("Add notes with /notes edit", page.width),
+                theme.muted,
+                false,
+            ));
+        }
         result.commands.push(Draw::Rect {
             bounds: [left, 0., page.columns, 1.],
             color: theme.background,
         });
+        let mut inset = 1;
+        if tabs && self.search.is_none() {
+            for (label, selected) in [("Draft", !notes), ("Notes", notes)] {
+                result.commands.push(paint::text(
+                    [left + inset as f32, 0.],
+                    label.to_owned(),
+                    if selected { theme.accent } else { theme.muted },
+                    false,
+                ));
+                inset += 7;
+            }
+        }
         result.commands.push(paint::text(
-            [left + 1., 0.],
-            layout::elide(&header, page.columns as usize - 2),
+            [left + inset as f32, 0.],
+            layout::elide(&header, page.columns as usize - inset - 1),
             if self.error.is_some() {
                 theme.error
             } else if self.focused {

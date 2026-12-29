@@ -42,6 +42,12 @@ Use matching Paper and Veter builds. Veter opens HTTP(S) links in your desktop b
 
 Ask for a fenced `ascii` block to trace aligned boxes, arrows, and timing diagrams. Paper paints these directly in Veter. See the [drawing syntax and example](docs/help.md#drawing-in-the-sheet).
 
+Use `/notes` for a session notebook alongside the chat. The model can keep
+working details and tasks current across context compaction. You can switch
+between Notes and Draft, use `/notes edit` to make your own changes, or
+`/notes export handoff.md` to save a copy. See [session notes](docs/help.md#session-notes)
+for what the model receives.
+
 For graphs, geometry, and transformations, ask the model to use the `vplot`
 tool. It validates JavaScript and returns diagnostics for the model to correct.
 On success it returns a Markdown image link and any layout warnings. Paper

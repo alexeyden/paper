@@ -290,6 +290,29 @@ After an upgrade, restart with `paper daemon stop` and `paper daemon start`.
 Paper restores waiting questions on restart. Review any tool reported
 as having an unknown outcome before retrying it.
 
+## Session notes
+
+Use `/notes` to open a Markdown notebook beside the conversation. Try asking
+“Keep the test machine address and our remaining checks in the notes.”
+Paper saves the notebook with this session, separately from your workspace
+draft and project memory. Hiding it with `/notes` keeps it available to the
+model. When a draft is open, click **Draft** or **Notes** to switch tabs.
+The document remains the active drafting target.
+
+- `/notes edit` opens the file in `$EDITOR` (defaults to `nvim`). Save and
+  quit to return. The model cannot change notes through its notes tool while
+  this editor is open.
+- `/notes export docs/handoff.md` creates a Markdown copy relative to the
+  session working directory. Choose a new filename. Existing files are safe.
+- Focus the pane with Shift+Tab or Ctrl+G, use Ctrl+F to search and `t` for
+  the outline. Each tab keeps its own reading position while you switch.
+
+The model can read and edit notes with `notes.read` and `notes.edit`. Once
+enabled, Paper asks it to keep confirmed facts, decisions and open tasks
+current. It includes the first 4 KiB of notes with each new turn, even after
+context compaction. The model can read the rest on demand. Keep notes under
+32 KiB and leave out secrets. The contents can be sent to your model provider.
+
 ## Drafting a document
 
 Use `/draft docs/design.md` to open a Markdown file beside the conversation.

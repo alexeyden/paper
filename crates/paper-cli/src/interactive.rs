@@ -1387,6 +1387,15 @@ impl App {
                     let selected = models
                         .iter()
                         .position(|model| *model == current)
+                        // A resumed session may refer to an unavailable plan account.
+                        // Highlight the live entry without changing accounts until Enter.
+                        .or_else(|| {
+                            models.iter().position(|model| {
+                                current.route.is_plan()
+                                    && model.route.is_plan()
+                                    && model.model == current.model
+                            })
+                        })
                         .unwrap_or_else(|| {
                             if !current.model.is_empty() {
                                 models.insert(0, current);

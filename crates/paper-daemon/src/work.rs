@@ -193,6 +193,26 @@ impl Session {
                 }
                 if let Some(preset) = &self.stored.meta.preset {
                     if preset.plan_only() && selection.route != preset.main.selection.route {
+                        // Only an explicit, validated account choice may repair a stale pin.
+                        let pinned = &preset.main.selection.route;
+                        if account.is_some()
+                            && selection.route.is_plan()
+                            && preset.targets().all(|t| &t.selection.route == pinned)
+                            && !pinned.account.as_deref().is_some_and(|id| {
+                                self.settings.auth.as_ref().is_some_and(|a| a.available(id))
+                            })
+                        {
+                            let mut updated = preset.clone();
+                            updated.main.selection = selection.clone();
+                            updated.main.effort = self.stored.meta.effort;
+                            updated.subagents.selection.route = selection.route.clone();
+                            for target in updated.routes.values_mut() {
+                                target.selection.route = selection.route.clone();
+                            }
+                            self.settings.validate_preset(&updated).map_err(invalid)?;
+                            self.append(None, Event::SessionPreset(Some(updated)))?;
+                            return Ok(json!({"selection": selection}));
+                        }
                         return Err(invalid("This preset pins the ChatGPT account. Use /preset off before changing billing or account."));
                     }
                     if selection.route.provider == paper_core::route::ProviderId::Local

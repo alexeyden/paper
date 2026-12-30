@@ -504,6 +504,62 @@ fn write_plan_accounts(env: &Env) {
 }
 
 #[tokio::test]
+async fn explicit_model_choice_repairs_only_unavailable_plan_pins() {
+    let env = Env::new();
+    fs::create_dir_all(env.config.join("paper")).unwrap();
+    write_plan_accounts(&env);
+    fs::write(
+        env.config.join("paper/config.toml"),
+        r#"
+[presets.subscription]
+model = "openai/main"
+auth = "chatgpt_plan"
+subagents = "openai/helper"
+[presets.subscription.routes]
+bulk = { effort = "medium" }
+"#,
+    )
+    .unwrap();
+    let daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let created = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"account":"account-a","preset":"subscription"}),
+        )
+        .await;
+    let id = &created["result"]["session_id"];
+    assert!(id.is_string(), "{created}");
+    let choice =
+        json!({"session_id":id,"model":"openai/main","auth":"chatgpt_plan","account":"account-b"});
+    assert!(client.call("session.model", choice.clone()).await["error"].is_object());
+    drop(client);
+    stop(daemon).await;
+
+    let path = env.config.join("paper/credentials.json");
+    let mut store: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    store["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("account-a");
+    fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let daemon = env.command(daemon_binary()).spawn().unwrap();
+    env.handshake().await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let result = client.call("session.model", choice).await;
+    assert!(result["result"].is_object(), "{result}");
+    let meta = client
+        .call("session.resolve", json!({"session_id":id}))
+        .await;
+    let preset = &meta["result"]["preset"];
+    assert_eq!(preset["main"]["selection"]["account"], "account-b");
+    assert_eq!(preset["subagents"]["selection"]["account"], "account-b");
+    assert!(!preset.to_string().contains("account-a"));
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn subscription_preset_pins_children_and_preserves_route_effort() {
     let env = Env::new();
     fs::create_dir_all(env.config.join("paper")).unwrap();

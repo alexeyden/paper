@@ -2398,12 +2398,20 @@ async fn interactive_real_binaries_render_tools_markdown_and_detach() {
         .any(|command| matches!(command, pty::Draw::Text {
         text, color: [235, 222, 201, 255], scale, ..
     } if text == "Report" && *scale == 1.8)));
-    assert!(screen
-        .commands
-        .iter()
-        .any(|command| matches!(command, pty::Draw::Text {
-        text, align: 2, ..
-    } if text == "42")));
+    let table_x = |label: &str| {
+        screen
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                pty::Draw::Text {
+                    text, align: 0, at, ..
+                } if text == label => Some(at[0]),
+                _ => None,
+            })
+            .expect("left-aligned table cell")
+    };
+    assert_eq!(table_x("42"), table_x("Lines"));
+    assert_eq!(table_x("note.txt"), table_x("File"));
     assert!(screen
         .commands
         .iter()

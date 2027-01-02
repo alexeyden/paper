@@ -904,63 +904,64 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         if columns == 0 {
             return;
         }
-        if columns > width as usize {
-            for row in rows {
-                for cell in row {
-                    self.inlines(cell, x, width, 1.0, 0);
-                }
-                self.rect([x, self.y, width, self.rule_height()], self.theme.rule);
-            }
-            return;
-        }
-        let col = (width / columns as f32).floor();
-        let gutter = f32::from(col >= 2.0);
-        let capacity = (col - gutter) as usize;
+        // A column needs room for at least one character and its padding.
+        let stacked = width < 2.0 * columns as f32;
+        let tracks = if stacked { 1 } else { columns };
+        let col = width / tracks as f32;
+        let inset = ((col - 1.0) / 2.0).clamp(0.0, 0.5);
+        let capacity = (col - 2.0 * inset).floor().max(1.0) as usize;
+        let top = self.y;
+        let rule = self.rule_height();
+        self.rect([x, self.y, width, rule], self.theme.rule);
         for (row_index, row) in rows.into_iter().enumerate() {
-            let top = self.y;
-            let mut height = 1.0_f32;
-            for (i, cell) in row.into_iter().enumerate() {
-                if cell
-                    .iter()
-                    .any(|inline| matches!(inline, Inline::Link(_) | Inline::Math(..)))
-                {
-                    self.y = top;
-                    self.inlines(
-                        cell,
-                        x + i as f32 * col,
-                        capacity as f32,
-                        1.0,
-                        u8::from(row_index == 0),
-                    );
-                    height = height.max(self.y - top);
-                    self.y = top;
-                    continue;
-                }
-                let value = markdown::plain(cell);
-                let right = row_index > 0 && value.trim().replace(',', "").parse::<f64>().is_ok();
-                let x = x + i as f32 * col + if right { col - gutter } else { 0.0 };
-                let mut y = top;
-                wrap_prose(&value, capacity, |row, source, _, first| {
-                    self.search_prose(source, &row, [x, y], 1.0, right, first);
-                    self.text(
-                        row,
-                        [x, y],
-                        1.0,
-                        Style {
-                            font: u8::from(row_index == 0),
-                            ..Style::default()
-                        },
-                        self.theme.ink,
-                        right,
-                    );
-                    y += 1.0;
-                });
-                height = height.max(y - top);
-            }
-            self.y += height + 0.18;
-            self.rect([x, self.y, width, self.rule_height()], self.theme.rule);
             self.y += 0.2;
+            let row_top = self.y;
+            let mut bottom = row_top + 1.0;
+            let font = u8::from(row_index == 0);
+            for (i, cell) in row.into_iter().enumerate() {
+                let left = x + inset + if stacked { 0.0 } else { i as f32 * col };
+                if !stacked {
+                    self.y = row_top;
+                }
+                if stacked
+                    || cell
+                        .iter()
+                        .any(|inline| matches!(inline, Inline::Link(_) | Inline::Math(..)))
+                {
+                    self.inlines(cell, left, capacity as f32, 1.0, font);
+                } else {
+                    let value = markdown::plain(cell);
+                    wrap_prose(&value, capacity, |row, source, _, first| {
+                        let at = [left, self.y];
+                        self.search_prose(source, &row, at, 1.0, false, first);
+                        self.text(
+                            row,
+                            at,
+                            1.0,
+                            Style {
+                                font,
+                                ..Style::default()
+                            },
+                            self.theme.ink,
+                            false,
+                        );
+                        self.y += 1.0;
+                    });
+                }
+                bottom = bottom.max(self.y);
+            }
+            self.y = bottom + 0.18;
+            self.rect([x, self.y, width, rule], self.theme.rule);
         }
+        let stroke = 1.0 / f32::from(self.geometry.cell[0].max(1));
+        for i in 0..=tracks {
+            let edge = (i as f32 * col - stroke / 2.0).clamp(0.0, width - stroke);
+            self.rect(
+                [x + edge, top, stroke, self.y + rule - top],
+                self.theme.rule,
+            );
+        }
+        self.y += 0.2;
     }
 
     fn inline_equation(&mut self, tex: &str, scale: f32, limit: usize) -> Equation {

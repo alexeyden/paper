@@ -195,6 +195,54 @@ fn markdown_link_hits_follow_wrapped_labels_and_table_cells() {
 }
 
 #[test]
+fn table_grid_spans_wrapped_rows_and_aligns_mixed_values() {
+    let md = markdown(1, "| Label | Value |\n|---|---:|\n| two words here | 100% |\n| Count | 4044 |\n| Other | [text](file.md) |");
+    let layout = Layout::build(
+        &md,
+        true,
+        Geometry {
+            width: 21,
+            cell: [10, 20],
+        },
+        Theme::LIGHT,
+        &|_| None,
+    );
+    let mut vertical = Vec::new();
+    let mut horizontal = Vec::new();
+    let mut values = Vec::new();
+    for item in &layout.items {
+        match item {
+            Item::Draw(Draw::Rect { bounds, color }) if *color == Theme::LIGHT.rule => {
+                if bounds[2] == 0.1 {
+                    vertical.push(*bounds);
+                } else {
+                    horizontal.push(*bounds);
+                }
+            }
+            Item::Draw(Draw::Text {
+                at, text, right, ..
+            }) => {
+                assert!(!right);
+                if matches!(text.as_str(), "Value" | "100%" | "4044" | "text") {
+                    assert_eq!(at[0], 11.0);
+                    values.push(text.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(values, ["Value", "100%", "4044", "text"]);
+    assert_eq!(horizontal.len(), 5);
+    assert!(horizontal[2][1] - horizontal[1][1] > 2.0);
+    assert_eq!(vertical.len(), 3);
+    for (bounds, left) in vertical.iter().zip([0.0, 10.45, 20.9]) {
+        assert!((bounds[0] - left).abs() < 0.001);
+        assert_eq!(bounds[1], horizontal[0][1]);
+        assert_eq!(bounds[1] + bounds[3], horizontal[4][1] + horizontal[4][3]);
+    }
+}
+
+#[test]
 fn fixed_metrics_markdown_and_disclosure() {
     let md = markdown(1, "# Guide\n\nText **bold** *italic* and `chip`\n\n> A quote\n\n- First\n- Second\n\n```sh\necho 雪\n```\n\n| Label | Value |\n|---|---:|\n| Wide 猫 | 42 |\n\n![tiny](tiny.png) ![missing](bad.png)");
     let geometry = Geometry {
@@ -206,7 +254,7 @@ fn fixed_metrics_markdown_and_disclosure() {
     });
     let runs = shape(&layout);
     assert_eq!(runs[0], ("Guide".into(), 1.8, false));
-    assert!(runs.contains(&("42".into(), 1.0, true)));
+    assert!(runs.contains(&("42".into(), 1.0, false)));
     assert!(layout.items.iter().any(
         |item| matches!(item, Item::Draw(Draw::Text { text, font: 2, .. }) if text == "italic")
     ));

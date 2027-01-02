@@ -1392,6 +1392,9 @@ impl App {
                         .or_else(|| {
                             models.iter().position(|model| {
                                 current.route.is_plan()
+                                    && current.route.account.as_deref().is_some_and(|id| {
+                                        value["unavailable_account"].as_str() == Some(id)
+                                    })
                                     && model.route.is_plan()
                                     && model.model == current.model
                             })
@@ -1714,7 +1717,7 @@ impl App {
                     live,
                     Command::Operation {
                         method: "model.list",
-                        args: json!({}),
+                        args: json!({"pinned_account":self.transcript.route.account}),
                     },
                 ) {
                     self.composer.accepted(self.composer.draft.clone());
@@ -2131,7 +2134,7 @@ impl App {
                     live,
                     Command::Operation {
                         method: "model.list",
-                        args: json!({}),
+                        args: json!({"pinned_account":self.transcript.route.account}),
                     },
                 );
                 continue;
@@ -3336,13 +3339,6 @@ impl App {
             );
             lines.truncate(room - editor_height);
             let prompt_row = lines.len();
-            lines.extend(
-                editor
-                    .iter()
-                    .skip(first)
-                    .take(editor_height)
-                    .map(|line| format!("{prompt}{line}")),
-            );
             let mut draws = paint_dialog(
                 page,
                 rows,
@@ -3355,6 +3351,15 @@ impl App {
                     "/login Sign in · /model Pick model · /help Manual · /quit"
                 },
             );
+            for (row, line) in editor.iter().skip(first).take(editor_height).enumerate() {
+                paint_prompt_line(
+                    &mut draws,
+                    self.theme,
+                    page.x,
+                    DIALOG_BODY_Y + (prompt_row + row) as f32,
+                    &format!("{prompt}{line}"),
+                );
+            }
             if editor_height > 0 {
                 draws.push(paint_caret(
                     page,
@@ -3895,12 +3900,7 @@ impl App {
             ));
         } else {
             for (row, line) in editor.iter().skip(first).take(editor_height).enumerate() {
-                commands.push(paint::text(
-                    [edit_x, edit_y + row as f32],
-                    line.clone(),
-                    self.theme.ink,
-                    false,
-                ));
+                paint_prompt_line(&mut commands, self.theme, edit_x, edit_y + row as f32, line);
             }
         }
         if !self.sheet_focus
@@ -4327,6 +4327,37 @@ fn paint_search(page: Page, rows: u16, theme: Theme, search: &Search, loading: b
         y,
     ));
     draws
+}
+
+// Veter advances glyphs by fractional font metrics, while the caret uses
+// terminal cells. Re-anchor only at whitespace so each word stays in one run.
+fn paint_prompt_line(draws: &mut Vec<Draw>, theme: Theme, x: f32, y: f32, line: &str) {
+    let mut start = 0;
+    let mut column = 0;
+    let mut width = 0;
+    let mut after_space = false;
+    for (offset, ch) in line.char_indices() {
+        let cells = ch.width().unwrap_or(0);
+        if after_space && !ch.is_whitespace() && cells > 0 {
+            draws.push(paint::text(
+                [x + column as f32, y],
+                line[start..offset].into(),
+                theme.ink,
+                false,
+            ));
+            column += width;
+            width = 0;
+            start = offset;
+        }
+        width += cells;
+        after_space = ch.is_whitespace();
+    }
+    draws.push(paint::text(
+        [x + column as f32, y],
+        line[start..].into(),
+        theme.ink,
+        false,
+    ));
 }
 
 fn paint_caret(page: Page, theme: Theme, x: f32, y: f32) -> Draw {

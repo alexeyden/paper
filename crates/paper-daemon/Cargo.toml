@@ -34,4 +34,5 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+unicode-width.workspace = true
 rusqlite = "0.30"

@@ -69,6 +69,15 @@ fn wire_input(history: &[Message], model: &str, plan: bool) -> Vec<Value> {
     for message in history {
         match message {
             Message::User(text) => input.push(json!({"role":"user","content":text})),
+            Message::UserImages { text, images } => {
+                let mut content = vec![json!({"type":"input_text","text":text})];
+                content.extend(
+                    images
+                        .iter()
+                        .map(|image| json!({"type":"input_image","image_url":image.0.as_ref()})),
+                );
+                input.push(json!({"role":"user","content":content}));
+            }
             Message::Assistant {
                 text,
                 calls,
@@ -95,10 +104,16 @@ fn wire_input(history: &[Message], model: &str, plan: bool) -> Vec<Value> {
                     }));
                 }
             }
-            Message::Tool { call, result } => input.push(json!({
-                "type":"function_call_output","call_id":call.id,
-                "output":serde_json::to_string(result).expect("serializable tool result"),
-            })),
+            Message::Tool { call, result } => {
+                let output = match &result.image {
+                    Some(image) => json!([{"type":"input_image","image_url":image.0.as_ref()}]),
+                    None => Value::String(
+                        serde_json::to_string(result).expect("serializable tool result"),
+                    ),
+                };
+                input
+                    .push(json!({"type":"function_call_output","call_id":call.id,"output":output}));
+            }
         }
     }
     input

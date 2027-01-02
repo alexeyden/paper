@@ -1170,7 +1170,23 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
                 if has_image {
                     self.search_prose(raw, shown, [left, self.y], scale, false, false);
                 }
-                self.inline_run(shown, left, scale, run);
+                // Veter shapes each run in fractional pixels, but the next
+                // style starts at a cell boundary. Distribute that difference
+                // over real word spaces instead of leaving it at the join.
+                if stop < visible && run.equation.is_none() && !run.style.chip {
+                    let mut word_x = left;
+                    let mut words = shown.split_inclusive(char::is_whitespace).peekable();
+                    while let Some(word) = words.next() {
+                        // Keep punctuation flush with the preceding word.
+                        let right = words.peek().is_none()
+                            && text[stop..visible]
+                                .starts_with(|ch: char| ch.is_ascii_punctuation());
+                        self.inline_run(word, word_x, scale, run, right);
+                        word_x += word.width() as f32 * scale;
+                    }
+                } else {
+                    self.inline_run(shown, left, scale, run, false);
+                }
                 left += shown.width() as f32 * scale;
                 offset = stop;
             }
@@ -1191,7 +1207,7 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         }
     }
 
-    fn inline_run(&mut self, text: &str, x: f32, scale: f32, run: &InlineRun) {
+    fn inline_run(&mut self, text: &str, x: f32, scale: f32, run: &InlineRun, right: bool) {
         if text.is_empty() {
             return;
         }
@@ -1211,7 +1227,12 @@ impl<F: Fn(&str) -> Option<[u32; 2]>> Builder<'_, F> {
         if let Some(index) = run.link {
             self.link_hit(index, [x, self.y, text.width() as f32 * scale, scale]);
         }
-        self.text(text.to_owned(), at, scale, style, color, false);
+        let anchor = if right {
+            [x + text.width() as f32 * scale, self.y]
+        } else {
+            at
+        };
+        self.text(text.to_owned(), anchor, scale, style, color, right);
     }
 }
 

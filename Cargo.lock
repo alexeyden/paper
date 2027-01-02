@@ -1436,6 +1436,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-width",
  "uuid",
 ]
 

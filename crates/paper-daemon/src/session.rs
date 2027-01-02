@@ -1476,6 +1476,11 @@ impl Session {
         };
         let text = self.settings.redactor.text(&text);
         let current = vec![paper_providers::Message::User(text.clone())];
+        let attachments = if matches!(source, None | Some(InputSource::User { .. })) {
+            crate::vision::paths(&text)
+        } else {
+            Vec::new()
+        };
         let goal = source.as_ref().and_then(|source| source.goal_id().cloned());
         let user_prompt = source.is_none();
         let accepted = match (submission, source) {
@@ -1506,7 +1511,8 @@ impl Session {
                 status: Status::Busy,
             },
         )?;
-        let worker = self.worker(id.clone(), goal, sender);
+        let mut worker = self.worker(id.clone(), goal, sender);
+        worker.attachments = attachments;
         tokio::spawn(worker.run(
             history.exchanges,
             history.memory,
@@ -1530,6 +1536,7 @@ impl Session {
             cancel: cancel.clone(),
         });
         Worker {
+            attachments: Vec::new(),
             allowed: self.stored.meta.policy.as_ref().map(|p| p.tools.clone()),
             goal,
             token_budget: self

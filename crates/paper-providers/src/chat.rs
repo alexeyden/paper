@@ -261,7 +261,9 @@ impl ChatCompletions {
 
 fn wire_message(message: &Message) -> Value {
     match message {
-        Message::User(text) => json!({"role":"user","content":text}),
+        Message::User(text) | Message::UserImages { text, .. } => {
+            json!({"role":"user","content":text})
+        }
         Message::Assistant {
             text,
             reasoning,

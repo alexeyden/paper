@@ -90,6 +90,29 @@ sends your request to the model with the selected skill.
 - Esc closes dialogs or cancels an active turn. Press Ctrl+C twice or use
   `/quit` to close the sheet. The daemon continues running.
 
+## Local images
+
+With a vision-capable ChatGPT or OpenAI model, put `@` before a local image
+path to attach it. Tab completes relative paths. Use double quotes after
+`@` for paths with spaces.
+
+```text
+What caused the error in @./screenshot.png?
+Compare @before.jpg with @"screenshots/after edit.webp"
+```
+
+Paper reads files on the machine running paperd. Relative paths start in the
+session working directory. Absolute paths and `~/` also work. A plain path
+stays text. The model can use `view_image` to inspect a local file by path,
+including a file created by a tool.
+
+Paper sends decoded pixels to the selected provider. Attach up to four PNG,
+JPEG or WebP files per prompt, each up to 10 MiB and 8192 pixels per side,
+subject to decoder memory limits. Paper scales the longest side to at most
+2048 pixels and strips file metadata. The encoded PNG must fit in 10 MiB.
+Session history stores the prompt and tool activity. To inspect pixels again
+after a turn or a resumed question, reattach the file or ask Paper to reopen it.
+
 ## Sign-in, models and billing
 
 `/help` opens this manual. `/login` adds credentials. `/auth status` shows

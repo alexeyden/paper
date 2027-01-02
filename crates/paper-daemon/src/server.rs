@@ -840,8 +840,12 @@ impl Connection {
                 #[derive(Deserialize)]
                 struct CatalogRequest {
                     route: Option<Route>,
+                    pinned_account: Option<String>,
                 }
-                let CatalogRequest { route } = params(if request.params.is_null() {
+                let CatalogRequest {
+                    route,
+                    pinned_account,
+                } = params(if request.params.is_null() {
                     json!({})
                 } else {
                     request.params
@@ -934,7 +938,18 @@ impl Connection {
                         .then_with(|| left.route.auth.label().cmp(right.route.auth.label()))
                 });
                 models.dedup();
-                Ok(json!({"models":models,"errors":errors}))
+                let mut catalog = json!({"models":models,"errors":errors});
+                if let Some(id) = pinned_account {
+                    if state
+                        .settings
+                        .auth
+                        .as_ref()
+                        .is_some_and(|auth| !auth.available(&id))
+                    {
+                        catalog["unavailable_account"] = json!(id);
+                    }
+                }
+                Ok(catalog)
             }
             "daemon.stop" => {
                 self.stop_after_reply = true;

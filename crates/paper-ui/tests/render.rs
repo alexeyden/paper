@@ -1442,3 +1442,53 @@ fn ascii_discrete_shading_merges_runs_without_interpolation() {
     assert_eq!(colors.len(), 4);
     assert!(colors.windows(2).all(|p| p[0] < p[1]));
 }
+
+#[test]
+fn bold_boundaries_keep_punctuation_and_sentence_spacing() {
+    let source = "We left off after completing **5.A.11 and 5.A.12**, with both sets.\n\nWe had reached a pretty good point: **we found a small set of processing configurations that covers all 20 eligible images.** The next challenge.";
+    let layout = Layout::build(
+        &markdown(1, source),
+        true,
+        Geometry {
+            width: 180,
+            cell: [10, 20],
+        },
+        Theme::LIGHT,
+        &|_| None,
+    );
+    let anchor = |prefix: &str, bold: bool, aligned_right: bool| {
+        layout
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Draw(Draw::Text {
+                    text,
+                    at,
+                    font,
+                    right,
+                    ..
+                }) if text.starts_with(prefix)
+                    && (*font & 1 != 0) == bold
+                    && *right == aligned_right =>
+                {
+                    Some(*at)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing anchor for {prefix}"))
+    };
+    assert_eq!(anchor("5.A.12", true, true), anchor(", with", false, false));
+    let [x, y] = anchor("completing ", false, false);
+    assert_eq!(
+        anchor("5.A.11", true, false),
+        [x + "completing ".len() as f32, y]
+    );
+    let [x, y] = anchor("images.", true, false);
+    assert_eq!(
+        anchor(" The next", false, false),
+        [x + "images.".len() as f32, y]
+    );
+    assert!(shape(&layout)
+        .iter()
+        .any(|(word, _, _)| word == "configurations "));
+}

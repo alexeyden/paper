@@ -279,6 +279,34 @@ pub enum Draw {
     },
 }
 
+// A prompt line can span multiple adjacent VGE runs.
+pub fn text_rows<'a>(draws: impl IntoIterator<Item = &'a Draw>) -> Vec<([f32; 2], String)> {
+    use unicode_width::UnicodeWidthChar;
+    let mut rows: Vec<([f32; 2], String)> = Vec::new();
+    let mut next = None;
+    for draw in draws {
+        let Draw::Text {
+            at,
+            text,
+            scale,
+            align,
+            ..
+        } = draw
+        else {
+            next = None;
+            continue;
+        };
+        if *align == 0 && next == Some(*at) {
+            rows.last_mut().unwrap().1.push_str(text);
+        } else {
+            rows.push((*at, text.clone()));
+        }
+        let cells = text.chars().filter_map(|ch| ch.width()).sum::<usize>();
+        next = (*align == 0).then_some([at[0] + cells as f32 * scale, at[1]]);
+    }
+    rows
+}
+
 impl Screen {
     pub fn element(&self, part: &str) -> Option<&Element> {
         self.elements
@@ -287,10 +315,9 @@ impl Screen {
 
     pub fn text(&self, part: &str, value: &str) -> bool {
         self.element(part).is_some_and(|element| {
-            element
-                .commands
+            text_rows(&element.commands)
                 .iter()
-                .any(|draw| matches!(draw, Draw::Text { text, .. } if text.contains(value)))
+                .any(|(_, text)| text.contains(value))
         })
     }
 

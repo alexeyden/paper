@@ -15,6 +15,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
     let string = json!({"type":"string"});
     let positive = json!({"type":"integer","minimum":1});
     [
+        ("view_image", "Inspect a local PNG, JPEG or WebP image. Use an absolute path or a path relative to the session working directory. Reopen images from previous turns when needed.", json!({"path":path}), &["path"][..]),
         ("fs.read", "Read numbered UTF-8 lines from a file as \"number<TAB>text\" lines.", json!({"path":path,"start_line":positive,"limit":positive}), &["path"][..]),
         ("fs.list", "List names in a directory grouped by kind. Defaults to the working directory.", json!({"path":path}), &[]),
         ("fs.glob", "Find paths by glob, relative to the base directory. Recursive ** is supported. Directories end with a slash. Symlinks are not followed.", json!({"path":path,"pattern":string}), &["pattern"]),

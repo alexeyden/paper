@@ -22,8 +22,20 @@ pub struct ToolError {
     pub message: String,
 }
 
+/// Ephemeral provider input. Never serialize pixels into events or summaries.
+#[derive(Clone)]
+pub struct ImageInput(pub std::sync::Arc<str>);
+
+impl std::fmt::Debug for ImageInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<image>")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
+    #[serde(skip)]
+    pub image: Option<ImageInput>,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
@@ -34,6 +46,7 @@ pub struct ToolResult {
 impl ToolResult {
     pub fn success(data: Value) -> Self {
         Self {
+            image: None,
             ok: true,
             data: Some(data),
             error: None,
@@ -42,6 +55,7 @@ impl ToolResult {
 
     pub fn failure(code: &str, message: impl Into<String>, data: Option<Value>) -> Self {
         Self {
+            image: None,
             ok: false,
             data,
             error: Some(ToolError {

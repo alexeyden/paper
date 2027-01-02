@@ -31,10 +31,10 @@ async fn show_welcome_caret(pty: &mut Pty, draft: &str, column: f32) {
         let Some(chrome) = pty.screen.element("chrome") else {
             return false;
         };
-        let Some([x, y]) = chrome.commands.iter().find_map(|draw| match draw {
-            Draw::Text { at, text, .. } if text == &prompt => Some(*at),
-            _ => None,
-        }) else {
+        let Some(([x, y], _)) = interactive::pty::text_rows(&chrome.commands)
+            .into_iter()
+            .find(|(_, text)| text == &prompt)
+        else {
             return false;
         };
         chrome.commands.iter().any(|draw| {

@@ -30,6 +30,11 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, serde::Serialize)]
 pub enum Message {
     User(String),
+    UserImages {
+        text: String,
+        #[serde(skip)]
+        images: Vec<paper_core::tool::ImageInput>,
+    },
     Assistant {
         text: String,
         reasoning: String,

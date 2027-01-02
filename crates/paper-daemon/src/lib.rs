@@ -5,6 +5,7 @@ mod redact;
 mod session;
 mod storage;
 mod turn;
+mod vision;
 mod vplot;
 
 pub mod server;

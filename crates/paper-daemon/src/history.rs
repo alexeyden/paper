@@ -111,7 +111,7 @@ pub(crate) fn fallback_summary(messages: &[Message]) -> String {
     let mut recent_bytes = 0;
     for message in messages {
         match message {
-            Message::User(text) => {
+            Message::User(text) | Message::UserImages { text, .. } => {
                 append_bounded(
                     &mut requests,
                     &mut request_bytes,

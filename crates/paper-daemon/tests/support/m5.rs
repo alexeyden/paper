@@ -1160,3 +1160,94 @@ async fn local_alias_pins_chat_requests_and_child_models() {
     ));
     stop(process).await;
 }
+
+#[tokio::test]
+async fn image_inputs_reach_responses_without_persisting_or_reopening_pixels() {
+    let (openai, requests) = mock_at(
+        "POST /v1/responses HTTP/1.1\r\n",
+        vec![
+            Response::Stream(completed(vec![function(
+                "look",
+                "view_image",
+                json!({"path":"second.webp"}),
+            )])),
+            Response::Stream(answer("Compared")),
+            Response::Stream(answer("Done")),
+        ],
+    )
+    .await;
+    let env = Env::new();
+    let first = env.cwd.join("first image.png");
+    let second = env.cwd.join("second.webp");
+    image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
+        .save(&first)
+        .unwrap();
+    image::RgbImage::from_pixel(2, 2, image::Rgb([0, 255, 0]))
+        .save(&second)
+        .unwrap();
+    let process = daemon(&env, &openai, &openai, "deepseek").await;
+    let mut client = RpcClient::connect(&env.socket()).await;
+    let created = client
+        .call(
+            "session.create",
+            json!({"cwd":env.cwd,"provider":"openai","model":"gpt-fixture"}),
+        )
+        .await;
+    let id = &created["result"]["session_id"];
+    let turn = prompt(
+        &mut client,
+        id,
+        r#"Compare @"first image.png" with second.webp"#,
+    )
+    .await;
+    let end = terminal(&env, id, &turn).await;
+    assert!(matches!(end.event, Event::TurnCompleted(_)), "{end:?}");
+    fs::remove_file(first).unwrap();
+    fs::remove_file(second).unwrap();
+    let next = prompt(&mut client, id, "Follow up").await;
+    assert!(matches!(
+        terminal(&env, id, &next).await.event,
+        Event::TurnCompleted(_)
+    ));
+    let requests = requests.await.unwrap();
+    let first = &requests[0]["input"][0]["content"];
+    assert_eq!(first[0]["type"], "input_text");
+    assert_eq!(first[1]["type"], "input_image");
+    assert_eq!(first.as_array().unwrap().len(), 2);
+    assert!(requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "view_image"));
+    let output = &requests[1]["input"][2];
+    assert_eq!(output["call_id"], "call_look");
+    assert_eq!(output["output"][0]["type"], "input_image");
+    for (item, expected) in [
+        (&first[1], [255, 0, 0]),
+        (&output["output"][0], [0, 255, 0]),
+    ] {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(
+                item["image_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:image/png;base64,")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(0, 0)
+                .0,
+            expected
+        );
+    }
+    assert!(!requests[2].to_string().contains("data:image"));
+    assert!(!fs::read_to_string(m3::journal_path(&env, id))
+        .unwrap()
+        .contains("data:image"));
+    stop(process).await;
+}

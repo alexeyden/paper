@@ -35,6 +35,7 @@ const REPORT_INSTRUCTIONS: &str = "Final round. Write a concise report to the pa
 pub(crate) const SUMMARY_INSTRUCTIONS: &str = "Write memory for a later coding agent. The user message is a JSON dump of earlier conversation. Preserve user goals, constraints, decisions, completed work, tool outcomes, and unfinished work. Do not continue the conversation, do not call tools, and never emit tool-call syntax or XML/DSML markup. Reply with concise factual prose only.";
 
 pub(crate) struct Worker {
+    pub attachments: Vec<String>,
     pub allowed: Option<Vec<String>>,
     pub id: TurnId,
     pub goal: Option<GoalId>,
@@ -308,6 +309,33 @@ impl Worker {
             .as_ref()
             .map_err(|error| End::Provider(error.to_string()))?;
         self.check_cancel()?;
+        if !self.attachments.is_empty() {
+            if !self.permits("view_image") {
+                return Err(End::Provider(
+                    "Image input requires an OpenAI or ChatGPT session with view_image access"
+                        .into(),
+                ));
+            }
+            if self.attachments.len() > crate::vision::MAX_IMAGES {
+                return Err(End::Provider("Attach up to four images per prompt".into()));
+            }
+            let mut images = Vec::new();
+            for path in &self.attachments {
+                self.check_cancel()?;
+                images.push(
+                    crate::vision::load(&self.cwd, path.clone())
+                        .await
+                        .map_err(|e| End::Provider(format!("Cannot attach {path}: {e}")))?,
+                );
+            }
+            let [Message::User(text)] = current.as_mut_slice() else {
+                return Err(End::Storage);
+            };
+            current[0] = Message::UserImages {
+                text: std::mem::take(text),
+                images,
+            };
+        }
         let cwd = self.cwd.clone();
         let paths = self.skill_paths.clone();
         let catalog = self.catalog.clone();
@@ -352,7 +380,7 @@ impl Worker {
         let invoked = turn_messages
             .iter()
             .find_map(|message| match message {
-                Message::User(text) => text
+                Message::User(text) | Message::UserImages { text, .. } => text
                     .trim_start()
                     .strip_prefix("/skill ")
                     .and_then(|tail| tail.split_whitespace().next()),
@@ -486,6 +514,7 @@ impl Worker {
             let charge = self.begin_request(&mut request).await?;
             let mut usage = None;
             let request_bytes = request_bytes(&request);
+            let has_images = image_allowance(&request) > 0;
             let mut stream = match self.stream(request).await {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -538,7 +567,7 @@ impl Worker {
                 spent = spent.saturating_add(usage.child_budget_tokens());
                 usage.selection = Some(self.selection.clone());
                 usage.cost_estimate = self.price.as_ref().map(|price| price.estimate(&usage));
-                if usage.prompt_tokens > 0 {
+                if usage.prompt_tokens > 0 && !has_images {
                     let observed =
                         (usage.prompt_tokens as f64 / request_bytes.max(1) as f64).clamp(0.05, 2.0);
                     let calibrated = ratio.map_or(observed, |old| old * 0.75 + observed * 0.25);
@@ -673,6 +702,13 @@ impl Worker {
             for (call, result) in &results {
                 project.observe(call, result);
             }
+            // Tool images are needed for the next inference only. Keep the
+            // metadata for later rounds without accumulating pixel buffers.
+            for message in current.iter_mut() {
+                if let Message::Tool { result, .. } = message {
+                    result.image = None;
+                }
+            }
             current.extend(round(text.safe, reasoning.safe, &results, replay));
             if let Some(seq) = committed {
                 rounds.push((seq, current.len()));
@@ -740,6 +776,14 @@ impl Worker {
                 )
             } else if matches!(call.name.as_str(), "notes.read" | "notes.edit") {
                 crate::notes::dispatch(&self.session_dir, &normalized).await
+            } else if call.name == "view_image" {
+                if results.iter().filter(|(_, r)| r.image.is_some()).count()
+                    >= crate::vision::MAX_IMAGES
+                {
+                    ToolResult::failure("image_limit", "View up to four images per round", None)
+                } else {
+                    crate::vision::view(&self.cwd, &normalized.arguments).await
+                }
             } else if call.name == "vplot" {
                 tokio::select! {
                     _ = self.cancel.cancelled() => return Err(End::Cancelled),
@@ -827,6 +871,11 @@ impl Worker {
     }
 
     fn permits(&self, name: &str) -> bool {
+        if name == "view_image"
+            && self.selection.route.provider != paper_core::route::ProviderId::Openai
+        {
+            return false;
+        }
         self.allowed
             .as_ref()
             .is_none_or(|tools| tools.iter().any(|t| t == name))
@@ -1018,12 +1067,14 @@ impl Worker {
         if let Some(error) = &mut result.error {
             error.message = self.redactor.text(&error.message);
         }
+        let image = result.image.take();
         self.store(Event::ToolCompleted {
             call_id: call.id.clone(),
             name: call.name.clone(),
             result: result.clone(),
         })
         .await?;
+        result.image = image;
         Ok(result)
     }
 
@@ -1156,8 +1207,9 @@ impl Worker {
         (instructions, skill_tools, has_repo): (&str, bool, bool),
     ) -> Result<CompletionRequest, End> {
         let ratio = ratio.unwrap_or(0.25);
-        let estimate =
-            |request: &CompletionRequest| (request_bytes(request) as f64 * ratio).ceil() as usize;
+        let estimate = |request: &CompletionRequest| {
+            (request_bytes(request) as f64 * ratio).ceil() as usize + image_allowance(request)
+        };
         let make = |memory: Option<&Memory>, current: &[Message], spent: u64| {
             let mut history = memory.map_or_else(Vec::new, |memory| {
                 vec![Message::User(format!(
@@ -1431,7 +1483,7 @@ impl Worker {
         let Some(goal) = &self.goal else {
             return Ok(None);
         };
-        let estimate = request_bytes(request) as u64 + 4096;
+        let estimate = (request_bytes(request) + image_allowance(request)) as u64 + 4096;
         let (reply, result) = oneshot::channel();
         self.session
             .send(Command::GoalRequest {
@@ -1484,7 +1536,9 @@ fn report_transcript(history: &[Message]) -> String {
     let mut transcript = String::new();
     for message in history {
         match message {
-            Message::User(text) => writeln!(transcript, "Request: {text}"),
+            Message::User(text) | Message::UserImages { text, .. } => {
+                writeln!(transcript, "Request: {text}")
+            }
             Message::Assistant { text, .. } if crate::history::usable_report(text) => {
                 writeln!(transcript, "Progress: {text}")
             }
@@ -1502,6 +1556,20 @@ fn report_transcript(history: &[Message]) -> String {
         .expect("write to string");
     }
     transcript
+}
+
+// Reserve context separately from text calibration. Pixel costs vary by model.
+fn image_allowance(request: &CompletionRequest) -> usize {
+    request
+        .history
+        .iter()
+        .map(|message| match message {
+            Message::UserImages { images, .. } => images.len(),
+            Message::Tool { result, .. } => usize::from(result.image.is_some()),
+            _ => 0,
+        })
+        .sum::<usize>()
+        * 2048
 }
 
 fn request_bytes(request: &CompletionRequest) -> usize {

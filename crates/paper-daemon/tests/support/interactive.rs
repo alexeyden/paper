@@ -532,13 +532,12 @@ async fn interactive_status_stays_below_and_aligned_with_the_prompt_on_resize() 
         let Some(chrome) = pty.screen.element("chrome") else {
             return false;
         };
+        let lines = pty::text_rows(&chrome.commands);
         let row = |matches: &dyn Fn(&str) -> bool| {
-            chrome.commands.iter().find_map(|draw| match draw {
-                pty::Draw::Text { at, text, .. } if matches(text) => {
-                    Some((*at, text.chars().count()))
-                }
-                _ => None,
-            })
+            lines
+                .iter()
+                .find(|(_, text)| matches(text))
+                .map(|(at, text)| (*at, text.chars().count()))
         };
         let Some(([x, y], status_width)) = row(&|text| text.starts_with("Ready")) else {
             return false;
@@ -587,11 +586,16 @@ async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
             return false;
         };
         let chrome = format!("{prefix}chrome");
-        let draws: Vec<_> = pty
+        // A text row can straddle two command batches.
+        let mut batches: Vec<_> = pty
             .screen
             .elements
             .iter()
             .filter(|(id, _)| id.starts_with(&chrome))
+            .collect();
+        batches.sort_by_key(|(id, _)| id.rsplit('.').next().unwrap().parse::<usize>().unwrap_or(0));
+        let draws: Vec<_> = batches
+            .into_iter()
             .flat_map(|(_, element)| &element.commands)
             .collect();
         let bottom = f32::from(rows - 1);
@@ -608,13 +612,13 @@ async fn prompt_border_and_scrollbar_follow_the_visible_draft() {
             matches!(draw, pty::Draw::Text { at, text, .. }
                 if at[1] == bottom && text.starts_with("Ready"))
         });
+        let lines = pty::text_rows(draws.iter().copied());
         let shown = (1..=11).all(|row| {
             let item = format!("draft {row:02}");
             let y = top + row as f32 - first as f32;
-            let displayed = draws.iter().any(|draw| {
-                matches!(draw, pty::Draw::Text { at, text, .. }
-                    if at[1] == y && text.contains(&item))
-            });
+            let displayed = lines
+                .iter()
+                .any(|(at, text)| at[1] == y && text.contains(&item));
             displayed == (first..=last).contains(&row)
         });
         let scrollbar = draws.iter().find_map(|draw| match draw {
@@ -1030,6 +1034,50 @@ async fn prompt_patches_only_the_text_and_caret_until_wrapping() {
 }
 
 #[tokio::test]
+async fn prompt_spaces_anchor_words_to_caret_cells_after_edits() {
+    let env = Env::new();
+    let (mut terminal, mut peer) = interactive_peer(&env).await;
+    let aligned = |pty: &pty::Pty, col: f32, caret: f32| {
+        let Some(chrome) = pty.screen.element("chrome") else {
+            return false;
+        };
+        let Some([x, y]) = chrome.commands.iter().find_map(|draw| match draw {
+            pty::Draw::Text { at, text, .. } if text == "A   " => Some(*at),
+            _ => None,
+        }) else {
+            return false;
+        };
+        // Inspect the actual draw commands. Joining adjacent runs would hide
+        // a visible gap if Veter had to reposition midway through a word.
+        chrome.commands.iter().any(|draw| {
+            matches!(draw, pty::Draw::Text { at, text, .. }
+                if text == "postprocessing" && *at == [x + col, y])
+        }) && chrome.commands.iter().any(|draw| {
+            matches!(draw, pty::Draw::Rect([left, top, 0.14, 0.8])
+                if *left == x + caret - 0.07 && *top == y + 0.1)
+        })
+    };
+    terminal.send("   猫    postprocessing".as_bytes()).await;
+    terminal
+        .until("one uninterrupted word after spaces", |p| {
+            aligned(p, 10.0, 24.0)
+        })
+        .await;
+    terminal
+        .send(&b"\x1b[D".repeat("postprocessing".len()))
+        .await;
+    terminal.send(b"\x7f\x7f").await;
+    terminal
+        .until("delete two spaces", |p| aligned(p, 8.0, 8.0))
+        .await;
+    terminal.send(b" \r").await;
+    let submitted = expect_cli_request(&mut peer, "session.prompt").await;
+    assert_eq!(submitted["params"]["text"], "A   猫   postprocessing");
+    terminal.send(b"\x03\x03").await;
+    verify_pty_exit(terminal).await;
+}
+
+#[tokio::test]
 async fn interactive_prompt_moves_by_character_word_and_line_with_a_centered_caret() {
     let env = Env::new();
     let (mut terminal, mut peer) = interactive_peer(&env).await;
@@ -1040,10 +1088,10 @@ async fn interactive_prompt_moves_by_character_word_and_line_with_a_centered_car
         let Some(chrome) = pty.screen.element("chrome") else {
             return false;
         };
-        let Some([x, y]) = chrome.commands.iter().find_map(|draw| match draw {
-            pty::Draw::Text { at, text, .. } if text.contains("beta gamma") => Some(*at),
-            _ => None,
-        }) else {
+        let Some(([x, y], _)) = pty::text_rows(&chrome.commands)
+            .into_iter()
+            .find(|(_, text)| text.contains("beta gamma"))
+        else {
             return false;
         };
         chrome.commands.iter().any(|draw| {
@@ -2934,6 +2982,26 @@ async fn interactive_model_picker_enter_keeps_the_exact_pinned_plan_selection() 
         assert!(terminal.screen.text("chrome", "openai/gpt-fixture"));
         assert!(!terminal.screen.text("chrome", "ChatGPT plan"));
     }
+
+    // A confirmed stale pin can be replaced explicitly with the live account.
+    terminal.send(b"\x0f").await;
+    let list = expect_cli_request(&mut peer, "model.list").await;
+    assert_eq!(list["params"]["pinned_account"], "account-a");
+    reply_to_cli(
+        &mut peer,
+        &list,
+        json!({"models":[plan_b],"unavailable_account":"account-a"}),
+    )
+    .await;
+    terminal
+        .until("replacement picker", |pty| {
+            pty.screen.text("chrome", "Enter Apply")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    let change = expect_cli_request(&mut peer, "session.model").await;
+    assert_eq!(change["params"]["account"], "account-b");
+    reply_to_cli(&mut peer, &change, json!({"selection":plan_b})).await;
 
     terminal.send(b"\x03\x03").await;
     verify_pty_exit(terminal).await;

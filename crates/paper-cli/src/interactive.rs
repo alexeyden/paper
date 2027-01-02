@@ -1784,6 +1784,10 @@ impl App {
             });
         match command {
             "/quit" if argument.is_empty() => return true,
+            "/fork" if self.connected && !self.connecting && self.turn.ack_deadline().is_none() => {
+                let name = (!argument.is_empty()).then(|| argument.to_owned());
+                self.connecting = self.dispatch(live, Command::Fork(name));
+            }
             "/new" if self.connected && !self.connecting && self.turn.ack_deadline().is_none() => {
                 let mut selection = Selection {
                     name: (!argument.is_empty()).then(|| argument.to_owned()),
@@ -1827,7 +1831,7 @@ impl App {
                     self.composer.accepted(self.composer.draft.clone());
                 }
             }
-            "/new" | "/resume" | "/rename" => {}
+            "/fork" | "/new" | "/resume" | "/rename" => {}
             _ if !self.connected
                 || matches!(self.turn, Turn::Pending { .. })
                 || self.connecting => {}

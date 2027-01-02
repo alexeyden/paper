@@ -1164,12 +1164,15 @@ impl Connection {
             }
             "session.fork" => {
                 let Fork {
+                    name,
                     source_id,
                     through_seq,
                 } = params(request.params)?;
+                validate_session_name(name.as_deref())?;
                 let meta = state.resolve(&source_id.0)?;
                 forward(&state.session(&meta.id)?, |reply| Command::Fork {
                     through: through_seq,
+                    name,
                     state: state.state_dir.clone(),
                     reply,
                 })
@@ -1229,15 +1232,7 @@ impl Connection {
                     account,
                     reuse_last_model,
                 } = params(request.params)?;
-                if name
-                    .as_ref()
-                    .is_some_and(|name| name.trim().is_empty() || name.len() > 256)
-                {
-                    return Err(RpcError::new(
-                        -32602,
-                        "Session name must contain 1 to 256 bytes",
-                    ));
-                }
+                validate_session_name(name.as_deref())?;
                 if !cwd.is_absolute() || !cwd.is_dir() {
                     return Err(RpcError::new(
                         -32602,
@@ -1915,8 +1910,19 @@ struct Import {
     name: Option<String>,
 }
 
+fn validate_session_name(name: Option<&str>) -> Result<(), RpcError> {
+    if name.is_some_and(|name| name.trim().is_empty() || name.len() > 256) {
+        return Err(RpcError::new(
+            -32602,
+            "Session name must contain 1 to 256 bytes",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Fork {
+    name: Option<String>,
     source_id: SessionId,
     through_seq: u64,
 }

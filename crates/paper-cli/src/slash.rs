@@ -28,6 +28,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("/effort", "[LEVEL]", "Show or change reasoning effort"),
     ("/export", "[--include-draft] FILE", "Export this session"),
     ("/forget", "ID", "Delete a project note"),
+    ("/fork", "[NAME]", "Continue in a copy of this session"),
     ("/goal", "[ACTION]", "Manage the session goal"),
     ("/help", "", "Open the manual"),
     ("/import", "FILE", "Restore a session in this workspace"),

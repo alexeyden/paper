@@ -2759,6 +2759,62 @@ async fn interactive_startup_scrolls_and_searches_all_sessions_without_creating(
 }
 
 #[tokio::test]
+async fn interactive_fork_opens_independent_unnamed_and_named_copies() {
+    let env = Env::new();
+    let daemon = env.daemon("http://127.0.0.1:1/v1/").await;
+    let mut terminal = pty::Pty::spawn(env.command(cli_binary()), 80, 24);
+    terminal.probe(b"").await;
+    terminal
+        .until("startup picker", |pty| {
+            pty.screen.text("chrome", "New session")
+        })
+        .await;
+    terminal.send(b"\r").await;
+    terminal
+        .until("initial composer", |pty| {
+            pty.screen.text("chrome", "Write a prompt")
+        })
+        .await;
+    let mut rpc = RpcClient::connect(&env.socket()).await;
+    for command in ["/fork release review", "/fork"] {
+        terminal.send(format!("{command}\r").as_bytes()).await;
+        terminal
+            .until("fork opened", |pty| {
+                pty.screen.text("chrome", "New session opened")
+                    && pty.screen.text("chrome", "Write a prompt")
+            })
+            .await;
+        if command == "/fork release review" {
+            let named = rpc
+                .call("session.resolve", json!({"session_id":"release review"}))
+                .await;
+            assert!(named["result"]["provenance"].is_object());
+            terminal.send(b"/rename review copy\r").await;
+            terminal
+                .until("renamed fork", |pty| {
+                    pty.screen.text("chrome", "Renamed session to review copy")
+                })
+                .await;
+        }
+    }
+    let list = rpc.call("session.list", json!({})).await;
+    let sessions = list["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3);
+    let named = sessions
+        .iter()
+        .find(|meta| meta["name"] == "review copy")
+        .unwrap();
+    let copy = sessions
+        .iter()
+        .find(|meta| meta["provenance"]["source_id"] == named["id"])
+        .unwrap();
+    assert_eq!(copy["name"], copy["id"]);
+    terminal.send(b"/quit\r").await;
+    verify_pty_exit(terminal).await;
+    stop(daemon).await;
+}
+
+#[tokio::test]
 async fn interactive_new_opens_a_focused_empty_session() {
     let env = Env::new();
     let daemon = env.daemon("http://127.0.0.1:1/v1/").await;

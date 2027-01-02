@@ -735,7 +735,7 @@ Shadows:
 - History, slash commands, `@agent` mentions, `@file` completion.
 - VGE caret; no reliance on the terminal cursor.
 - `Esc` cancels the active turn; `Ctrl-C` twice exits.
-- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/effort`, `/usage`, `/new`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
+- Slash commands: `/help` (opens built-in Markdown help), `/login` (interactive provider sign-in), `/model`, `/effort`, `/usage`, `/new`, `/fork [NAME]`, `/resume`, `/agents`, `/cron`, `/goal`, `/auth`, `/quit`.
 
 ### 14.8 Modals
 
@@ -799,7 +799,7 @@ Shadows:
 | `session.answer` | Answer a pending question. |
 | `session.close` | Stop and archive a session. |
 | `session.resume` | Resume a stored session. |
-| `session.fork` | Fork from an event. |
+| `session.fork` | Fork from an event with an optional `name`. |
 | `agent.list` | Discover sessions and claims. |
 | `agent.send` | Send a message. |
 | `agent.spawn` | Delegate a task using the configured child budget. |

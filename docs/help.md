@@ -145,6 +145,8 @@ global child routing and keep the current main model and effort.
 ## Sessions and agents
 
 Use `/new` to start another session with the current model and account.
+Use `/fork` to continue with the current history in a separate session.
+Use `/fork NAME` to give the copy a name. The original stays available via `/resume`.
 Use `/new NAME` to name it or `/rename NAME` to rename the current session.
 The right side of the status bar counts active subagents, running monitors
 and scheduled actions (including one-time jobs). Narrow panes use A, M and C.

@@ -30,6 +30,7 @@ pub enum Command {
     Cancel(TurnId),
     Operation { method: &'static str, args: Value },
     New(Selection),
+    Fork(Option<String>),
     List,
     Agents(String),
     Resume(String),
@@ -126,6 +127,21 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+async fn fork(source: &SessionId, sequence: u64, name: Option<String>) -> Result<(Client, Opened)> {
+    let mut client = handshake().await?;
+    let result = client
+        .call(
+            "session.fork",
+            json!({
+                "source_id": source, "through_seq": sequence, "name": name
+            }),
+        )
+        .await?;
+    let id: SessionId = serde_json::from_value(result["session_id"].clone())?;
+    let context = format!("Fork created. Use /resume {} to open it", id.0);
+    attach(client, id).await.context(context)
 }
 
 pub async fn open(
@@ -737,9 +753,10 @@ async fn run(
                     }).await.unwrap_or_else(|error| Err(error.into()));
                     Message::List(list)
                 }
-                Some(operation @ (Command::New(_) | Command::Resume(_))) => {
-                    let created = matches!(operation, Command::New(_));
+                Some(operation @ (Command::New(_) | Command::Fork(_) | Command::Resume(_))) => {
+                    let created = matches!(operation, Command::New(_) | Command::Fork(_));
                     let result = match operation {
+                        Command::Fork(name) => fork(&session, sequence, name).await,
                         Command::New(selection) => open(None, false, &selection).await,
                         Command::Resume(name) => open(Some(&name), true, &Selection::default()).await,
                         _ => unreachable!(),

@@ -85,6 +85,7 @@ pub(crate) enum Command {
         reply: Reply,
     },
     Fork {
+        name: Option<String>,
         through: u64,
         state: PathBuf,
         reply: Reply,
@@ -724,6 +725,7 @@ impl Session {
                 });
             }
             Command::Fork {
+                name,
                 through,
                 state,
                 reply,
@@ -734,7 +736,7 @@ impl Session {
                 let catalog = self.catalog.clone();
                 background.spawn_blocking(move || {
                     let _ = reply.send(Self::fork(
-                        &reader, source, policy, through, &state, &catalog,
+                        &reader, source, policy, through, name, &state, &catalog,
                     ));
                 });
             }
@@ -1955,6 +1957,7 @@ impl Session {
         source_id: SessionId,
         policy: Option<paper_core::peer::ChildPolicy>,
         through: u64,
+        name: Option<String>,
         state: &Path,
         catalog: &Mutex<Catalog>,
     ) -> Result<Value, RpcError> {
@@ -1983,7 +1986,7 @@ impl Session {
             Self::publish_copy(
                 fork,
                 provenance,
-                id.0.clone(),
+                name.unwrap_or(id.0),
                 state,
                 catalog,
                 "This fork ends inside the original turn.",
